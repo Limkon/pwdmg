@@ -470,3 +470,12 @@ button.mini.danger:hover {
 .history button {
   flex: none;
 }
+
+/* 加密备份 */
+.backup-actions { display: grid; gap: 8px; margin-top: 16px; }
+.backup-actions .btn { width: 100%; text-align: center; }
+#backup-editor { margin: 12px 0; padding: 14px; border: 1px solid var(--line); border-radius: 10px; }
+#backup-sources li { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+#backup-sources li > span { flex: 1; min-width: 180px; overflow-wrap: anywhere; }
+
+[data-backup-type][hidden] { display: none; }

@@ -96,7 +96,7 @@ test('记录凭据 → 自动上传 WebDAV → 其他设备能读到', async (t)
 });
 
 test('站点匹配、填充数据与“使用次数”', async (t) => {
-  const { fake } = await setup(t);
+  const { fake } = await setup(t, { allowSubdomains: true });
 
   await fake.send(
     { type: 'credential:capture', url: 'https://example.com/login', username: 'alice', password: 'pw' },

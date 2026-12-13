@@ -51,7 +51,7 @@ test('upsert 新建、更新、去重', () => {
   assert.equal(changed.vault.entries[0].password, 'p2');
 
   // 子域名登录，同一用户名，会被识别为同一条记录
-  const sub = V.upsert(changed.vault, { url: 'https://login.example.com/', username: 'alice', password: 'p3' });
+  const sub = V.upsert(changed.vault, { url: 'https://login.example.com/', username: 'alice', password: 'p3' }, { allowSubdomains: true });
   assert.equal(sub.action, 'updated');
   assert.equal(sub.vault.entries.length, 1);
   assert.equal(sub.vault.entries[0].host, 'login.example.com');
@@ -72,7 +72,7 @@ test('find 优先精确域名，其次最近使用', () => {
   const other = entry({ id: 'c', host: 'other.com', username: 'carol' });
   const vault = V.normalize(vaultWith([sub, exact, other]));
 
-  const matches = V.find(vault, 'https://www.example.com/signin');
+  const matches = V.find(vault, 'https://www.example.com/signin', { allowSubdomains: true });
   assert.deepEqual(
     matches.map((e) => e.id),
     ['a', 'b']
@@ -262,7 +262,7 @@ test('upsertMany：不传 exact 时退化为主域 / 子域匹配', () => {
     entries: [{ id: 'e1', host: 'a.com', username: 'alice', password: 'old', updatedAt: '2025-01-01T00:00:00.000Z' }],
   });
   const { vault, stats } = V.upsertMany(existing, [{ url: 'https://mail.a.com/', username: 'alice', password: 'new' }], {
-    overwrite: true,
+    overwrite: true, allowSubdomains: true,
   });
   assert.equal(stats.updated, 1);
   assert.equal(vault.entries.length, 1);

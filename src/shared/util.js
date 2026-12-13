@@ -75,14 +75,14 @@
 
   /**
    * 判断保存时的主机名与当前页面主机名是否匹配。
-   * 支持子域双向匹配：login.example.com ↔ example.com
+   * 默认仅精确匹配（忽略 www.）；可显式启用子域双向匹配。
    */
-  function hostMatches(savedHost, pageHost) {
+  function hostMatches(savedHost, pageHost, allowSubdomains) {
     const a = stripWww(savedHost);
     const b = stripWww(pageHost);
     if (!a || !b) return false;
     if (a === b) return true;
-    return a.endsWith('.' + b) || b.endsWith('.' + a);
+    return !!allowSubdomains && (a.endsWith('.' + b) || b.endsWith('.' + a));
   }
 
   /** 显示用的短主机名（去掉 www.） */

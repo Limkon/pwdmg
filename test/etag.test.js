@@ -104,54 +104,37 @@ test('服务器返回弱 ETag 时，同步照常上传', async (t) => {
   assert.ok(!(fake.store.get('settings') || {}).noIfMatch, '弱 ETag 能修好，不该降级');
 });
 
-test('ETag 每次都变时自动降级为兼容模式，并留下提示', async (t) => {
+test('ETag 不稳定时停止写入，只有用户手动启用兼容模式后才继续', async (t) => {
   const server = await startWebDavServer({ rotatingEtag: true });
   t.after(() => server.close());
-
   const fake = loadBackground();
   fake.store.set('settings', settingsFor(server));
   await capture(fake, 'alice', 'pw-1');
   await new Promise((r) => setTimeout(r, 150));
   await capture(fake, 'bob', 'pw-2');
-
   const sync = await fake.send({ type: 'vault:sync' });
-  assert.equal(sync.ok, true, sync.error);
-  assert.equal(sync.compat, true, '应该已经切到兼容模式');
-  assert.equal(entriesOf(server).length, 2, '数据必须写进远端');
-
-  const settings = fake.store.get('settings');
-  assert.equal(settings.noIfMatch, true, '兼容模式要写进设置');
-  const list = await fake.send({ type: 'vault:list' });
-  assert.match(list.notice, /412|兼容模式/);
-
-  // 之后的同步不再需要试探，直接成功
-  const again = await fake.send({ type: 'vault:sync' });
-  assert.equal(again.ok, true, again.error);
+  assert.equal(sync.ok, false);
+  assert.ok(!fake.store.get('settings').noIfMatch);
+  assert.equal((await fake.send({ type: 'vault:list' })).dirty, true);
+  fake.store.set('settings', settingsFor(server, { noIfMatch: true }));
+  assert.equal((await fake.send({ type: 'vault:sync' })).ok, true);
+  assert.equal(entriesOf(server).length, 2);
 });
 
-test('服务器完全不接受 If-Match 时，同步最终仍能成功', async (t) => {
+test('服务器拒绝 If-Match 时不会自动无条件覆盖', async (t) => {
   const server = await startWebDavServer({ rejectIfMatch: true });
   t.after(() => server.close());
-
   const fake = loadBackground();
   fake.store.set('settings', settingsFor(server));
   await capture(fake, 'alice', 'pw-1');
   await new Promise((r) => setTimeout(r, 150));
   await capture(fake, 'bob', 'pw-2');
-
-  const sync = await fake.send({ type: 'vault:sync' });
-  assert.equal(sync.ok, true, sync.error);
-  assert.deepEqual(
-    entriesOf(server).map((e) => e.username).sort(),
-    ['alice', 'bob']
-  );
-  assert.equal(fake.store.get('settings').noIfMatch, true);
-
-  // 后续改动也能同步上去（这才是关键：不是「只能写一次」）
-  await capture(fake, 'carol', 'pw-3');
-  await new Promise((r) => setTimeout(r, 250));
-  const remote = JSON.parse(server.files.get('/pwdmg/vault.json').content);
-  assert.ok(remote.entries.some((e) => e.username === 'carol'), '新账号要能上去');
+  assert.equal((await fake.send({ type: 'vault:sync' })).ok, false);
+  assert.ok(!fake.store.get('settings').noIfMatch);
+  assert.deepEqual(entriesOf(server).map(e => e.username), ['alice']);
+  fake.store.set('settings', settingsFor(server, { noIfMatch: true }));
+  assert.equal((await fake.send({ type: 'vault:sync' })).ok, true);
+  assert.deepEqual(entriesOf(server).map(e => e.username).sort(), ['alice', 'bob']);
 });
 
 test('勾选兼容模式后，第一次写入就不带 If-Match', async (t) => {
@@ -172,7 +155,7 @@ test('勾选兼容模式后，第一次写入就不带 If-Match', async (t) => {
   assert.equal(puts.every((c) => c.ifMatch === null), true, '兼容模式下所有 PUT 都不该带 If-Match');
 });
 
-test('远端已有文件、第一次就 412 时，用本地覆盖远端也能成功', async (t) => {
+test('手动兼容模式下可用本地覆盖远端', async (t) => {
   const server = await startWebDavServer({ rejectIfMatch: true });
   t.after(() => server.close());
   server.seed(
@@ -181,7 +164,7 @@ test('远端已有文件、第一次就 412 时，用本地覆盖远端也能成
   );
 
   const fake = loadBackground();
-  fake.store.set('settings', settingsFor(server));
+  fake.store.set('settings', settingsFor(server, { noIfMatch: true }));
   await capture(fake, 'alice', 'pw-1');
   await new Promise((r) => setTimeout(r, 150));
 
@@ -192,13 +175,13 @@ test('远端已有文件、第一次就 412 时，用本地覆盖远端也能成
   assert.equal(fake.store.get('settings').noIfMatch, true);
 });
 
-test('另一台设备只读拉取正常，写入会自动降级（模拟 TeraCLOUD 那类服务器）', async (t) => {
+test('另一台设备在手动兼容模式下能读写（模拟 TeraCLOUD）', async (t) => {
   const server = await startWebDavServer({ weakEtag: true, rejectIfMatch: true });
   t.after(() => server.close());
 
   // 设备 A：建库并上传
   const a = loadBackground();
-  a.store.set('settings', settingsFor(server));
+  a.store.set('settings', settingsFor(server, { noIfMatch: true }));
   await capture(a, 'alice', 'pw-1');
   await new Promise((r) => setTimeout(r, 150));
   await capture(a, 'bob', 'pw-2');
@@ -207,7 +190,7 @@ test('另一台设备只读拉取正常，写入会自动降级（模拟 TeraCLO
 
   // 设备 B：全新环境，只配置了地址
   const b = loadBackground();
-  b.store.set('settings', settingsFor(server));
+  b.store.set('settings', settingsFor(server, { noIfMatch: true }));
   const syncB = await b.send({ type: 'vault:sync' });
   assert.equal(syncB.ok, true, syncB.error);
   const listB = await b.send({ type: 'vault:list' });
@@ -229,7 +212,7 @@ test('兼容模式下加密库依然只写密文', async (t) => {
   t.after(() => server.close());
 
   const fake = loadBackground();
-  fake.store.set('settings', settingsFor(server));
+  fake.store.set('settings', settingsFor(server, { noIfMatch: true }));
   const enabled = await fake.send({ type: 'vault:enableEncryption', password: 'master-pass-123' });
   assert.equal(enabled.ok, true, enabled.error);
   await capture(fake, 'alice', 'pw-1');
@@ -241,7 +224,7 @@ test('兼容模式下加密库依然只写密文', async (t) => {
 
   // 还能正常解锁并读回
   const other = loadBackground();
-  other.store.set('settings', settingsFor(server));
+  other.store.set('settings', settingsFor(server, { noIfMatch: true }));
   const unlock = await other.send({ type: 'vault:unlock', password: 'master-pass-123' });
   assert.equal(unlock.ok, true, unlock.error);
   assert.equal(

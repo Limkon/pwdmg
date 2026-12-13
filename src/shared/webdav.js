@@ -181,7 +181,8 @@
           signal: controller ? controller.signal : undefined,
           credentials: 'omit',
           cache: 'no-store',
-          redirect: 'follow',
+          // Never forward a password-bearing request through an untrusted redirect.
+          redirect: 'error',
         });
       } catch (err) {
         const aborted = err && (err.name === 'AbortError' || /aborted/i.test(String(err.message)));
@@ -206,10 +207,10 @@
         throw new WebDavError(describeStatus(res.status, '读取失败'), {
           code: res.status === 401 || res.status === 403 ? 'auth' : 'http',
           status: res.status,
-          detail: await safeText(res),
+          detail: await safeText(res, this.timeout),
         });
       }
-      const text = await res.text();
+      const text = await readTextLimited(res, 32 * 1024 * 1024, this.timeout);
       const contentType = res.headers.get('content-type');
       if (looksLikeHtml(text, contentType)) {
         throw new WebDavError(HTML_HINT, {
@@ -238,6 +239,7 @@
       const headers = { 'Content-Type': 'application/json; charset=utf-8' };
       const conditional = opts.conditional !== false && !!opts.etag;
       if (conditional) headers['If-Match'] = strongTag(opts.etag);
+      else if (opts.conditional !== false && opts.createOnly) headers['If-None-Match'] = '*';
       if (opts.createDirs) await this.ensureDirs();
       const res = await this.request('PUT', this.url, { headers, body: text });
       if (res.status === 412) {
@@ -246,14 +248,14 @@
           { code: 'conflict', status: 412 }
         );
         err.weakEtag = isWeakTag(opts.etag);
-        err.wasConditional = conditional;
+        err.wasConditional = conditional || (opts.conditional !== false && !!opts.createOnly);
         throw err;
       }
       if (!res.ok) {
         throw new WebDavError(describeStatus(res.status, '保存失败'), {
           code: res.status === 401 || res.status === 403 ? 'auth' : 'http',
           status: res.status,
-          detail: await safeText(res),
+          detail: await safeText(res, this.timeout),
         });
       }
       return {
@@ -298,7 +300,7 @@
           status: res.status,
         });
       }
-      const xml = await safeText(res);
+      const xml = await safeText(res, this.timeout);
       const sizeMatch = xml.match(/<[^>]*getcontentlength[^>]*>(\d+)</i);
       const dateMatch = xml.match(/<[^>]*getlastmodified[^>]*>([^<]+)</i);
       return {
@@ -331,10 +333,47 @@
     }
   }
 
-  async function safeText(res) {
+  async function readTextLimited(res, limit, timeoutMs) {
+    if (Number(res.headers.get('content-length')) > limit) throw new WebDavError('远端响应过大', { code: 'size' });
+    let reader = null;
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => {
+        if (reader) { try { Promise.resolve(reader.cancel()).catch(() => undefined); } catch (_) { /* already closed */ } }
+        reject(new WebDavError('读取响应超时（' + timeoutMs + 'ms）', { code: 'network' }));
+      }, timeoutMs);
+    });
+    const read = async () => {
+      if (!res.body || typeof res.body.getReader !== 'function') {
+        const text = await res.text();
+        if (new TextEncoder().encode(text).length > limit) throw new WebDavError('远端响应过大', { code: 'size' });
+        return text;
+      }
+      reader = res.body.getReader();
+      const chunks = [];
+      let size = 0;
+      while (true) {
+        const part = await reader.read();
+        if (part.done) break;
+        size += part.value.byteLength;
+        if (size > limit) {
+          try { Promise.resolve(reader.cancel()).catch(() => undefined); } catch (_) { /* already closed */ }
+          throw new WebDavError('远端响应过大', { code: 'size' });
+        }
+        chunks.push(part.value);
+      }
+      const bytes = new Uint8Array(size);
+      let offset = 0;
+      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+      return new TextDecoder().decode(bytes);
+    };
+    try { return await Promise.race([read(), timeout]); }
+    finally { clearTimeout(timer); }
+  }
+
+  async function safeText(res, timeoutMs) {
     try {
-      const text = await res.text();
-      return text.slice(0, 500);
+      return (await readTextLimited(res, 64 * 1024, timeoutMs)).slice(0, 500);
     } catch (err) {
       return '';
     }

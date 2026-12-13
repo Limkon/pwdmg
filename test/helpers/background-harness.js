@@ -8,7 +8,7 @@
  */
 const path = require('node:path');
 
-const SHARED_FILES = ['api', 'util', 'vault', 'webdav', 'crypto', 'store'];
+const SHARED_FILES = ['api', 'util', 'vault', 'webdav', 'crypto', 'backup-providers', 'store'];
 const ROOT = path.resolve(__dirname, '..', '..');
 
 function createFakeBrowserApi() {
@@ -168,7 +168,7 @@ function loadBackground(options) {
   globalThis.chrome = fake.api;
   globalThis.browser = undefined;
 
-  for (const name of ['PwdmgApi', 'PwdmgUtil', 'PwdmgVault', 'PwdmgWebdav', 'PwdmgCrypto', 'PwdmgStore']) {
+  for (const name of ['PwdmgApi', 'PwdmgUtil', 'PwdmgVault', 'PwdmgWebdav', 'PwdmgCrypto', 'PwdmgBackupProviders', 'PwdmgStore']) {
     delete globalThis[name];
   }
 

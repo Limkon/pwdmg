@@ -16,6 +16,7 @@ async function startWebDavServer(options) {
   const auth = opts.auth || null;
   const putDelayMs = opts.putDelayMs || 0;
   const weakEtag = !!opts.weakEtag;
+  const omitEtag = !!opts.omitEtag;
   const rotatingEtag = !!opts.rotatingEtag;
   const rejectIfMatch = !!opts.rejectIfMatch;
   let etagNonce = 0;
@@ -39,6 +40,7 @@ async function startWebDavServer(options) {
       method,
       path: pathname,
       ifMatch: req.headers['if-match'] || null,
+      ifNoneMatch: req.headers['if-none-match'] || null,
     });
 
     if (auth) {
@@ -69,7 +71,7 @@ async function startWebDavServer(options) {
       }
       res.writeHead(200, {
         'Content-Type': 'application/json',
-        ETag: etagOf(file),
+        ...(omitEtag ? {} : { ETag: etagOf(file) }),
         'Content-Length': Buffer.byteLength(file.content),
       });
       res.end(file.content);
@@ -84,6 +86,9 @@ async function startWebDavServer(options) {
       const commit = () => {
         const current = files.get(pathname);
         const ifMatch = req.headers['if-match'];
+        if (req.headers['if-none-match'] === '*' && current) {
+          res.writeHead(412); res.end('precondition failed'); return;
+        }
         if (ifMatch) {
           let matched = false;
           if (!rejectIfMatch && current) {

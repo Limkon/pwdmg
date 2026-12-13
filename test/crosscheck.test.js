@@ -221,7 +221,8 @@ test('find（列表）与 lookup（写入前的匹配）规则一致', () => {
   }
 
   // 子域双向匹配、www 归一、大小写不敏感
-  assert.equal(U.hostMatches('login.example.com', 'example.com'), true);
+  assert.equal(U.hostMatches('login.example.com', 'example.com'), false);
+  assert.equal(U.hostMatches('login.example.com', 'example.com', true), true);
   assert.equal(U.hostMatches('www.example.com', 'example.com'), true);
   assert.equal(U.hostMatches('example.com', 'evil-example.com'), false);
   assert.equal(U.hostMatches('example.com', 'example.com.evil.net'), false);

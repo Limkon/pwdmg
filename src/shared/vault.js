@@ -170,7 +170,7 @@
    * 查找与「站点 + 用户名」对应的已存条目（与 upsert 的匹配规则一致）。
    * 先精确匹配主机名，再退化为子域匹配。
    */
-  function lookup(vault, input) {
+  function lookup(vault, input, options) {
     const base = normalize(vault);
     const url = String((input && input.url) || '');
     const host = U.normalizeHost((input && input.host) || U.hostOf(url));
@@ -182,7 +182,7 @@
     if (exact) return exact;
     return (
       base.entries.find(
-        (e) => U.hostMatches(e.host, host) && e.username.toLowerCase() === lower && lower !== ''
+        (e) => U.hostMatches(e.host, host, options && options.allowSubdomains) && e.username.toLowerCase() === lower && lower !== ''
       ) || null
     );
   }
@@ -217,7 +217,7 @@
     const opts = options || {};
     const existing = opts.exact
       ? findExact(base, host, username)
-      : lookup(base, { url, host, username });
+      : lookup(base, { url, host, username }, opts);
 
     const entries = base.entries.slice();
     if (existing) {
@@ -328,7 +328,7 @@
       let idx = index.has(key) ? index.get(key) : -1;
       if (idx < 0 && !exact && username) {
         const lower = username.toLowerCase();
-        idx = entries.findIndex((e) => U.hostMatches(e.host, host) && e.username.toLowerCase() === lower);
+        idx = entries.findIndex((e) => U.hostMatches(e.host, host, opts.allowSubdomains) && e.username.toLowerCase() === lower);
       }
 
       if (idx >= 0) {
@@ -440,12 +440,12 @@
   }
 
   /** 查找与某个页面匹配的条目，最可能的排在前面 */
-  function find(vault, url) {
+  function find(vault, url, options) {
     const host = U.hostOf(url);
     if (!host) return [];
     const base = normalize(vault);
     return base.entries
-      .filter((e) => U.hostMatches(e.host, host))
+      .filter((e) => U.hostMatches(e.host, host, options && options.allowSubdomains))
       .sort((a, b) => {
         const aExact = U.stripWww(a.host) === U.stripWww(host) ? 1 : 0;
         const bExact = U.stripWww(b.host) === U.stripWww(host) ? 1 : 0;
@@ -481,7 +481,7 @@
         byId.set(entry.id, entry);
         continue;
       }
-      const newer = U.toMs(entry.updatedAt) > U.toMs(prev.updatedAt) ? entry : prev;
+      const newer = U.toMs(entry.updatedAt) >= U.toMs(prev.updatedAt) ? entry : prev;
       const older = newer === entry ? prev : entry;
       byId.set(entry.id, Object.assign({}, newer, { useCount: Math.max(newer.useCount, older.useCount) }));
     }

@@ -241,6 +241,7 @@
   }
 
   function activatePress(target, ev) {
+    if (!ev.isTrusted) return;
     const action = pressAction.get(target);
     if (!action) return;
     pressAt.set(target, Date.now());
@@ -1126,6 +1127,7 @@
       doFill(entry, false);
     });
     row.addEventListener('keydown', (ev) => {
+      if (!ev.isTrusted) return;
       if (ev.key === 'Enter' || ev.key === ' ') {
         ev.preventDefault();
         ev.stopPropagation();
@@ -1276,16 +1278,20 @@
     let usedSent = false;
     let lastForm = form;
 
+    const scheduleTick = () => {
+      const timer = setTimeout(() => { fillTimers.delete(timer); tick(); }, FILL_INTERVAL);
+      fillTimers.add(timer);
+    };
     const tick = () => {
+      if (state.locked) return;
+      attempts += 1;
       const target = reacquireForm(lastForm);
       if (!target) {
         // 页面正在重建：等下一拍再认领，别直接放弃
-        const timer = setTimeout(tick, FILL_INTERVAL);
-        fillTimers.add(timer);
+        if (attempts < FILL_ROUNDS) scheduleTick();
         return;
       }
       lastForm = target;
-      attempts += 1;
 
       if (target.userEl && username) writeValue(target.userEl, username);
       writeValue(target.passEl, password);
@@ -1311,18 +1317,20 @@
         sendMessage({ type: 'credential:used', id: entry.id });
       }
       if (stableReads >= FILL_STABLE || attempts >= FILL_ROUNDS) return;
-      const timer = setTimeout(tick, FILL_INTERVAL);
-      fillTimers.add(timer);
+      scheduleTick();
     };
 
     tick();
     learnSite(form);
 
     if (submit) {
-      setTimeout(() => {
-        const target = reacquireForm(lastForm) || lastForm;
-        if (String(target.passEl && target.passEl.value) === password) submitForm(target);
+      const timer = setTimeout(() => {
+        fillTimers.delete(timer);
+        if (state.locked) return;
+        const target = reacquireForm(lastForm);
+        if (target && String(target.passEl && target.passEl.value) === password) submitForm(target);
       }, 80);
+      fillTimers.add(timer);
     }
   }
 
@@ -1400,9 +1408,9 @@
           U.prettyHost(res.host || U.hostOf(location.href)) +
           (res.entry && res.entry.username ? ' · ' + res.entry.username : ''),
         sub: '正在同步到 WebDAV',
-        actionLabel: res.entry && res.entry.id ? '撤销' : '',
+        actionLabel: res.action === 'created' && res.entry && res.entry.id ? '撤销' : '',
         onAction:
-          res.entry && res.entry.id
+          res.action === 'created' && res.entry && res.entry.id
             ? () => {
                 sendMessage({ type: 'credential:delete', id: res.entry.id });
                 hideToast();
@@ -1688,6 +1696,7 @@
       btn.type = 'button';
       btn.textContent = options.actionLabel;
       btn.addEventListener('click', (ev) => {
+        if (!ev.isTrusted) return;
         ev.preventDefault();
         ev.stopPropagation();
         options.onAction();
@@ -1712,10 +1721,12 @@
    * 数据刷新与导航监听
    * ------------------------------------------------------------------ */
 
+  let refreshGeneration = 0;
   async function refresh() {
-    if (!U.isWebUrl(location.href)) return;
+    if (!U.isWebUrl(location.href)) return false;
+    const generation = ++refreshGeneration;
     const res = await sendMessage({ type: 'content:getState', url: location.href });
-    if (!res || !res.ok) return;
+    if (generation !== refreshGeneration || !res || !res.ok) return false;
 
     state.settings = Object.assign({}, state.settings, res.settings || {});
     // 共享电脑模式在后台已强制关闭自动暴露，前端再兜底一次，避免缓存或旧设置残留
@@ -1738,18 +1749,27 @@
 
     syncButtons();
     if (state.locked) {
+      if (pendingAutoFill) clearTimeout(pendingAutoFill);
+      pendingAutoFill = null;
+      for (const timer of fillTimers) clearTimeout(timer);
+      fillTimers.clear();
       hideAsk();
+      closePanel();
+      if (overlay) overlay.panelList.textContent = '';
       maybeShowLockedHint(false);
-      return;
+      return true;
     }
     maybeAutoPrompt();
     checkPendingChange();
+    return true;
   }
 
   function onNavigate() {
     // 上一次填充的重试计时器不该跨页继续跑（否则会往新页面的框里写旧账号）
     for (const timer of fillTimers) clearTimeout(timer);
     fillTimers.clear();
+    if (pendingAutoFill) clearTimeout(pendingAutoFill);
+    pendingAutoFill = null;
     siteMemory.host = '';
     siteMemory.learned = '';
     loadSiteMemory();
@@ -1823,14 +1843,17 @@
     if (type === 'content:fill') {
       (async () => {
         try {
-          if (!state.forms.length) await refresh();
+          if (!(await refresh())) { sendResponse({ ok: false, error: '无法验证密码库状态' }); return; }
+          if (state.locked) { sendResponse({ ok: false, error: '密码库已锁定' }); return; }
+          const entry = state.entries.find(item => item.id === (message.entry && message.entry.id));
+          if (!entry) { sendResponse({ ok: false, error: '账号与当前页面不匹配' }); return; }
           let form = state.forms.find((f) => !f.isNew && isVisible(f.passEl));
           if (!form) form = state.forms.find((f) => isVisible(f.passEl));
           if (!form) {
             sendResponse({ ok: false, error: '当前页面没有可填写的密码框' });
             return;
           }
-          fillForm(form, message.entry || {}, !!message.submit);
+          fillForm(form, entry, !!message.submit);
           sendResponse({ ok: true, host: location.hostname });
         } catch (err) {
           sendResponse({ ok: false, error: String(err && err.message ? err.message : err) });
