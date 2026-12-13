@@ -21,62 +21,9 @@
     </header>
 
     <main>
-      <section class="card">
+      <section class="card" id="storage-section">
         <h2>1 · 备份与恢复</h2>
-        <details id="main-webdav" class="adv" open>
-          <summary>旧版主 WebDAV 同步配置（也可通过下方共享存储源配置）</summary>
-          <p class="hint">
-            这里可单独设置旧版 WebDAV 同步连接；也可在下方设置支持同步与备份的共享存储源。主密码库文件与加密备份文件必须使用不同地址，以免互相覆盖。填写主密码库 JSON 文件的完整地址，插件会在该位置读写密码库。例如 Nextcloud：
-            <code>https://cloud.example.com/remote.php/dav/files/用户名/pwdmg/vault.json</code>；
-            坚果云：<code>https://dav.jianguoyun.com/dav/pwdmg/vault.json</code>。
-          </p>
-
-          <div class="grid">
-            <label class="span2">
-              <span>文件地址</span>
-              <input id="wd-url" type="url" spellcheck="false" placeholder="https://dav.example.com/dav/pwdmg/vault.json" />
-            </label>
-
-            <label>
-              <span>认证方式</span>
-              <select id="wd-auth">
-                <option value="basic">用户名 + 密码（Basic）</option>
-                <option value="bearer">访问令牌（Bearer）</option>
-                <option value="none">无认证</option>
-              </select>
-            </label>
-
-            <label class="span2" data-auth="basic">
-              <span>用户名</span>
-              <input id="wd-user" type="text" spellcheck="false" autocomplete="username" />
-            </label>
-
-            <label class="span2" data-auth="basic">
-              <span>密码 / 应用专用密码</span>
-              <input id="wd-pass" type="password" autocomplete="current-password" />
-            </label>
-
-            <label class="span2" data-auth="bearer">
-              <span>访问令牌（Authorization: Bearer）</span>
-              <input id="wd-token" type="password" autocomplete="off" />
-            </label>
-
-            <label class="check span2">
-              <input id="wd-createdirs" type="checkbox" />
-              <span>自动创建缺失的目录（发送 MKCOL 请求）</span>
-            </label>
-          </div>
-
-          <div class="row">
-            <button id="save-conn" class="btn primary" type="button">保存并测试连接</button>
-            <span id="conn-result" class="result"></span>
-          </div>
-
-          <p class="hint warn">
-            ⚠️ 未启用主密码加密时，密码库以<b>明文 JSON</b> 保存，任何能访问该文件的人都能看到全部密码。请务必使用 HTTPS，
-            并尽量使用「应用专用密码」或访问令牌，不要使用主账号密码。
-          </p>
-        </details>
+        <p id="sync-source-status" class="hint" role="status"></p>
         <p class="hint">备份在浏览器中加密后上传。可配置多个 WebDAV、S3、Cloudflare R2 或 Telegram 存储源；备份密码与主密码独立，丢失后无法恢复。备份存储源配置使用此密码加密保存在本机；设为同步源后，同步凭据还会单独保存在本机扩展设置中，不受备份密码保护。</p>
         <label><span>备份加密密码（至少 12 位）</span><input id="backup-password" type="password" autocomplete="off" /></label>
         <div class="row wrap"><button id="backup-unlock" class="btn" type="button">解锁存储源设置</button><button id="backup-lock" class="btn ghost" type="button">锁定设置</button></div>
@@ -259,7 +206,7 @@
       <section class="card">
         <h2>4 · 同步与数据</h2>
         <p class="hint">同步和拉取使用第 1 项中指定的同步源；加密备份通过第 1 项的备份恢复按钮操作。</p>
-        <button id="go-main-webdav" class="btn ghost" type="button">配置同步存储源</button>
+        <button id="go-storage-section" class="btn ghost" type="button">配置同步存储源</button>
         <div class="row wrap">
           <button id="btn-sync" class="btn" type="button">立即同步</button>
           <button id="btn-pull" class="btn ghost" type="button">以远端覆盖本地</button>

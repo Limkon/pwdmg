@@ -61,22 +61,11 @@ npm run build
 
 ## 首次配置
 
-打开扩展设置页（工具栏图标 → 「设置」，或扩展详情页 →「扩展程序选项」），填写 **WebDAV 文件地址**——它指向一个具体文件，不是目录：
+打开扩展设置页，在「1 · 备份与恢复」中输入至少 12 位的备份密码并解锁存储源设置，点击「添加存储源」。选择 WebDAV、S3 或 R2，填写配置并勾选「共享同步与备份」，保存后点击「设为同步源」。首次设置时浏览器会请求访问对应域名的权限。
 
-| 服务 | 地址示例 |
-| --- | --- |
-| Nextcloud / ownCloud | `https://cloud.example.com/remote.php/dav/files/你的用户名/pwdmg/vault.json` |
-| 坚果云 | `https://dav.jianguoyun.com/dav/pwdmg/vault.json` |
-| 群晖 Synology（WebDAV Server） | `https://nas.example.com:5006/pwdmg/vault.json` |
-| Apache mod_dav / nginx | `https://dav.example.com/pwdmg/vault.json` |
-| rclone serve webdav | `http://192.168.1.10:8080/pwdmg/vault.json` |
+WebDAV 需要填写完整的同步文件 HTTPS 地址，例如 `https://dav.example.com/pwdmg/vault.json`；备份使用同目录的 `vault-bak.json`。Nextcloud / 坚果云建议使用应用专用密码。目录需要事先存在。S3 / R2 的同步对象为 `pwdmg.json`，备份对象为 `pwdmg-bak.json`。Telegram 仅用于备份。
 
-- **地址可以只填到目录**：以 `/` 结尾（或最后一段没有扩展名）时会自动补成 `…/vault.json`，保存后输入框会显示补全后的完整地址。反过来，地址指向目录时服务器返回的是网页，插件会明确提示而不是丢一个 JSON 解析错误。
-- **认证方式**：一般选「用户名 + 密码（Basic）」。Nextcloud / 坚果云请先在账户设置里生成**应用专用密码**，不要填主密码。
-- **自动创建目录**：勾选后会用 `MKCOL` 逐级创建缺失目录（`pwdmg/`）。
-- 点「**保存并测试连接**」：Chrome 会弹出一次「读取和更改此网站上的数据」的权限请求（只针对你填的那个域名），确认即可。Firefox 在安装时已授予站点权限。
-
-保存后，扩展会立刻拉取远端密码库；如果文件还不存在，会在第一次保存账号时创建。
+以前配置的 WebDAV 同步连接会继续生效，不会被自动删除或迁移；要更换，请在存储源列表添加共享源并设置为同步源。已有备份文件不会自动改名或迁移。
 
 ## 使用
 

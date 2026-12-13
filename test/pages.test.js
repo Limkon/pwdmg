@@ -392,7 +392,7 @@ test('弹窗：手动添加表单默认不显示（hidden 不被 CSS 的 display
   dom.window.close();
 });
 
-test('设置页：回填配置、保存并测试连接、渲染密码库', { skip }, async () => {
+test('设置页：保留已有连接配置并渲染密码库', { skip }, async () => {
   const settings = {
     webdavUrl: 'https://dav.example.com/pwdmg/vault.json',
     username: 'me',
@@ -451,20 +451,14 @@ test('设置页：回填配置、保存并测试连接、渲染密码库', { ski
   window.eval(read('src/options/options.js'));
 
   await until(() => window.document.querySelectorAll('#vault-list li').length === 3, '渲染密码库列表');
-  assert.equal(window.document.getElementById('wd-url').value, settings.webdavUrl);
+  assert.match(window.document.getElementById('sync-source-status').textContent, /之前配置的 WebDAV/);
+  assert.equal(window.document.getElementById('wd-url'), null);
   assert.equal(window.document.getElementById('opt-autofill').checked, true);
   assert.equal(window.document.getElementById('opt-autoopen').checked, false);
   assert.equal(window.document.getElementById('opt-interval').value, '30');
   assert.equal(window.document.getElementById('vault-count').textContent, '3');
 
-  // 保存并测试连接
-  window.document.getElementById('save-conn').click();
-  await until(() => /连接成功/.test(window.document.getElementById('conn-result').textContent), '显示连接结果');
-  assert.equal(window.document.getElementById('conn-result').dataset.state, 'ok');
-  assert.equal(calls.permissions.length, 1);
-  assert.equal(calls.permissions[0].origins[0], 'https://dav.example.com/*');
-  assert.ok(storedSettings, '设置已写入 storage');
-  assert.equal(storedSettings.webdavUrl, settings.webdavUrl);
+  assert.equal(storedSettings, null, '打开页面不会更改已有连接设置');
 
   window.confirm = () => true;
   window.document.getElementById('btn-pull').click();
@@ -697,81 +691,6 @@ test('设置页：未加密时可以设置主密码启用加密', { skip }, asyn
   assert.equal(enables[0], 'master-pass');
   await until(() => window.document.getElementById('enc-manage').hidden === false, '启用后进入管理区');
   assert.equal(window.document.getElementById('enc-enable').hidden, true);
-  dom.window.close();
-});
-
-test('设置页：地址只填到目录时保存会自动补全为 vault.json', { skip }, async () => {
-  const settings = {
-    webdavUrl: 'https://miya.teracloud.jp/dav/',
-    username: 'me',
-    password: 'secret',
-    authType: 'basic',
-    token: '',
-    createDirs: true,
-    encryptVault: false,
-    autoSave: true,
-    autoPrompt: true,
-    autoOpenPanel: true,
-    autoFillSingle: true,
-    confirmPasswordChange: true,
-    syncIntervalMin: 15,
-  };
-  let storedSettings = null;
-
-  const { chrome } = makeChrome({
-    storage: { settings },
-    sendMessage: async (message) => {
-      if (message.type === 'vault:list') {
-        return {
-          ok: true,
-          configured: true,
-          dirty: false,
-          lastSyncAt: null,
-          lastError: null,
-          vault: { version: 1, updatedAt: new Date().toISOString(), entries: [], tombstones: {} },
-          settings,
-        };
-      }
-      if (message.type === 'vault:test') {
-        return { ok: true, exists: false, message: '连接成功，远端文件尚不存在（首次保存时会自动创建）' };
-      }
-      return { ok: true };
-    },
-    onSet: (items) => {
-      if (items.settings) storedSettings = items.settings;
-    },
-  });
-
-  const dom = new JSDOM(read('src/options/options.html'), {
-    url: 'https://localhost/options.html',
-    pretendToBeVisual: true,
-    runScripts: 'outside-only',
-  });
-  const { window } = dom;
-  window.chrome = chrome;
-  window.browser = undefined;
-
-  window.eval(SHARED.api);
-  window.eval(SHARED.util);
-  window.eval(SHARED.vault);
-  window.eval(SHARED.webdav);
-  window.eval(SHARED.csv);
-  window.eval(SHARED.store);
-  window.eval(read('src/options/options.js'));
-
-  await until(() => window.document.getElementById('wd-url').value !== '', '回填设置');
-  window.document.getElementById('wd-url').value = 'https://miya.teracloud.jp/dav/pwdmg/';
-  window.document.getElementById('save-conn').click();
-
-  await until(() => /尚不存在/.test(window.document.getElementById('conn-result').textContent), '显示连接结果');
-  assert.equal(
-    window.document.getElementById('wd-url').value,
-    'https://miya.teracloud.jp/dav/pwdmg/vault.json',
-    '输入框应显示补全后的地址'
-  );
-  assert.ok(storedSettings, '设置已写入');
-  assert.equal(storedSettings.webdavUrl, 'https://miya.teracloud.jp/dav/pwdmg/vault.json');
-
   dom.window.close();
 });
 
@@ -1207,17 +1126,18 @@ test('弹窗：状态栏显示「本机已记住 · 还剩 N 天」', { skip }, 
   dom.window.close();
 });
 
-test('设置页：备份与恢复置顶并保留主 WebDAV 同步配置', { skip }, () => {
+test('设置页：备份与恢复置顶且不再显示旧 WebDAV 表单', { skip }, () => {
   const dom = new JSDOM(read('src/options/options.html'));
   const document = dom.window.document;
   const cards = [...document.querySelectorAll('main > section.card')];
   assert.deepEqual(cards.map((card) => card.querySelector('h2').textContent.trim().replace(/\s+/g, ' ')), [
     '1 · 备份与恢复', '2 · 主密码加密（AES-GCM）', '3 · 记录与填充', '4 · 同步与数据', '5 · 密码库',
   ]);
-  assert.ok(cards[0].querySelector('details #wd-url'));
-  assert.ok(cards[0].querySelector('details #save-conn'));
+  assert.equal(document.querySelector('#wd-url'), null);
+  assert.equal(document.querySelector('#main-webdav'), null);
+  assert.ok(cards[0].querySelector('#backup-sources'));
+  assert.ok(cards[0].querySelector('#sync-source-status'));
   assert.ok(cards[0].querySelector('#backup-upload'));
-  assert.equal(document.querySelector('#main-webdav').open, true);
   assert.match(read('src/options/options.css'), /input:not\(\[type\]\)/);
   dom.window.close();
 });
