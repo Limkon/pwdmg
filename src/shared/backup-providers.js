@@ -46,10 +46,28 @@
   }
   const DAV_TIMEOUT_MS = 60000;
   function davTimeout(error, stage) {
-    if (!error || (error.name !== 'TimeoutError' && error.name !== 'AbortError')) throw error;
+    if (!error) throw error;
+    if (error.name !== 'TimeoutError' && error.name !== 'AbortError') {
+      if (error.name !== 'TypeError') throw error;
+      const network = new Error('WebDAV' + stage + '网络请求失败，请检查网络、服务器地址及浏览器授权；远端文件未确认，请保留后重试');
+      network.code = 'network';
+      throw network;
+    }
     const result = new Error('WebDAV' + stage + '超时（60 秒）；远端可能已收到写入，本地未确认同步。请保留所有远端文件，检查网络或服务端后重试');
     result.code = 'network';
     throw result;
+  }
+  function davHttp(stage, status) {
+    let hint = '';
+    if (status === 401) hint = '，请检查用户名和密码';
+    else if (status === 403) hint = '，账号可能没有操作权限';
+    else if (status === 404) hint = '，请检查文件路径和父目录';
+    else if (status === 409) hint = '，父目录可能不存在或存在冲突';
+    else if (status === 412) hint = '，条件请求不满足，文件可能已变化';
+    else if (status === 423) hint = '，服务器报告文件已锁定';
+    else if (status === 507) hint = '，服务器空间可能不足';
+    else if (status >= 500) hint = '，请检查服务端状态';
+    return 'WebDAV' + stage + '失败（HTTP ' + status + hint + '）';
   }
   function davStage(url, method) {
     const path = new URL(url).pathname;
@@ -96,7 +114,7 @@
   async function s3(source, method, body, options) {
     const base = endpoint(source);
     const virtual = source.type === 's3' && !source.endpoint;
-    const key = [String(source.prefix || '').replace(/^\/+|\/+$/g, ''), (source.sharedSync ? ((options && options.sync) ? 'pwdmg.json' : 'pwdmg-bak.json') : 'pwdmg-backup.json')].filter(Boolean).join('/');
+    const key = [String(source.prefix || '').replace(/^\/+|\/+$/g, ''), (source.sharedSync ? ((options && options.sync) ? 'pwdmg.json' : (source.backupGeneration === 'master' ? 'pwdmg-bak-master.json' : 'pwdmg-bak.json')) : (source.backupGeneration === 'master' ? 'pwdmg-backup-master.json' : 'pwdmg-backup.json'))].filter(Boolean).join('/');
     const encode = str => encodeURIComponent(str).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
     const path = base.pathname.replace(/\/$/, '') + '/' + (virtual ? '' : encode(source.bucket) + '/') + key.split('/').map(encode).join('/');
     const url = new URL(base.origin + path);
@@ -173,7 +191,7 @@
     const ext = dot > slash ? u.pathname.slice(dot) : '.json';
     // Sync and backup must never share a slot or a lock, even when the same
     // account and original file are used for both purposes.
-    const suffix = source.mainSync ? '-sync-history' : '-history';
+    const suffix = source.mainSync ? '-sync-history' : source.backupGeneration === 'master' ? '-master-history' : '-history';
     const urls = [1, 2, 3].map(n => { const v = new URL(u); v.pathname = stem + suffix + '-' + n + ext; return v.href; });
     const lock = new URL(u); lock.pathname = stem + suffix + '.lock';
     return { base, slots: urls, lock: lock.href };
@@ -188,7 +206,7 @@
     const res = await davFetch(url, { method: 'GET', headers: { Authorization: auth } }, operation);
     if (res.status === 404) return { exists: false };
     if (res.status === 401 || res.status === 403) throw new Error('WebDAV 认证失败（HTTP ' + res.status + '），请检查账号和权限');
-    if (!res.ok) throw new Error('WebDAV 读取失败（HTTP ' + res.status + '），未更改远端文件');
+    if (!res.ok) throw new Error(davHttp(operation, res.status) + '，未更改远端文件');
     try { return { exists: true, text: await readLimited(res, maxBytes), etag: res.headers.get('etag') }; }
     catch (error) { return davTimeout(error, operation); }
   }
@@ -256,38 +274,39 @@
     try {
       const headers = { ...common, 'If-None-Match': '*', 'Content-Type': 'application/json' };
       const first = await davFetch(probeUrl, { method: 'PUT', headers, body: lockBody });
-      if (!first.ok) throw new Error('无法验证条件创建（HTTP ' + first.status + '）');
+      if (!first.ok) throw new Error('无法验证条件创建：' + davHttp('条件请求探测', first.status));
       probeOwned = true;
       const second = await davFetch(probeUrl, { method: 'PUT', headers, body: lockBody });
-      if (second.status !== 412) throw new Error('服务器未可靠执行条件创建，已停止备份以避免并发覆盖');
+      if (second.status !== 412) throw new Error('服务器未可靠执行条件创建（条件创建探测返回 HTTP ' + second.status + '，预期 412），已停止备份以避免并发覆盖');
       const check = await davGet(probeUrl, auth);
       if (!check.exists || check.text !== lockBody || !check.etag || /^W\//i.test(check.etag)) throw new Error('无法验证条件创建和强 ETag，已停止备份');
       const wrong = '"pwdmg-invalid-' + token + '"';
       const wrongPut = await davFetch(probeUrl, { method: 'PUT', headers: { ...common, 'If-Match': wrong, 'Content-Type': 'application/json' }, body: lockBody });
-      if (wrongPut.status !== 412) throw new Error('服务器未可靠执行 If-Match，已停止备份');
+      if (wrongPut.status !== 412) throw new Error('服务器未可靠执行 If-Match（无效条件写入探测返回 HTTP ' + wrongPut.status + '，预期 412），已停止备份');
       const wrongDelete = await davFetch(probeUrl, { method: 'DELETE', headers: { ...common, 'If-Match': wrong } });
-      if (wrongDelete.status !== 412) throw new Error('服务器不支持安全的条件删除，已停止备份');
+      if (wrongDelete.status !== 412) throw new Error('服务器不支持安全的条件删除（无效条件删除探测返回 HTTP ' + wrongDelete.status + '，预期 412），已停止备份');
       const after = await davGet(probeUrl, auth);
       if (!after.exists || after.text !== lockBody || after.etag !== check.etag) throw new Error('条件写入校验失败，已停止备份');
       // Reject servers that reject every If-Match, not just incorrect ones.
       const correctPut = await davFetch(probeUrl, { method: 'PUT', headers: { ...common, 'If-Match': after.etag, 'Content-Type': 'application/json' }, body: lockBody });
-      if (!correctPut.ok) throw new Error('服务器不支持有效的 If-Match，已停止备份');
+      if (!correctPut.ok) throw new Error('服务器不支持有效的 If-Match，已停止备份：' + davHttp('条件写入探测', correctPut.status));
       const rewritten = await davGet(probeUrl, auth);
       if (!rewritten.exists || rewritten.text !== lockBody || !rewritten.etag || /^W\//i.test(rewritten.etag)) throw new Error('条件写入回读失败，已停止备份');
       const correctDelete = await davFetch(probeUrl, { method: 'DELETE', headers: { ...common, 'If-Match': rewritten.etag } });
-      if (!correctDelete.ok || (await davGet(probeUrl, auth)).exists) throw new Error('服务器不支持有效的条件删除，已停止备份');
+      if (!correctDelete.ok) throw new Error('服务器不支持有效的条件删除：' + davHttp('条件删除探测', correctDelete.status));
+      if ((await davGet(probeUrl, auth)).exists) throw new Error('条件删除探测后文件仍存在，已停止备份');
       probeOwned = false;
     } finally {
       if (probeOwned) { try { await davFetch(probeUrl, { method: 'DELETE', headers: common }); } catch (_) { /* best effort */ } }
     }
     const putLock = await davFetch(paths.lock, { method: 'PUT', headers: { ...common, 'If-None-Match': '*', 'Content-Type': 'application/json' }, body: lockBody });
-    if (putLock.status === 412) throw new Error('存储源正在备份或上次备份锁尚未清除；确认所有设备均已停止备份后，可手动清理对应的 -history.lock 文件');
-    if (!putLock.ok) throw new Error('无法安全创建 WebDAV 备份锁（HTTP ' + putLock.status + '）');
+    if (putLock.status === 412) throw new Error(source.mainSync ? '同步锁已存在：可能正在同步或上次锁未清除。请确认所有设备已停止同步后再处理对应的 -sync-history.lock 文件；不要删除历史文件' : '备份锁已存在：可能正在备份或上次锁未清除。请确认所有设备已停止备份后再处理对应的 -history.lock 文件；不要删除历史文件');
+    if (!putLock.ok) throw new Error('无法安全创建 WebDAV 锁：' + davHttp('创建安全锁', putLock.status));
     let lockEtag = null, ownsLock = false, completed = false, releaseWarning = '';
     try {
       // A server which ignores If-None-Match is unsafe for multiple writers.
       const probe = await davFetch(paths.lock, { method: 'PUT', headers: { ...common, 'If-None-Match': '*', 'Content-Type': 'application/json' }, body: lockBody });
-      if (probe.status !== 412) throw new Error('服务器未可靠执行条件创建，已停止备份以避免并发覆盖');
+      if (probe.status !== 412) throw new Error('服务器未可靠执行条件创建（安全锁探测返回 HTTP ' + probe.status + '，预期 412），已停止备份以避免并发覆盖');
       const lock = await davGet(paths.lock, auth);
       if (!lock.exists || lock.text !== lockBody || !lock.etag || /^W\//i.test(lock.etag)) throw new Error('无法验证备份锁及强 ETag，已停止备份');
       lockEtag = lock.etag; ownsLock = true;
@@ -338,7 +357,7 @@
       if (candidate.exists) headers['If-Match'] = candidate.etag;
       else headers['If-None-Match'] = '*';
       const put = await davFetch(candidate.url, { method: 'PUT', headers, body });
-      if (!put.ok) throw new Error('历史备份写入失败（HTTP ' + put.status + '），其他版本未更改');
+      if (!put.ok) throw new Error(davHttp('写入历史槽', put.status) + '，其他版本未更改');
       const readback = await davGet(candidate.url, auth, source.mainSync ? 32 * 1024 * 1024 : undefined, '写入后回读历史槽');
       if (!readback.exists || readback.text !== body) throw new Error('新备份回读不一致，其他版本已保留');
       const checked = await (opts.verifyNew || verify)(readback.text);
@@ -352,7 +371,7 @@
             const del = await davFetch(paths.lock, { method: 'DELETE', headers: { ...common, 'If-Match': lockEtag } });
             if (!del.ok && del.status !== 404) throw new Error('无法移除锁');
           } else if (current.exists) throw new Error('锁已变化');
-        } catch (_) { releaseWarning = '备份锁未能清除；确认没有其他设备正在备份后，需手动清理锁文件'; }
+        } catch (err) { releaseWarning = '备份锁未能清除（' + ((err && err.message) || '未知错误') + '）；确认没有其他设备正在备份后，需手动清理锁文件'; }
       }
     }
     return { warning: completed ? releaseWarning : '' };

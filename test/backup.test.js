@@ -126,12 +126,16 @@ test('备份设置页可配置 S3 并明确启用自动备份', async () => {
   w.PwdmgStore = { getSettings: async () => ({}) };
   w.PwdmgApi = {
     api: { storage: { local: { get: async () => ({ ...values }), set: async data => Object.assign(values, data), remove: async key => delete values[key] } }, permissions: { request: async () => true } },
-    sendMessage: async message => { messages.push(message); return { ok: true, sources: message.sources }; },
+    sendMessage: async message => {
+      messages.push(message);
+      if (message.type === 'backup:session') return { ok: true, key: 'derived-key', kdf: { salt: 'salt' }, sources: values.savedSources || [] };
+      if (message.type === 'backup:saveSources') values.savedSources = message.sources;
+      return { ok: true, sources: message.sources };
+    },
   };
   w.eval(fs.readFileSync(require.resolve('../src/options/backup.js'), 'utf8'));
-  w.document.getElementById('backup-password').value = 'backup-passphrase-123';
   w.document.getElementById('backup-unlock').click();
-  await waitFor(() => w.document.getElementById('backup-status').textContent.includes('已解锁'));
+  await waitFor(() => w.document.getElementById('backup-status').textContent.includes('主密码解锁'));
   w.document.getElementById('backup-add').click();
   w.document.getElementById('backup-type').value = 's3';
   w.document.getElementById('backup-type').dispatchEvent(new w.Event('change'));
@@ -139,8 +143,8 @@ test('备份设置页可配置 S3 并明确启用自动备份', async () => {
   for (const [id, value] of Object.entries({ name: 'Cloud', bucket: 'test-bucket', region: 'us-east-1', access: 'key', 'access-secret': 'secret' })) w.document.getElementById('backup-' + id).value = value;
   w.document.getElementById('backup-save-source').click();
   await waitFor(() => w.document.getElementById('backup-status').textContent.includes('已加密保存'));
-  assert.equal(messages[0].sources[0].type, 's3');
-  assert.equal(messages[0].sources[0].sharedSync, true);
+  assert.equal(messages.find(m => m.type === 'backup:saveSources').sources[0].type, 's3');
+  assert.equal(messages.find(m => m.type === 'backup:saveSources').sources[0].sharedSync, true);
   const activate = [...w.document.querySelectorAll('#backup-sources button')].find(button => button.textContent === '设为同步源');
   assert.ok(activate);
   activate.click();
@@ -474,4 +478,120 @@ test('主同步轮换支持用旧密钥校验现有槽、用新密钥验证写�
     assert.equal(dav.files.get(paths.slots[0]).text, first);
     await assert.rejects(verifyOld(dav.files.get(paths.slots[1]).text), /主密码不正确/);
   } finally { global.fetch = oldFetch; }
+});
+
+test('备份失败时返回失败状态及具体阶段、HTTP 状态和原因', async () => {
+  const fake = loadBackground();
+  const kdf = C.createKdf(10000), key = await C.deriveKey('backup-passphrase-123', kdf);
+  const source = { id: 'a', name: '测试源', type: 'webdav', url: 'https://dav.example/backup.json', username: 'user', secret: 'secret-password', enabled: true };
+  fake.store.set('encryptedBackupSources', await C.encryptText(JSON.stringify([source]), key, kdf));
+  const raw = await C.exportKey(key), old = global.fetch, dav = fakeDav();
+  global.fetch = async (url, options) => {
+    if (options.method === 'PUT' && /-history-\d+\.json$/.test(url)) return new Response('', { status: 507 });
+    return dav.fetch(url, options);
+  };
+  try {
+    const result = await fake.send({ type: 'backup:run', key: raw });
+    assert.equal(result.ok, false); assert.equal(result.failures, 1);
+    assert.match(result.report, /测试源：失败/);
+    assert.match(result.report, /写入历史槽.*HTTP 507.*空间可能不足/);
+    assert.doesNotMatch(result.report, /secret-password/);
+    assert.equal(fake.store.get('backupLastStatus').text, result.report);
+  } finally { global.fetch = old; }
+});
+
+test('WebDAV 网络失败说明所在阶段且不泄露凭据', async () => {
+  const source = { name: 'x', type: 'webdav', url: 'https://dav.example/vault.json', username: 'alice', secret: 'password-secret', mainSync: true };
+  const old = global.fetch;
+  global.fetch = async () => { throw new TypeError('Failed to fetch'); };
+  try {
+    await assert.rejects(P.readSyncRows(source), err => {
+      assert.match(err.message, /读取历史槽.*网络请求失败/);
+      assert.doesNotMatch(err.message, /alice|password-secret|dav\.example/);
+      assert.equal(err.code, 'network'); return true;
+    });
+  } finally { global.fetch = old; }
+});
+
+test('条件请求探测遇到服务端错误时显示实际 HTTP 状态', async () => {
+  const source = { name: 'x', type: 'webdav', url: 'https://dav.example/backup.json' };
+  const old = global.fetch, dav = fakeDav(); let probePuts = 0;
+  global.fetch = (url, options) => {
+    if (url.includes('.probe-') && options.method === 'PUT' && ++probePuts === 2) return Promise.resolve(new Response('', { status: 503 }));
+    return dav.fetch(url, options);
+  };
+  try {
+    await assert.rejects(P.writeRotated(source, async () => ({ sequence: 0 }), async () => '{}'), /条件创建探测返回 HTTP 503，预期 412/);
+    assert.equal([...dav.files.keys()].some(url => url.includes('-history-1')), false);
+  } finally { global.fetch = old; }
+});
+
+test('统一密码迁移保留旧设置及旧备份，主密码修改后仍可解锁', async () => {
+  const fake = loadBackground();
+  const legacyKdf = C.createKdf(10000), legacyKey = await C.deriveKey('old-backup-pass', legacyKdf);
+  const sources = [{ id: 'legacy', name: '旧源', type: 'webdav', url: 'https://dav.example/backup.json', enabled: true }];
+  const legacyConfig = await C.encryptText(JSON.stringify(sources), legacyKey, legacyKdf);
+  fake.store.set('encryptedBackupSources', legacyConfig);
+  const legacyFile = JSON.stringify(await C.encryptText(V.serialize(V.empty()), legacyKey, legacyKdf));
+  const enabled = await fake.send({ type: 'vault:enableEncryption', password: 'main-password-123' }); assert.equal(enabled.ok, true, enabled.error);
+  const pending = await fake.send({ type: 'backup:session' }); assert.equal(pending.code, 'backup-migration');
+  const wrong = await fake.send({ type: 'backup:unify', legacyPassword: 'wrong-pass' }); assert.equal(wrong.ok, false);
+  assert.deepEqual(fake.store.get('encryptedBackupSources'), legacyConfig);
+  const unified = await fake.send({ type: 'backup:unify', legacyPassword: 'old-backup-pass' });
+  assert.equal(unified.ok, true, unified.error); assert.deepEqual(unified.sources, [{ ...sources[0], backupGeneration: 'master' }]);
+  assert.deepEqual(fake.store.get('backupLegacyConfig'), legacyConfig);
+  assert.equal(JSON.parse(await C.decryptText(fake.store.get('encryptedBackupSources'), legacyKey))[0].backupGeneration, 'master');
+  assert.equal((await fake.send({ type: 'backup:decode', text: legacyFile })).ok, true);
+  const changed = await fake.send({ type: 'vault:changeMasterPassword', oldPassword: 'main-password-123', newPassword: 'new-main-password' }); assert.equal(changed.ok, true, changed.error);
+  const after = await fake.send({ type: 'backup:session' }); assert.equal(after.ok, true, after.error);
+  assert.equal(after.key, unified.key);
+  assert.equal((await fake.send({ type: 'backup:decode', text: legacyFile })).ok, true);
+  await fake.send({ type: 'vault:lock' });
+  assert.equal((await fake.send({ type: 'backup:session' })).ok, false);
+  assert.equal((await fake.send({ type: 'vault:unlock', password: 'new-main-password' })).ok, true);
+  assert.equal((await fake.send({ type: 'backup:session' })).ok, true);
+});
+
+test('统一密码新备份带密钥封装，新设备可用主密码解密，旧备份仍可用旧密码', async () => {
+  const first = loadBackground();
+  assert.equal((await first.send({ type: 'vault:enableEncryption', password: 'main-password-123' })).ok, true);
+  const session = await first.send({ type: 'backup:session' }); assert.equal(session.ok, true, session.error);
+  const plain = V.serialize(V.empty());
+  const encoded = await first.send({ type: 'backup:encode', text: plain }); assert.equal(encoded.ok, true, encoded.error);
+  assert.ok(JSON.parse(encoded.text).pwdmgKeyWrap);
+  const record = first.store.get('vaultCache'), settings = first.store.get('settings');
+  const second = loadBackground(); second.store.set('vaultCache', record); second.store.set('settings', settings);
+  const unlocked = await second.send({ type: 'vault:unlock', password: 'main-password-123' }); assert.equal(unlocked.ok, true, unlocked.error);
+  const freshSession = await second.send({ type: 'backup:session' }); assert.equal(freshSession.ok, true, freshSession.error);
+  assert.notEqual(session.key, freshSession.key);
+  const restored = await second.send({ type: 'backup:decode', text: encoded.text }); assert.equal(restored.ok, true, restored.error);
+  assert.deepEqual(V.parse(restored.text).entries, []);
+  const legacyKdf = C.createKdf(10000), legacyKey = await C.deriveKey('old-backup-pass', legacyKdf);
+  const legacy = JSON.stringify(await C.encryptText(plain, legacyKey, legacyKdf));
+  assert.equal((await second.send({ type: 'backup:decode', text: legacy })).ok, false);
+  assert.equal((await second.send({ type: 'backup:decode', text: legacy, legacyPassword: 'old-backup-pass' })).ok, true);
+});
+
+test('统一密码使用隔离的备份历史路径，保留旧路径与同步路径', () => {
+  const source = { type: 'webdav', url: 'https://dav.example/vault.json', sharedSync: true };
+  const oldPaths = P.rotationUrls(source);
+  const newPaths = P.rotationUrls({ ...source, backupGeneration: 'master' });
+  assert.match(newPaths.slots[0], /vault-bak-master-history-1\.json$/);
+  assert.match(oldPaths.slots[0], /vault-bak-history-1\.json$/);
+  assert.notEqual(oldPaths.lock, newPaths.lock);
+});
+
+test('主密码修改中断后可使用 pending 封装恢复，旧文件仍保留', async () => {
+  const fake = loadBackground();
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'main-password-123' })).ok, true);
+  const session = await fake.send({ type: 'backup:session' }); assert.equal(session.ok, true);
+  const currentWrap = fake.store.get('backupMasterWrap');
+  const pendingKdf = C.createKdf(10000), pendingKey = await C.deriveKey('next-main-password', pendingKdf);
+  fake.store.set('backupMasterPending', await C.encryptText(session.key, pendingKey, pendingKdf));
+  assert.equal((await fake.send({ type: 'backup:session' })).key, session.key);
+  assert.deepEqual(fake.store.get('backupMasterWrap'), currentWrap);
+  const file = await fake.send({ type: 'backup:encode', text: V.serialize(V.empty()) });
+  assert.equal(file.ok, true);
+  assert.equal((await fake.send({ type: 'vault:changeMasterPassword', oldPassword: 'main-password-123', newPassword: 'changed-password-123' })).ok, true);
+  assert.equal((await fake.send({ type: 'backup:decode', text: file.text })).ok, true);
 });
