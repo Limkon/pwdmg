@@ -113,7 +113,8 @@
     try { currentDav = window.PwdmgWebdav.normalizeUrl(settings.webdavUrl); } catch (_) {}
     el('opt-rotation-consent').checked = !!currentDav && settings.webdavRotationConsent === currentDav;
     el('enc-remember-chk').checked = !!settings.rememberDevice;
-    el('enc-remember-days').value = String(Number(settings.rememberDeviceDays) || 7);
+    const rememberDays = Number(settings.rememberDeviceDays);
+    el('enc-remember-days').value = String(Number.isFinite(rememberDays) ? rememberDays : 7);
     el('enc-remember-days').disabled = !settings.rememberDevice;
     updateSharedUi(settings);
   }
@@ -858,9 +859,20 @@
       return;
     }
     const remember = !!el('enc-remember-chk').checked;
-    const rawDays = Number(el('enc-remember-days').value);
-    const days = Number.isFinite(rawDays) ? rawDays : 7;
-    el('enc-remember-days').disabled = !remember;
+    const daysInput = el('enc-remember-days');
+    const value = daysInput.value.trim();
+    const days = Number(value);
+    if (remember && (!value || !Number.isInteger(days) || days < 0 || days > 365)) {
+      el('enc-remember-chk').checked = !!(state.settings && state.settings.rememberDevice);
+      daysInput.disabled = !el('enc-remember-chk').checked;
+      if (daysInput.disabled) {
+        const saved = state.settings && Number(state.settings.rememberDeviceDays);
+        daysInput.value = String(Number.isInteger(saved) && saved >= 0 && saved <= 365 ? saved : 7);
+      }
+      setMsg('enc-remember-msg', '请输入 0 至 365 的整数天数；0 表示永久', 'error');
+      return;
+    }
+    daysInput.disabled = !remember;
     const res = await sendMessage({ type: 'vault:rememberDevice', remember, days });
     if (res && res.ok) {
       state.settings = res.settings;

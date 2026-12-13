@@ -496,3 +496,16 @@ test('记住本机：过期或未写入时状态明确区分', async (t) => {
   assert.equal(forever.remember.expiresAt, null);
   assert.equal(forever.remember.expired, false);
 });
+
+test('本机记住拒绝空白或非法有效期，不能误设为永久', async () => {
+  const fake = loadBackground();
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: MASTER })).ok, true);
+  for (const days of ['', null, undefined, -1, 1.5, 366]) {
+    const result = await fake.send({ type: 'vault:rememberDevice', remember: true, days });
+    assert.equal(result.ok, false, String(days));
+    assert.match(result.error, /0 至 365/);
+    assert.notEqual(fake.store.get('settings').rememberDevice, true);
+  }
+  assert.equal((await fake.send({ type: 'vault:rememberDevice', remember: true, days: 0 })).ok, true);
+  assert.equal(fake.store.get('settings').rememberDeviceDays, 0);
+});

@@ -629,3 +629,52 @@ test('旧设置仅在点击打开时安全询问密码，取消不迁移数据',
   assert.equal(w.document.querySelector('dialog'), null);
   dom.window.close();
 });
+
+test('新备份不会回退到旧单文件，损坏的新槽也不会被覆盖', async () => {
+  const old = global.fetch, dav = fakeDav(); global.fetch = dav.fetch;
+  const source = { name: 'dav', type: 'webdav', url: 'https://dav.example/vault.json', sharedSync: true, backupGeneration: 'master' };
+  const paths = P.rotationUrls(source), legacy = JSON.stringify({ sequence: 17 });
+  dav.seed(paths.base, legacy);
+  const verify = async text => JSON.parse(text);
+  try {
+    await assert.rejects(P.readRotated(source, verify), /没有找到备份文件/);
+    assert.equal(dav.calls.some(c => c.url === paths.base && c.method === 'GET'), false);
+    dav.seed(paths.slots[0], '损坏的备份');
+    await assert.rejects(P.readRotated(source, verify), /无可验证/);
+    await assert.rejects(P.writeRotated(source, verify, async sequence => JSON.stringify({ sequence })), /历史文件均无法验证/);
+    assert.equal(dav.files.get(paths.base).text, legacy);
+    assert.equal(dav.files.get(paths.slots[0]).text, '损坏的备份');
+    assert.equal(dav.files.has(paths.slots[1]), false);
+  } finally { global.fetch = old; }
+});
+
+test('S3 同步密钥参数变化时保留本地解锁，同一主密码可重新验证同步', async () => {
+  const fake = loadBackground();
+  assert.equal((await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://site.example', username: 'alice', password: 'secret' } })).ok, true);
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'same-password' })).ok, true);
+  const plain = (await fake.send({ type: 'vault:export' })).text;
+  const kdf = C.createKdf(10000), key = await C.deriveKey('same-password', kdf);
+  let body = JSON.stringify(await C.encryptText(plain, key, kdf)), version = 1;
+  const old = global.fetch;
+  global.fetch = async (url, options) => {
+    if (options.method === 'GET') return new Response(body, { headers: { etag: '"v' + version + '"' } });
+    if (options.method === 'PUT') {
+      if (options.headers['if-match'] !== '"v' + version + '"') return new Response('', { status: 412 });
+      body = options.body; version++; return new Response('', { headers: { etag: '"v' + version + '"' } });
+    }
+    throw new Error('unexpected request');
+  };
+  try {
+    fake.store.set('settings', { syncSource: s3({ sharedSync: true }) });
+    const failure = await fake.send({ type: 'vault:sync' });
+    assert.equal(failure.code, 'bad-key');
+    assert.equal((await fake.send({ type: 'vault:list' })).locked, false);
+    assert.equal((await fake.send({ type: 'vault:lock' })).ok, true);
+    const unlocked = await fake.send({ type: 'vault:unlock', password: 'same-password' });
+    assert.equal(unlocked.ok, true, unlocked.error);
+    const synced = await fake.send({ type: 'vault:sync' }); assert.equal(synced.ok, true, synced.error);
+    const decoded = await C.decryptText(JSON.parse(body), key);
+    assert.equal(V.parse(decoded).entries[0].username, 'alice');
+    assert.equal((await fake.send({ type: 'vault:list' })).locked, false);
+  } finally { global.fetch = old; }
+});
