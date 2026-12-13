@@ -1201,3 +1201,16 @@ test('弹窗：状态栏显示「本机已记住 · 还剩 N 天」', { skip }, 
   assert.match(text, /还剩 3 天/);
   dom.window.close();
 });
+
+test('设置页：备份与恢复置顶并保留主 WebDAV 同步配置', { skip }, () => {
+  const dom = new JSDOM(read('src/options/options.html'));
+  const document = dom.window.document;
+  const cards = [...document.querySelectorAll('main > section.card')];
+  assert.deepEqual(cards.map((card) => card.querySelector('h2').textContent.trim().replace(/\s+/g, ' ')), [
+    '1 · 备份与恢复', '2 · 主密码加密（AES-GCM）', '3 · 记录与填充', '4 · 同步与数据', '5 · 密码库',
+  ]);
+  assert.ok(cards[0].querySelector('details #wd-url'));
+  assert.ok(cards[0].querySelector('details #save-conn'));
+  assert.ok(cards[0].querySelector('#backup-upload'));
+  dom.window.close();
+});
