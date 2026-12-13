@@ -310,7 +310,7 @@ test('弹窗：未配置 WebDAV 时显示提示，可手动保存账号', { skip
   window.eval(read('src/popup/popup.js'));
 
   await until(() => window.document.getElementById('banner').hidden === false, '显示未配置提示');
-  assert.match(window.document.getElementById('banner-text').textContent, /尚未配置 WebDAV/);
+  assert.match(window.document.getElementById('banner-text').textContent, /尚未配置同步源/);
 
   // 打开手动添加表单
   window.document.getElementById('add-toggle').click();
@@ -428,6 +428,7 @@ test('设置页：回填配置、保存并测试连接、渲染密码库', { ski
       if (message.type === 'vault:test') {
         return { ok: true, exists: true, bytes: 2048, message: '连接成功，已找到远端文件' };
       }
+      if (message.type === 'vault:pull') return { ok: false, error: '尚未配置 WebDAV 地址' };
       return { ok: true };
     },
   });
@@ -464,6 +465,10 @@ test('设置页：回填配置、保存并测试连接、渲染密码库', { ski
   assert.equal(calls.permissions[0].origins[0], 'https://dav.example.com/*');
   assert.ok(storedSettings, '设置已写入 storage');
   assert.equal(storedSettings.webdavUrl, settings.webdavUrl);
+
+  window.confirm = () => true;
+  window.document.getElementById('btn-pull').click();
+  await until(() => /尚未配置同步源/.test(window.document.getElementById('sync-status').textContent), '显示主同步配置提示');
 
   dom.window.close();
 });
@@ -1212,5 +1217,7 @@ test('设置页：备份与恢复置顶并保留主 WebDAV 同步配置', { skip
   assert.ok(cards[0].querySelector('details #wd-url'));
   assert.ok(cards[0].querySelector('details #save-conn'));
   assert.ok(cards[0].querySelector('#backup-upload'));
+  assert.equal(document.querySelector('#main-webdav').open, true);
+  assert.match(read('src/options/options.css'), /input:not\(\[type\]\)/);
   dom.window.close();
 });

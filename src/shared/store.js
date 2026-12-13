@@ -26,6 +26,8 @@
   const DEFAULT_SETTINGS = {
     // WebDAV
     webdavUrl: '',
+    syncSource: null,
+    syncSourceId: '',
     username: '',
     password: '',
     authType: 'basic', // 'basic' | 'bearer' | 'none'
@@ -61,6 +63,14 @@
     const sharedMode = !!s.sharedMode;
     const out = {
       webdavUrl: String(s.webdavUrl || '').trim(),
+      syncSourceId: String(s.syncSourceId || ''),
+      syncSource: s.syncSource && ['s3', 'r2'].includes(s.syncSource.type) && s.syncSource.sharedSync ? {
+        name: String(s.syncSource.name || ''), type: s.syncSource.type, sharedSync: true,
+        endpoint: String(s.syncSource.endpoint || ''), accountId: String(s.syncSource.accountId || ''),
+        bucket: String(s.syncSource.bucket || ''), region: String(s.syncSource.region || ''),
+        prefix: String(s.syncSource.prefix || ''), accessKeyId: String(s.syncSource.accessKeyId || ''),
+        secretAccessKey: String(s.syncSource.secretAccessKey || ''),
+      } : null,
       username: String(s.username || ''),
       password: String(s.password || ''),
       authType: ['basic', 'bearer', 'none'].includes(s.authType) ? s.authType : 'basic',

@@ -34,6 +34,9 @@
   const Crypto = g.PwdmgCrypto;
   const S = g.PwdmgStore;
 
+  const hasSyncSource = settings => !!(settings.syncSource || settings.webdavUrl);
+  const syncClient = settings => settings.syncSource ? g.PwdmgBackupProviders.createSyncClient(settings.syncSource) : D.createClient(settings);
+
   const BACKUP_ALARM = 'pwdmg-backup';
   const SYNC_ALARM = 'pwdmg-sync';
   const RETRY_ALARM = 'pwdmg-retry';
@@ -144,7 +147,7 @@
     let color = BADGE_COLOR.ok;
     let title = '秦二密码管理 · WebDAV 同步';
 
-    if (!s.webdavUrl) {
+    if (!hasSyncSource(s)) {
       title += '（未配置 WebDAV）';
     } else if (isLocked(c)) {
       text = '锁';
@@ -471,7 +474,7 @@
     const key = c.key || (await getKey(c));
     if (c.encrypted && (!key || !c.kdf)) return { ok: false, code: 'locked', error: '请先解锁' };
 
-    const client = D.createClient(settings);
+    const client = syncClient(settings);
     let previous = '';
     let written = null;
     let writtenRev = c.rev || 0;
@@ -667,7 +670,7 @@
     const settings = await S.getSettings();
     const c = await getCache();
 
-    if (!settings.webdavUrl) {
+    if (!hasSyncSource(settings)) {
       await refreshBadge();
       return { ok: false, configured: false, error: '尚未配置 WebDAV 地址' };
     }
@@ -683,7 +686,7 @@
     const changedMeanwhile = () => (c.rev || 0) !== startRev;
 
     try {
-      const client = D.createClient(settings);
+      const client = syncClient(settings);
       const key = c.key || (await getKey(c));
       const first = await readRemoteVault(client, key);
 
@@ -849,7 +852,7 @@
   async function probeRemoteState() {
     const settings = await S.getSettings();
     const c = await getCache();
-    if (!settings.webdavUrl) return c;
+    if (!hasSyncSource(settings)) return c;
     if (c.encrypted || c.lastSyncAt || c.dirty) return c;
     await syncNow().catch(() => undefined);
     return c;
@@ -859,7 +862,7 @@
     if (initialSyncStarted) return;
     const settings = await S.getSettings();
     const c = await getCache();
-    if (!settings.webdavUrl) return;
+    if (!hasSyncSource(settings)) return;
     if (isLocked(c)) return;
     if (c.lastSyncAt || c.dirty) return;
     if (Date.now() - lastAttemptAt < 20000) return;
@@ -879,7 +882,7 @@
     } catch (err) {
       /* ignore */
     }
-    if (settings.webdavUrl) {
+    if (hasSyncSource(settings)) {
       try {
         api.alarms.create(SYNC_ALARM, {
           delayInMinutes: Math.max(1, settings.syncIntervalMin),
@@ -1173,9 +1176,9 @@
     // 已有本地密文时直接用本地信封验证，不必每次访问远端（快路径）；
     // 全新设备没有本地缓存，必须先从远端拿信封再解锁。
     if (!kdf) {
-      if (settings.webdavUrl) {
+      if (hasSyncSource(settings)) {
         try {
-          const client = D.createClient(settings);
+          const client = syncClient(settings);
           const remote = await client.read();
           const remoteEnvelope = remote.exists ? Crypto.parseEnvelope(remote.text) : null;
           if (remoteEnvelope) {
@@ -1211,9 +1214,9 @@
     // 全新设备没有本地密文一种情形：本地验证失败时，
     // 用远端信封兜底（另一台设备改过主密码时本地 KDF 已失效，
     // 重新拿远端 KDF 可救回这次解锁；失败则按主密码错误处理）。
-    if (!verified && settings.webdavUrl) {
+    if (!verified && hasSyncSource(settings)) {
       try {
-        const client = D.createClient(settings);
+        const client = syncClient(settings);
         const remote = await client.read();
         envelope = remote.exists ? Crypto.parseEnvelope(remote.text) : null;
         if (envelope) {
@@ -1419,7 +1422,7 @@
     const settings = await S.getSettings();
 
     // 没有配置远端时只换本地密钥
-    if (!settings.webdavUrl) {
+    if (!hasSyncSource(settings)) {
       const oldLocalKey = c.key || (await getKey(c));
       const localKdf = Crypto.createKdf();
       const localKey = await Crypto.deriveKey(newPassword, localKdf);
@@ -1450,7 +1453,7 @@
       c.dirty = true; // 防止并发同步用旧密钥覆盖
       bumpRev(c);
       const rewriteRev = c.rev || 0;
-      const client = D.createClient(settings);
+      const client = syncClient(settings);
       const rewritten = await reencryptRemote(client, settings, c.vault, oldKey, {
         encrypted: true,
         key,
@@ -1511,7 +1514,7 @@
       const settings = await S.getSettings();
       for (const source of enabled) {
         try {
-          if ((!source.type || source.type === 'webdav') && settings.webdavUrl && D.normalizeUrl(source.url) === D.normalizeUrl(settings.webdavUrl)) throw new Error('备份地址与主密码库地址相同，已阻止覆盖');
+          if ((!source.type || source.type === 'webdav') && settings.webdavUrl && D.normalizeUrl(source.sharedSync ? g.PwdmgBackupProviders.backupUrl(source.url) : source.url) === D.normalizeUrl(settings.webdavUrl)) throw new Error('备份地址与主密码库地址相同，已阻止覆盖');
           const result = await g.PwdmgBackupProviders.transfer(source, 'backup', text);
           if (result.remoteRef) {
             source.remoteRef = result.remoteRef;
@@ -1540,7 +1543,7 @@
       const locked = isLocked(c);
       return {
         ok: true,
-        configured: !!settings.webdavUrl,
+        configured: !!hasSyncSource(settings),
         encrypted: !!c.encrypted,
         locked,
         dirty: !!c.dirty,
@@ -1605,13 +1608,13 @@
       const locked = isLocked(c);
       const url = senderWebUrl(message, sender);
       const entries = !locked && url ? V.find(c.vault, url, settings) : [];
-      const pending = !!(settings.webdavUrl && !c.lastSyncAt && !c.dirty && !locked);
+      const pending = !!(hasSyncSource(settings) && !c.lastSyncAt && !c.dirty && !locked);
       if (pending) ensureInitialSync().catch(() => undefined);
 
       return {
         ok: true,
         host: U.hostOf(url),
-        configured: !!settings.webdavUrl,
+        configured: !!hasSyncSource(settings),
         pending,
         locked,
         dirty: !!c.dirty,
@@ -1708,7 +1711,7 @@
       const locked = isLocked(c);
       return {
         ok: true,
-        configured: !!settings.webdavUrl,
+        configured: !!hasSyncSource(settings),
         dirty: !!c.dirty,
         lastSyncAt: c.lastSyncAt,
         lastError: c.lastError,
@@ -1770,9 +1773,9 @@
 
     async 'vault:test'(message) {
       const settings = message.settings ? S.normalizeSettings(message.settings) : await S.getSettings();
-      if (!settings.webdavUrl) return { ok: false, error: '请先填写 WebDAV 文件地址' };
+      if (!hasSyncSource(settings)) return { ok: false, error: '请先填写 WebDAV 文件地址' };
       try {
-        const client = D.createClient(settings);
+        const client = syncClient(settings);
         const info = await client.testConnection();
         let encrypted = false;
         try {
@@ -1790,7 +1793,7 @@
     async 'vault:push'() {
       return serialize(async () => {
       const settings = await S.getSettings();
-      if (!settings.webdavUrl) return { ok: false, configured: false, error: '尚未配置 WebDAV 地址' };
+      if (!hasSyncSource(settings)) return { ok: false, configured: false, error: '尚未配置 WebDAV 地址' };
       const c = await getCache();
       if (isLocked(c)) return { ok: false, code: 'locked', error: '请先解锁' };
       return forcePushLocal(c, settings);
@@ -1843,7 +1846,7 @@
       await refreshBadge();
 
       const settings = await S.getSettings();
-      if (!settings.webdavUrl) {
+      if (!hasSyncSource(settings)) {
         return { ok: true, entries: vault.entries.length, sync: { ok: false, pending: true } };
       }
       // 恢复是「回到那一次」，不能和远端再合并回来，所以强制覆盖
@@ -1857,6 +1860,38 @@
       return { ok: true };
     },
 
+    async 'sync:activateSource'(message) {
+      const task = backupChain.then(async () => {
+      const data = await api.storage.local.get('encryptedBackupSources');
+      if (!data.encryptedBackupSources || !message.key) throw new Error('请先解锁存储源设置');
+      const key = await Crypto.importKey(message.key);
+      const sources = JSON.parse(await Crypto.decryptText(data.encryptedBackupSources, key));
+      const source = Array.isArray(sources) && sources.find(item => item.id === (message.source && message.source.id));
+      if (!source || !source.sharedSync || !['webdav', 's3', 'r2'].includes(source.type)) throw new Error('请选择已保存的共享同步源');
+      g.PwdmgBackupProviders.validate(source);
+      if (source.type === 'webdav') {
+        const primary = D.normalizeUrl(source.url);
+        for (const other of sources) {
+          if (other.id === source.id || (other.type && other.type !== 'webdav')) continue;
+          const backupUrl = other.sharedSync ? g.PwdmgBackupProviders.backupUrl(other.url) : other.url;
+          if (D.normalizeUrl(backupUrl) === primary) throw new Error('同步文件与已有备份地址相同，已阻止操作');
+        }
+      }
+      await serialize(async () => {
+        const c = await getCache();
+        c.dirty = true; bumpRev(c); await persist();
+        const patch = source.type === 'webdav'
+          ? { syncSource: null, syncSourceId: source.id, noIfMatch: false, webdavUrl: source.url, authType: 'basic', username: source.username || '', password: source.secret || '', token: '' }
+          : { syncSource: source, syncSourceId: source.id, noIfMatch: false, webdavUrl: '', username: '', password: '', token: '' };
+        await S.saveSettings(patch);
+      });
+      await setupAlarm(); await refreshBadge();
+      requestSync().catch(() => undefined);
+      return { ok: true };
+      });
+      backupChain = task.catch(() => undefined);
+      return task;
+    },
     async 'backup:run'(message) { return runBackup(message.key); },
     async 'backup:saveSources'(message) {
       const task = backupChain.then(async () => {
@@ -1871,7 +1906,27 @@
           if (old && source.type === 'telegram' && source.botToken === old.botToken && source.chatId === old.chatId && !source.resetRef) source.remoteRef = old.remoteRef;
           delete source.resetRef;
         }
-        await api.storage.local.set({ encryptedBackupSources: await Crypto.encryptText(JSON.stringify(sources), key, message.kdf) });
+        // Keep the active shared source in sync with edits and remove its credentials on deletion.
+        // Serialize with vault operations so an edit cannot race a remote write.
+        await serialize(async () => {
+          const settings = await S.getSettings();
+          const active = settings.syncSourceId && sources.find(source => source.id === settings.syncSourceId);
+          if (settings.syncSourceId && active) {
+            if (!active.sharedSync || !['webdav', 's3', 'r2'].includes(active.type)) throw new Error('同步源配置无效');
+            g.PwdmgBackupProviders.validate(active);
+          }
+          await api.storage.local.set({ encryptedBackupSources: await Crypto.encryptText(JSON.stringify(sources), key, message.kdf) });
+          if (settings.syncSourceId) {
+            const oldActive = previous.find(source => source.id === settings.syncSourceId);
+            if (active && JSON.stringify(active) !== JSON.stringify(oldActive)) {
+              const c = await getCache(); c.dirty = true; bumpRev(c); await persist();
+            }
+            const patch = !active ? { syncSourceId: '', syncSource: null, webdavUrl: '', username: '', password: '', token: '' }
+              : active.type === 'webdav' ? { syncSource: null, webdavUrl: active.url, authType: 'basic', username: active.username || '', password: active.secret || '', token: '' }
+              : { syncSource: active, webdavUrl: '', username: '', password: '', token: '' };
+            await S.saveSettings(patch);
+          }
+        });
         return { ok: true, sources };
       });
       backupChain = task.catch(() => undefined);
@@ -1892,7 +1947,7 @@
       await persist();
       await refreshBadge();
       const settings = await S.getSettings();
-      const sync = settings.webdavUrl ? await forcePushLocal(c, settings) : { ok: false, pending: true };
+      const sync = hasSyncSource(settings) ? await forcePushLocal(c, settings) : { ok: false, pending: true };
       return { ok: true, entries: vault.entries.length, sync };
       });
     },
@@ -1956,12 +2011,12 @@
     async 'vault:pull'() {
       return serialize(async () => {
         const settings = await S.getSettings();
-        if (!settings.webdavUrl) return { ok: false, error: '尚未配置 WebDAV 地址' };
+        if (!hasSyncSource(settings)) return { ok: false, error: '尚未配置 WebDAV 地址' };
         const c = await getCache();
         if (isLocked(c)) return { ok: false, code: 'locked', error: '请先解锁' };
         const rev = c.rev || 0;
         const key = c.key || (await getKey(c));
-        const remote = await readRemoteVault(D.createClient(settings), key);
+        const remote = await readRemoteVault(syncClient(settings), key);
         if (!remote.exists) return { ok: false, error: '远端文件不存在，本地数据未更改' };
         if (remote.locked) return { ok: false, code: 'locked', error: '远端已加密，请先解锁；本地数据未更改' };
         if ((c.rev || 0) !== rev || isLocked(c)) return { ok: false, error: '读取期间本地数据已变化，请重新操作' };
@@ -2040,7 +2095,7 @@
       }
       // 闲置分钟数 / 共享模式开关可能刚被改掉，按最新值重设检测间隔
       await syncIdleWatch();
-      if (settings.webdavUrl) {
+      if (hasSyncSource(settings)) {
         const c = await getCache();
         if (!isLocked(c)) requestSync().catch(() => undefined);
       }

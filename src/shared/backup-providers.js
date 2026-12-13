@@ -60,10 +60,20 @@
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
     return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   }
-  async function s3(source, method, body) {
+  // Shared sources use distinct objects; legacy backup sources keep their old path.
+  function backupUrl(url) {
+    const u = https(url);
+    const path = u.pathname;
+    if (!path || path.endsWith('/')) throw new Error('请输入主密码库文件地址');
+    const slash = path.lastIndexOf('/'), dot = path.lastIndexOf('.');
+    if (dot <= slash + 1 || dot === path.length - 1) throw new Error('共享 WebDAV 同步地址必须是带扩展名的文件，例如 vault.json');
+    u.pathname = path.slice(0, dot) + '-bak' + path.slice(dot);
+    return u.href;
+  }
+  async function s3(source, method, body, options) {
     const base = endpoint(source);
     const virtual = source.type === 's3' && !source.endpoint;
-    const key = [String(source.prefix || '').replace(/^\/+|\/+$/g, ''), 'pwdmg-backup.json'].filter(Boolean).join('/');
+    const key = [String(source.prefix || '').replace(/^\/+|\/+$/g, ''), (source.sharedSync ? ((options && options.sync) ? 'pwdmg.json' : 'pwdmg-bak.json') : 'pwdmg-backup.json')].filter(Boolean).join('/');
     const encode = str => encodeURIComponent(str).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
     const path = base.pathname.replace(/\/$/, '') + '/' + (virtual ? '' : encode(source.bucket) + '/') + key.split('/').map(encode).join('/');
     const url = new URL(base.origin + path);
@@ -77,8 +87,18 @@
     const k2 = await hmac(k1, region), k3 = await hmac(k2, 's3'), k4 = await hmac(k3, 'aws4_request');
     headers.authorization = 'AWS4-HMAC-SHA256 Credential=' + source.accessKeyId + '/' + scope + ', SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=' + hex(await hmac(k4, toSign));
     if (body != null) headers['content-type'] = 'application/json';
+    if (options && options.conditional !== false) {
+      if (options.etag) headers['if-match'] = options.etag;
+      else if (options.createOnly) headers['if-none-match'] = '*';
+    }
     const response = await fetchSafe(url.href, { method, headers, body: body == null ? undefined : body });
+    if (options && options.sync && method === 'GET' && response.status === 404) return { exists: false, text: '', etag: null };
+    if (response.status === 412 || (options && options.sync && response.status === 409)) {
+      const err = new Error('对象已被其他设备修改（HTTP ' + response.status + '）'); err.code = 'conflict'; throw err;
+    }
     if (!response.ok && !(method === 'HEAD' && response.status === 404)) throw new Error('S3 请求失败（HTTP ' + response.status + '）');
+    const etag = response.headers.get('etag');
+    if (options && options.sync) return method === 'GET' ? { exists: true, text: await readLimited(response), etag, etagWeak: /^W\//i.test(etag || '') } : { etag };
     return method === 'GET' ? { text: await readLimited(response) } : {};
   }
   async function telegramCall(source, method, init) {
@@ -128,9 +148,24 @@
     const method = action === 'test' ? 'HEAD' : action === 'backup' ? 'PUT' : 'GET';
     if (source.type === 's3' || source.type === 'r2') return s3(source, method, body);
     const auth = btoa(String.fromCharCode(...encoder.encode((source.username || '') + ':' + (source.secret || ''))));
-    const response = await fetchSafe(source.url, { method, headers: { Authorization: 'Basic ' + auth, ...(body != null ? { 'Content-Type': 'application/json' } : {}) }, body: body == null ? undefined : body });
+    const response = await fetchSafe(source.sharedSync ? backupUrl(source.url) : source.url, { method, headers: { Authorization: 'Basic ' + auth, ...(body != null ? { 'Content-Type': 'application/json' } : {}) }, body: body == null ? undefined : body });
     if (!response.ok && !(method === 'HEAD' && response.status === 404)) throw new Error('WebDAV 请求失败（HTTP ' + response.status + '）');
     return method === 'GET' ? { text: await readLimited(response) } : {};
   }
-  return { validate, endpoint, transfer };
+  function createSyncClient(source) {
+    validate(source);
+    if (!source.sharedSync || !['s3', 'r2'].includes(source.type)) throw new Error('此存储源不支持对象存储同步');
+    return {
+      read: () => s3(source, 'GET', null, { sync: true }),
+      write: (body, options) => {
+        if (options && options.conditional !== false && /^W\//i.test(options.etag || '')) throw new Error('对象存储返回弱 ETag，无法安全条件写入');
+        return s3(source, 'PUT', body, { ...options, sync: true });
+      },
+      async testConnection() {
+        const result = await this.read();
+        return { ok: true, exists: result.exists, bytes: new TextEncoder().encode(result.text).length, etag: result.etag, etagWeak: result.etagWeak, message: result.exists ? '连接成功，已找到远端文件' : '连接成功，远端文件尚不存在' };
+      },
+    };
+  }
+  return { validate, endpoint, transfer, backupUrl, createSyncClient };
 });

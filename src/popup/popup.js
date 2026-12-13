@@ -139,7 +139,7 @@
 
     if (!res.configured) {
       banner.hidden = false;
-      text.textContent = '尚未配置 WebDAV，账号只保存在本机缓存里。';
+      text.textContent = '尚未配置同步源，账号只保存在本机缓存里。';
       action.hidden = false;
       action.textContent = '前往设置';
       action.onclick = openOptions;
@@ -182,7 +182,7 @@
       return;
     }
     if (!res.configured) {
-      setPersistentStatus('未配置 WebDAV · 仅本机保存' + tail, false);
+      setPersistentStatus('未配置同步源 · 仅本机保存' + tail, false);
       return;
     }
     if (res.lastError) {
@@ -493,7 +493,7 @@
 
   async function syncNow() {
     if (!state.configured) {
-      setStatus('请先在设置里配置 WebDAV', { error: true, transient: true });
+      setStatus('请先在设置里配置同步源', { error: true, transient: true });
       return;
     }
     const btn = el('sync-btn');
