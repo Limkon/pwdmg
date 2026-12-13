@@ -23,6 +23,7 @@
       '/src/shared/webdav.js',
       '/src/shared/crypto.js',
       '/src/shared/backup-providers.js',
+      '/src/shared/main-sync.js',
       '/src/shared/store.js'
     );
   }
@@ -35,7 +36,15 @@
   const S = g.PwdmgStore;
 
   const hasSyncSource = settings => !!(settings.syncSource || settings.webdavUrl);
-  const syncClient = settings => settings.syncSource ? g.PwdmgBackupProviders.createSyncClient(settings.syncSource) : D.createClient(settings);
+  const syncClient = settings => {
+    if (settings.syncSource) return g.PwdmgBackupProviders.createSyncClient(settings.syncSource);
+    const client = D.createClient(settings);
+    const source = { name: '主同步', type: 'webdav', mainSync: true, url: client.url,
+      username: settings.username, secret: settings.password, authType: settings.authType, token: settings.token };
+    client.rotation = g.PwdmgMainSync.create(source, g.PwdmgBackupProviders, Crypto, V);
+    client.rotationConsent = settings.webdavRotationConsent === client.url;
+    return client;
+  };
 
   const BACKUP_ALARM = 'pwdmg-backup';
   const SYNC_ALARM = 'pwdmg-sync';
@@ -376,15 +385,17 @@
 
   async function rememberHistoryInternal(kind, text) {
     let value = String(text == null ? '' : text);
-    if (!value.trim()) return;
+    if (!value.trim()) return false;
     const c = await getCache();
     if (c.encrypted && !Crypto.parseEnvelope(value)) {
       const key = c.key || (await getKey(c));
       if (!key || !c.kdf) throw lockedError('无法安全保存快照：请先解锁');
       value = Crypto.serializeEnvelope(await Crypto.encryptText(value, key, c.kdf));
     }
+    // Do not evict existing snapshots when a new one cannot fit at all.
+    if (value.length > HISTORY_MAX_BYTES) return false;
     const list = await S.readHistory();
-    if (list.length && list[0].text === value) return;
+    if (list.length && list[0].text === value) return true;
     const entry = { at: U.nowIso(), kind: String(kind || 'snapshot'), bytes: value.length, text: value };
     list.unshift(entry);
 
@@ -396,6 +407,13 @@
       kept.push(item);
     }
     await S.writeHistory(kept);
+    return kept.includes(entry);
+  }
+
+  async function snapshotRemoteBeforeWrite(text) {
+    if (text && !(await rememberHistory('remote', text))) {
+      throw new Error('远端内容过大，无法保存安全快照；为防止中断导致数据丢失，已停止覆盖');
+    }
   }
 
   // Older versions stored local snapshots in plaintext even for encrypted vaults.
@@ -475,26 +493,27 @@
     if (c.encrypted && (!key || !c.kdf)) return { ok: false, code: 'locked', error: '请先解锁' };
 
     const client = syncClient(settings);
-    let previous = '';
     let written = null;
     let writtenRev = c.rev || 0;
 
     try {
-      const compat = !!settings.noIfMatch;
+      const compat = !!settings.noIfMatch && !client.rotation;
       const maxAttempts = compat ? 1 : 3;
       for (let attempt = 0; attempt < maxAttempts && !written; attempt++) {
         const conditional = !compat;
         let etag = null;
         let remoteText = '';
+        let remoteSnapshot = '';
         let remoteMissing = false;
         let remoteExists = false;
         try {
-          const remote = await client.read();
+          const remote = client.rotation ? await client.rotation.readForForce(key) : await client.read();
           remoteExists = remote.exists;
           remoteMissing = !remote.exists;
           if (remote.exists) {
             etag = remote.etag || null;
             remoteText = remote.text || '';
+            remoteSnapshot = client.rotation && remote.vault ? V.serialize(remote.vault) : remoteText;
           }
         } catch (err) {
           // HTML 响应无法获取可靠的条件写入标识，仅允许用户明确选择兼容模式后覆盖。
@@ -504,8 +523,11 @@
         }
 
         try {
+          if (remoteExists && remoteSnapshot) await snapshotRemoteBeforeWrite(remoteSnapshot);
+          // A failed or unverifiable forced write must remain pending locally.
+          if (!c.dirty) { c.dirty = true; await persist(); }
           writtenRev = c.rev || 0;
-          written = await writeVault(client, settings, c.vault, conditional ? etag : null, {
+          written = await writeVault(client, settings, c.vault, client.rotation ? etag : conditional ? etag : null, {
             encrypted: c.encrypted,
             key,
             kdf: c.kdf,
@@ -513,7 +535,6 @@
             createOnly: remoteMissing,
             remoteExists,
           });
-          if (remoteText) previous = remoteText;
         } catch (err) {
           // 后台自动同步可能正在上传，etag 过期就拿最新的再覆盖一次
           if (err.code !== 'conflict' || !conditional) throw err;
@@ -521,9 +542,8 @@
       }
       if (!written) throw new Error('覆盖远端失败：重试次数已用尽');
 
-      if (previous) await rememberHistory('remote', previous);
       c.key = c.encrypted ? key : c.key;
-      c.etag = written.etag || null;
+      c.etag = client.rotation ? null : written.etag || null;
       c.dirty = (c.rev || 0) !== writtenRev;
       c.lastError = null;
       c.lastSyncAt = U.nowIso();
@@ -540,6 +560,7 @@
   }
 
   async function readRemoteVault(client, key) {
+    if (client.rotation) return client.rotation.read(key);
     const remote = await client.read();
     if (!remote.exists) {
       return { exists: false, etag: null, vault: V.empty(), encrypted: false, envelope: null, locked: false, text: '' };
@@ -587,6 +608,16 @@
       if (!mode.key || !mode.kdf) throw lockedError();
       body = Crypto.serializeEnvelope(await Crypto.encryptText(text, mode.key, mode.kdf));
     }
+    if (client.rotation) {
+      if (!client.rotationConsent) throw new Error('WebDAV 已启用安全多槽同步；请先在设置中确认所有旧版设备已升级或停止同步');
+      if (settings.createDirs) await client.ensureDirs();
+      const result = await client.rotation.write(etag, text, mode || {}, mode && (mode.readKey || mode.key));
+      if (result.warning) {
+        const c = await getCache();
+        c.notice = result.warning.replace(/备份/g, '同步');
+      }
+      return { etag: null };
+    }
     // 兼容模式（settings.noIfMatch）下不带 If-Match：有些服务器的 ETag 是弱校验符
     // 或者每次都变，带条件写永远 412。mode.conditional 可以让调用方强制指定。
     const conditional =
@@ -594,17 +625,27 @@
     if (conditional && mode && mode.remoteExists && !etag) {
       throw new Error('远端未提供 ETag，无法安全条件写入；如确认风险，可手动启用兼容模式');
     }
-    return client.write(body, {
+    const written = await client.write(body, {
       etag: conditional ? etag : null,
       conditional,
       createOnly: conditional && !!(mode && mode.createOnly),
       createDirs: settings.createDirs,
     });
+    // A successful PUT response does not prove that an interrupted or faulty
+    // WebDAV server stored the entire body. Never mark such a write as synced.
+    if (!settings.syncSource) {
+      const checked = await client.read();
+      if (!checked.exists || checked.text !== body) {
+        throw new Error('远端写入后回读不一致：本地数据和覆盖前快照已保留，请检查远端文件');
+      }
+      return Object.assign({}, written, { etag: checked.etag || written.etag || null });
+    }
+    return written;
   }
 
   async function pushMerged(client, settings, localVault, firstRemote, mode) {
     let remote = firstRemote;
-    const compat = !!settings.noIfMatch;
+    const compat = !!settings.noIfMatch && !client.rotation;
     // 兼容模式必须由用户明确开启；冲突重试耗尽时不能自动无条件覆盖。
     const maxAttempts = compat ? 1 : 3;
 
@@ -613,11 +654,12 @@
       const remoteVault = remote && remote.vault ? remote.vault : V.empty();
       const merged = V.merge(remoteVault, localVault);
       try {
+        if (remote && remote.exists && remote.text) await snapshotRemoteBeforeWrite(client.rotation && remote.vault ? V.serialize(remote.vault) : remote.text);
         const res = await writeVault(
           client,
           settings,
           merged,
-          conditional ? remote && remote.etag : null,
+          client.rotation ? remote && remote.etag : conditional ? remote && remote.etag : null,
           Object.assign({}, mode, { conditional, createOnly: !!(remote && !remote.exists), remoteExists: !!(remote && remote.exists) })
         );
         return { vault: merged, etag: res.etag };
@@ -689,6 +731,7 @@
       const client = syncClient(settings);
       const key = c.key || (await getKey(c));
       const first = await readRemoteVault(client, key);
+      if (first.fallback) c.notice = '部分 WebDAV 同步历史无法验证，已回退到可用版本；请保留所有远端文件并检查数据。';
 
       if (first.locked) {
         c.encrypted = true;
@@ -752,8 +795,6 @@
         });
         resultVault = pushed.vault;
         etag = pushed.etag;
-        // 覆盖前的内容留一份，远端写坏 / 误删时能救回来
-        if (first.exists && first.text) await rememberHistory('remote', first.text);
       } else {
         resultVault = V.merge(first.vault || V.empty(), c.vault);
       }
@@ -767,7 +808,7 @@
         c.dirty = false;
       }
       if (beforeSyncVault !== V.serialize(c.vault)) scheduleAutoBackup();
-      c.etag = etag || c.etag || null;
+      c.etag = client.rotation ? null : etag || c.etag || null;
       c.lastSyncAt = U.nowIso();
       c.lastError = null;
       consecutiveFailures = 0;
@@ -1179,8 +1220,8 @@
       if (hasSyncSource(settings)) {
         try {
           const client = syncClient(settings);
-          const remote = await client.read();
-          const remoteEnvelope = remote.exists ? Crypto.parseEnvelope(remote.text) : null;
+          const remote = client.rotation ? await client.rotation.read() : await client.read();
+          const remoteEnvelope = remote.exists ? (client.rotation ? remote.envelope : Crypto.parseEnvelope(remote.text)) : null;
           if (remoteEnvelope) {
             envelope = remoteEnvelope;
             kdf = remoteEnvelope.kdf;
@@ -1217,12 +1258,12 @@
     if (!verified && hasSyncSource(settings)) {
       try {
         const client = syncClient(settings);
-        const remote = await client.read();
-        envelope = remote.exists ? Crypto.parseEnvelope(remote.text) : null;
+        const remote = client.rotation ? await client.rotation.read(null, password) : await client.read();
+        envelope = remote.exists ? (client.rotation ? remote.envelope : Crypto.parseEnvelope(remote.text)) : null;
         if (envelope) {
           kdf = envelope.kdf;
-          key = await Crypto.deriveKey(password, kdf);
-          localVault = V.parse(await Crypto.decryptText(envelope, key));
+          key = client.rotation ? remote.key : await Crypto.deriveKey(password, kdf);
+          localVault = client.rotation ? remote.vault : V.parse(await Crypto.decryptText(envelope, key));
           verified = true;
         }
       } catch (err) {
@@ -1361,34 +1402,34 @@
    * 用于修改主密码（不能用普通 performSync，因为同步会先用新密钥去解旧密文）。
    */
   async function reencryptRemote(client, settings, localVault, oldKey, newMode) {
-    let remote = await client.read();
-    // 改主密码会用新密钥整份重写远端，旧密文只有旧密码能解；
-    // 先把旧文件留在本地快照里，新密码记错时还有救。
-    if (remote.exists && remote.text) await rememberHistory('remote', remote.text);
-    const compat = !!settings.noIfMatch;
+    let remote = client.rotation ? await client.rotation.read(oldKey) : await client.read();
+    // Each retry snapshots the exact version it is about to overwrite.
+    const compat = !!settings.noIfMatch && !client.rotation;
     const maxAttempts = compat ? 1 : 3;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       let remoteVault = V.empty();
       if (remote.exists) {
-        const envelope = Crypto.parseEnvelope(remote.text);
-        remoteVault = envelope
-          ? V.parse(await Crypto.decryptText(envelope, oldKey))
-          : V.parse(remote.text);
+        if (client.rotation) remoteVault = remote.vault;
+        else {
+          const envelope = Crypto.parseEnvelope(remote.text);
+          remoteVault = envelope ? V.parse(await Crypto.decryptText(envelope, oldKey)) : V.parse(remote.text);
+        }
       }
       const merged = V.merge(remoteVault, localVault);
       const conditional = !compat;
       try {
+        if (remote.exists && remote.text) await snapshotRemoteBeforeWrite(client.rotation && remote.vault ? V.serialize(remote.vault) : remote.text);
         const res = await writeVault(
           client,
           settings,
           merged,
           conditional ? remote.etag : null,
-          Object.assign({}, newMode, { conditional, createOnly: !remote.exists, remoteExists: remote.exists })
+          Object.assign({}, newMode, { conditional, createOnly: !remote.exists, remoteExists: remote.exists, readKey: oldKey })
         );
         return { vault: merged, etag: res.etag };
       } catch (err) {
         if (err.code !== 'conflict' || !conditional) throw err;
-        remote = await client.read();
+        remote = client.rotation ? await client.rotation.read(oldKey) : await client.read();
       }
     }
     throw new Error('重加密重试次数已用尽');
@@ -1508,14 +1549,44 @@
       if (!enabled.length) throw new Error('没有启用的存储源');
       const c = await getCache();
       if (isLocked(c)) throw new Error('密码库已锁定，自动备份将在解锁后重试');
-      const text = JSON.stringify(await Crypto.encryptText(V.serialize(c.vault), key, config.kdf));
+      const snapshot = V.serialize(c.vault);
+      const text = JSON.stringify(await Crypto.encryptText(snapshot, key, config.kdf));
+      async function verifyBackup(value) {
+        const envelope = Crypto.parseEnvelope(value);
+        if (!envelope) throw new Error('备份不是有效加密文件');
+        const plain = await Crypto.decryptText(envelope, key);
+        V.parse(plain);
+        const data = JSON.parse(plain), meta = data._pwdmgBackup;
+        const sequence = meta ? meta.sequence : 0;
+        if (!Number.isSafeInteger(sequence) || sequence < 0) throw new Error('无效备份序号');
+        return { sequence };
+      }
+      async function makeBackup(sequence) {
+        const data = JSON.parse(snapshot);
+        data._pwdmgBackup = { sequence };
+        return JSON.stringify(await Crypto.encryptText(JSON.stringify(data), key, config.kdf));
+      }
       const results = [];
       let failures = 0;
       const settings = await S.getSettings();
       for (const source of enabled) {
         try {
-          if ((!source.type || source.type === 'webdav') && settings.webdavUrl && D.normalizeUrl(source.sharedSync ? g.PwdmgBackupProviders.backupUrl(source.url) : source.url) === D.normalizeUrl(settings.webdavUrl)) throw new Error('备份地址与主密码库地址相同，已阻止覆盖');
-          const result = await g.PwdmgBackupProviders.transfer(source, 'backup', text);
+          if (!source.type || source.type === 'webdav') {
+            const paths = g.PwdmgBackupProviders.rotationUrls(source);
+            const own = new Set([paths.base, paths.lock, ...paths.slots].map(D.normalizeUrl));
+            if (settings.webdavUrl) {
+              const mainPaths = g.PwdmgBackupProviders.rotationUrls({ mainSync: true, url: D.normalizeUrl(settings.webdavUrl) });
+              if ([mainPaths.base, mainPaths.lock, ...mainPaths.slots].some(url => own.has(D.normalizeUrl(url)))) throw new Error('备份或历史文件地址与主密码库或其历史槽冲突，已阻止覆盖');
+            }
+            for (const other of sources) {
+              if (other === source || (other.type && other.type !== 'webdav')) continue;
+              const p = g.PwdmgBackupProviders.rotationUrls(other);
+              if ([p.base, p.lock, ...p.slots].some(url => own.has(D.normalizeUrl(url)))) throw new Error('备份历史地址与其他存储源冲突，已阻止覆盖');
+            }
+          }
+          const result = (!source.type || source.type === 'webdav')
+            ? await g.PwdmgBackupProviders.writeRotated(source, verifyBackup, makeBackup)
+            : await g.PwdmgBackupProviders.transfer(source, 'backup', text);
           if (result.remoteRef) {
             source.remoteRef = result.remoteRef;
             // Persist each successful Telegram reference before attempting the next source.
@@ -1778,11 +1849,16 @@
         const client = syncClient(settings);
         const info = await client.testConnection();
         let encrypted = false;
-        try {
-          const read = await client.read();
-          encrypted = !!(read.exists && Crypto.parseEnvelope(read.text));
-        } catch (err) {
-          encrypted = false;
+        if (client.rotation) {
+          const read = await client.rotation.read();
+          encrypted = read.encrypted;
+          info.exists = read.exists;
+          info.message = read.exists ? '连接成功，已找到远端密码库' : '连接成功，远端文件尚不存在';
+        } else {
+          try {
+            const read = await client.read();
+            encrypted = !!(read.exists && Crypto.parseEnvelope(read.text));
+          } catch (err) { encrypted = false; }
         }
         return Object.assign({ ok: true, encrypted }, info);
       } catch (err) {
@@ -2016,9 +2092,11 @@
         if (isLocked(c)) return { ok: false, code: 'locked', error: '请先解锁' };
         const rev = c.rev || 0;
         const key = c.key || (await getKey(c));
-        const remote = await readRemoteVault(syncClient(settings), key);
+        const client = syncClient(settings);
+        const remote = await readRemoteVault(client, key);
         if (!remote.exists) return { ok: false, error: '远端文件不存在，本地数据未更改' };
         if (remote.locked) return { ok: false, code: 'locked', error: '远端已加密，请先解锁；本地数据未更改' };
+        if (remote.fallback) c.notice = '部分 WebDAV 同步历史无法验证，已回退到可用版本；请保留所有远端文件并检查数据。';
         if ((c.rev || 0) !== rev || isLocked(c)) return { ok: false, error: '读取期间本地数据已变化，请重新操作' };
         await rememberHistory('before-pull', V.serialize(c.vault));
         if ((c.rev || 0) !== rev || isLocked(c)) return { ok: false, error: '读取期间本地数据已变化，请重新操作' };
@@ -2030,7 +2108,7 @@
           await encryptPlainHistory(c);
         }
         c.vault = remote.vault;
-        c.etag = remote.etag || null;
+        c.etag = client.rotation ? null : remote.etag || null;
         c.dirty = false;
         c.lastError = null;
         c.lastSyncAt = U.nowIso();

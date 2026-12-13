@@ -17,6 +17,7 @@ function settingsFor(server, extra) {
   return Object.assign(
     {
       webdavUrl: server.baseUrl + '/pwdmg/vault.json',
+      webdavRotationConsent: server.baseUrl + '/pwdmg/vault.json',
       authType: 'basic',
       username: 'me',
       password: 'secret',
@@ -42,7 +43,7 @@ function deviceHost(host) {
   return host || 'example.com';
 }
 
-const entriesOf = (server) => JSON.parse(server.files.get('/pwdmg/vault.json').content).entries;
+const entriesOf = (server) => JSON.parse(server.latestPlain().content).entries;
 
 /* ------------------------------------------------------------------ *
  * 客户端层
@@ -88,147 +89,76 @@ test('write：弱 ETag 用强形式发送，能写入', async (t) => {
  * 同步层
  * ------------------------------------------------------------------ */
 
-test('服务器返回弱 ETag 时，同步照常上传', async (t) => {
-  const server = await startWebDavServer({ weakEtag: true });
-  t.after(() => server.close());
-
-  const fake = loadBackground();
-  fake.store.set('settings', settingsFor(server));
-  assert.equal((await capture(fake, 'alice', 'pw-1')).saved, true);
-  await new Promise((r) => setTimeout(r, 150));
-  assert.equal((await capture(fake, 'bob', 'pw-2')).saved, true);
-
-  const sync = await fake.send({ type: 'vault:sync' });
-  assert.equal(sync.ok, true, sync.error);
-  assert.equal(entriesOf(server).length, 2);
-  assert.ok(!(fake.store.get('settings') || {}).noIfMatch, '弱 ETag 能修好，不该降级');
-});
-
-test('ETag 不稳定时停止写入，只有用户手动启用兼容模式后才继续', async (t) => {
-  const server = await startWebDavServer({ rotatingEtag: true });
-  t.after(() => server.close());
-  const fake = loadBackground();
-  fake.store.set('settings', settingsFor(server));
+test('服务器返回弱 ETag 时停止写入并保留本地数据', async t => {
+  const server = await startWebDavServer({ weakEtag: true }); t.after(() => server.close());
+  const fake = loadBackground(); fake.store.set('settings', settingsFor(server));
   await capture(fake, 'alice', 'pw-1');
-  await new Promise((r) => setTimeout(r, 150));
-  await capture(fake, 'bob', 'pw-2');
   const sync = await fake.send({ type: 'vault:sync' });
-  assert.equal(sync.ok, false);
-  assert.ok(!fake.store.get('settings').noIfMatch);
+  assert.equal(sync.ok, false); assert.match(sync.error, /ETag/);
+  assert.equal(server.latestSlot(), null);
   assert.equal((await fake.send({ type: 'vault:list' })).dirty, true);
-  fake.store.set('settings', settingsFor(server, { noIfMatch: true }));
-  assert.equal((await fake.send({ type: 'vault:sync' })).ok, true);
-  assert.equal(entriesOf(server).length, 2);
 });
 
-test('服务器拒绝 If-Match 时不会自动无条件覆盖', async (t) => {
-  const server = await startWebDavServer({ rejectIfMatch: true });
-  t.after(() => server.close());
-  const fake = loadBackground();
-  fake.store.set('settings', settingsFor(server));
+test('ETag 不稳定时兼容模式也不能绕过安全保护', async t => {
+  const server = await startWebDavServer({ rotatingEtag: true }); t.after(() => server.close());
+  const fake = loadBackground(); fake.store.set('settings', settingsFor(server, { noIfMatch: true }));
   await capture(fake, 'alice', 'pw-1');
-  await new Promise((r) => setTimeout(r, 150));
-  await capture(fake, 'bob', 'pw-2');
-  assert.equal((await fake.send({ type: 'vault:sync' })).ok, false);
-  assert.ok(!fake.store.get('settings').noIfMatch);
-  assert.deepEqual(entriesOf(server).map(e => e.username), ['alice']);
-  fake.store.set('settings', settingsFor(server, { noIfMatch: true }));
-  assert.equal((await fake.send({ type: 'vault:sync' })).ok, true);
-  assert.deepEqual(entriesOf(server).map(e => e.username).sort(), ['alice', 'bob']);
+  const result = await fake.send({ type: 'vault:sync' });
+  assert.equal(result.ok, false); assert.equal(server.latestSlot(), null);
+  assert.equal((await fake.send({ type: 'vault:list' })).dirty, true);
 });
 
-test('勾选兼容模式后，第一次写入就不带 If-Match', async (t) => {
-  const server = await startWebDavServer({ rejectIfMatch: true });
-  t.after(() => server.close());
-
-  const fake = loadBackground();
-  fake.store.set('settings', settingsFor(server, { noIfMatch: true }));
+test('服务器拒绝有效 If-Match 时不写入密码库槽', async t => {
+  const server = await startWebDavServer({ rejectIfMatch: true }); t.after(() => server.close());
+  const fake = loadBackground(); fake.store.set('settings', settingsFor(server));
   await capture(fake, 'alice', 'pw-1');
-  await new Promise((r) => setTimeout(r, 150));
-  await capture(fake, 'bob', 'pw-2');
-
-  const sync = await fake.send({ type: 'vault:sync' });
-  assert.equal(sync.ok, true, sync.error);
-
-  const puts = server.calls.filter((c) => c.method === 'PUT');
-  assert.ok(puts.length >= 1);
-  assert.equal(puts.every((c) => c.ifMatch === null), true, '兼容模式下所有 PUT 都不该带 If-Match');
+  const result = await fake.send({ type: 'vault:sync' });
+  assert.equal(result.ok, false); assert.match(result.error, /If-Match/);
+  assert.equal(server.latestSlot(), null);
+  assert.equal(server.calls.filter(c => /-sync-history-\d+\.json$/.test(c.path) && c.method === 'PUT').length, 0);
 });
 
-test('手动兼容模式下可用本地覆盖远端', async (t) => {
-  const server = await startWebDavServer({ rejectIfMatch: true });
-  t.after(() => server.close());
-  server.seed(
-    '/pwdmg/vault.json',
-    JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), entries: [], tombstones: {} })
-  );
-
-  const fake = loadBackground();
-  fake.store.set('settings', settingsFor(server, { noIfMatch: true }));
+test('勾选兼容模式仍要探测并使用条件请求', async t => {
+  const server = await startWebDavServer(); t.after(() => server.close());
+  const fake = loadBackground(); fake.store.set('settings', settingsFor(server, { noIfMatch: true }));
   await capture(fake, 'alice', 'pw-1');
-  await new Promise((r) => setTimeout(r, 150));
-
-  const pushed = await fake.send({ type: 'vault:push' });
-  assert.equal(pushed.ok, true, pushed.error);
-  assert.equal(pushed.entries, 1);
+  const result = await fake.send({ type: 'vault:sync' }); assert.equal(result.ok, true, result.error);
+  assert.ok(server.calls.some(c => c.method === 'PUT' && c.ifMatch));
+  const slots = server.calls.filter(c => c.method === 'PUT' && /-sync-history-\d+\.json$/.test(c.path));
+  assert.ok(slots.length); assert.ok(slots.every(c => c.ifNoneMatch || c.ifMatch));
   assert.equal(entriesOf(server).length, 1);
-  assert.equal(fake.store.get('settings').noIfMatch, true);
 });
 
-test('另一台设备在手动兼容模式下能读写（模拟 TeraCLOUD）', async (t) => {
-  const server = await startWebDavServer({ weakEtag: true, rejectIfMatch: true });
-  t.after(() => server.close());
-
-  // 设备 A：建库并上传
-  const a = loadBackground();
-  a.store.set('settings', settingsFor(server, { noIfMatch: true }));
-  await capture(a, 'alice', 'pw-1');
-  await new Promise((r) => setTimeout(r, 150));
-  await capture(a, 'bob', 'pw-2');
-  const syncA = await a.send({ type: 'vault:sync' });
-  assert.equal(syncA.ok, true, syncA.error);
-
-  // 设备 B：全新环境，只配置了地址
-  const b = loadBackground();
-  b.store.set('settings', settingsFor(server, { noIfMatch: true }));
-  const syncB = await b.send({ type: 'vault:sync' });
-  assert.equal(syncB.ok, true, syncB.error);
-  const listB = await b.send({ type: 'vault:list' });
-  assert.deepEqual(
-    listB.vault.entries.map((e) => e.username).sort(),
-    ['alice', 'bob'],
-    '新设备要能把远端密码库拉下来'
-  );
-
-  // 设备 B 记录新账号：写入走兼容模式，远端要真的更新
-  await capture(b, 'carol', 'pw-3');
-  await new Promise((r) => setTimeout(r, 300));
-  const remoteNames = entriesOf(server).map((e) => e.username).sort();
-  assert.deepEqual(remoteNames, ['alice', 'bob', 'carol']);
-});
-
-test('兼容模式下加密库依然只写密文', async (t) => {
-  const server = await startWebDavServer({ rejectIfMatch: true });
-  t.after(() => server.close());
-
-  const fake = loadBackground();
-  fake.store.set('settings', settingsFor(server, { noIfMatch: true }));
-  const enabled = await fake.send({ type: 'vault:enableEncryption', password: 'master-pass-123' });
-  assert.equal(enabled.ok, true, enabled.error);
+test('不安全服务器上强制推送也不能覆盖旧文件', async t => {
+  const server = await startWebDavServer({ rejectIfMatch: true }); t.after(() => server.close());
+  const original = JSON.stringify({ version: 1, entries: [], tombstones: {} });
+  server.seed('/pwdmg/vault.json', original);
+  const fake = loadBackground(); fake.store.set('settings', settingsFor(server, { noIfMatch: true }));
   await capture(fake, 'alice', 'pw-1');
-  await new Promise((r) => setTimeout(r, 250));
+  const result = await fake.send({ type: 'vault:push' });
+  assert.equal(result.ok, false); assert.equal(server.files.get('/pwdmg/vault.json').content, original);
+  assert.equal(server.latestSlot(), null);
+});
 
-  const text = server.files.get('/pwdmg/vault.json').content;
-  assert.equal(text.includes('"encrypted": true'), true);
-  assert.equal(text.includes('pw-1'), false, '远端不能出现明文密码');
+test('弱 ETag 的设备可拉取旧文件但不能上传', async t => {
+  const server = await startWebDavServer({ weakEtag: true }); t.after(() => server.close());
+  const original = JSON.stringify({ version: 1, entries: [], tombstones: {} }); server.seed('/pwdmg/vault.json', original);
+  const fake = loadBackground(); fake.store.set('settings', settingsFor(server, { noIfMatch: true }));
+  assert.equal((await fake.send({ type: 'vault:pull' })).ok, true);
+  await capture(fake, 'alice', 'pw-1');
+  assert.equal((await fake.send({ type: 'vault:sync' })).ok, false);
+  assert.equal(server.files.get('/pwdmg/vault.json').content, original); assert.equal(server.latestSlot(), null);
+});
 
-  // 还能正常解锁并读回
-  const other = loadBackground();
-  other.store.set('settings', settingsFor(server, { noIfMatch: true }));
-  const unlock = await other.send({ type: 'vault:unlock', password: 'master-pass-123' });
-  assert.equal(unlock.ok, true, unlock.error);
-  assert.equal(
-    (await other.send({ type: 'vault:list' })).vault.entries.some((e) => e.username === 'alice'),
-    true
-  );
+test('可靠条件服务器上加密最新槽不包含明文且可由另一设备解锁', async t => {
+  const server = await startWebDavServer(); t.after(() => server.close());
+  const fake = loadBackground(); fake.store.set('settings', settingsFor(server, { noIfMatch: true }));
+  const enabled = await fake.send({ type: 'vault:enableEncryption', password: 'master-pass-123' }); assert.equal(enabled.ok, true, enabled.error);
+  await capture(fake, 'alice', 'pw-1');
+  const sync = await fake.send({ type: 'vault:sync' }); assert.equal(sync.ok, true, sync.error);
+  const text = server.latestSlot().content;
+  assert.equal(JSON.parse(text).encrypted, true); assert.equal(text.includes('pw-1'), false);
+  const other = loadBackground(); other.store.set('settings', settingsFor(server, { noIfMatch: true }));
+  const unlock = await other.send({ type: 'vault:unlock', password: 'master-pass-123' }); assert.equal(unlock.ok, true, unlock.error);
+  assert.equal((await other.send({ type: 'vault:list' })).vault.entries.some(e => e.username === 'alice'), true);
 });

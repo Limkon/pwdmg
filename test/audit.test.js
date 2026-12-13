@@ -73,7 +73,7 @@ test('备份源不能指向目录形式配置的主密码库', async () => {
   const result = await fake.send({ type: 'backup:run', key: raw });
   assert.equal(result.ok, true);
   assert.equal(result.failures, 1);
-  assert.match(result.report, /相同/);
+  assert.match(result.report, /冲突/);
 });
 
 test('首次创建使用 If-None-Match，不能覆盖并发出现的远端文件', async t => {
@@ -97,7 +97,7 @@ test('强制上传期间本地发生新改动时不会错误地标记为已同�
   const server = await startWebDavServer({ putDelayMs: 200 }); t.after(() => server.close());
   const fake = loadBackground();
   await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://one.example', username: 'one', password: 'pw1' } });
-  fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', authType: 'none', createDirs: true });
+  fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', webdavRotationConsent: server.baseUrl + '/vault.json', authType: 'none', createDirs: true });
   assert.equal((await fake.send({ type: 'vault:push' })).ok, true);
   const before = server.calls.filter(c => c.method === 'PUT').length;
   const pushing = fake.send({ type: 'vault:push' });
@@ -107,9 +107,9 @@ test('强制上传期间本地发生新改动时不会错误地标记为已同�
   assert.equal(result.ok, true);
   assert.equal(result.pending, true);
   await waitFor(() => {
-    const file = server.files.get('/vault.json');
+    const file = server.latestPlain('/vault.json');
     return file && file.content.includes('pw2');
-  }, { timeout: 4000 });
+  }, { timeout: 10000 });
 });
 
 test('锁定状态不能修改主密码或关闭加密，避免覆盖未解密的本地库', async () => {
@@ -139,7 +139,7 @@ test('多个页面同时记录时不会互相覆盖本地条目', async () => {
 test('远端修改主密码期间的新账号不会丢失', async t => {
   const server = await startWebDavServer({ putDelayMs: 180 }); t.after(() => server.close());
   const fake = loadBackground();
-  fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', authType: 'none', createDirs: true });
+  fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', webdavRotationConsent: server.baseUrl + '/vault.json', authType: 'none', createDirs: true });
   await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://one.example', username: 'one', password: 'pw1' } });
   assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
   await fake.send({ type: 'vault:sync' });
@@ -165,18 +165,19 @@ test('默认不向子域或公共后缀的其他租户暴露账号，可明确�
   assert.equal(require('../src/shared/util.js').hostMatches('co.uk', 'attacker.co.uk'), false);
 });
 
-test('远端已有文件但没有 ETag 时默认拒绝覆盖，兼容模式须明确选择', async t => {
+test('远端缺少 ETag 时停止安全同步，兼容模式也不能绕过', async t => {
   const server = await startWebDavServer({ omitEtag: true }); t.after(() => server.close());
   const fake = loadBackground();
   await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://a.example', username: 'a', password: 'secret' } });
   server.seed('/vault.json', JSON.stringify({ entries: [] }));
-  fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', authType: 'none' });
+  fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', webdavRotationConsent: server.baseUrl + '/vault.json', authType: 'none' });
   const result = await fake.send({ type: 'vault:sync' });
   assert.equal(result.ok, false);
   assert.match(result.error, /ETag/);
-  assert.equal(server.calls.filter(c => c.method === 'PUT').length, 0);
-  fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', authType: 'none', noIfMatch: true });
-  assert.equal((await fake.send({ type: 'vault:sync' })).ok, true);
+  assert.equal(server.calls.filter(c => /-sync-history-\d+\.json$/.test(c.path) && c.method === 'PUT').length, 0);
+  fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', webdavRotationConsent: server.baseUrl + '/vault.json', authType: 'none', noIfMatch: true });
+  assert.equal((await fake.send({ type: 'vault:sync' })).ok, false);
+  assert.equal(server.files.get('/vault.json').content, JSON.stringify({ entries: [] }));
 });
 
 test('WebDAV 响应体停滞时超时并取消读取', async () => {
@@ -192,7 +193,7 @@ test('WebDAV 响应体停滞时超时并取消读取', async () => {
 test('改主密码进行中发起锁定：先完成密钥迁移再锁定，可用新密码解锁', async t => {
   const server = await startWebDavServer({ putDelayMs: 160 }); t.after(() => server.close());
   const fake = loadBackground();
-  fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', authType: 'none', createDirs: true });
+  fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', webdavRotationConsent: server.baseUrl + '/vault.json', authType: 'none', createDirs: true });
   await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://site.example', username: 'u', password: 'saved-secret' } });
   assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
   await fake.send({ type: 'vault:sync' });
@@ -210,7 +211,7 @@ test('改主密码进行中发起锁定：先完成密钥迁移再锁定，可�
 test('同步进行时锁定不会被旧同步任务重新解锁', async t => {
   const server = await startWebDavServer({ putDelayMs: 180 }); t.after(() => server.close());
   const fake = loadBackground();
-  fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', authType: 'none', createDirs: true });
+  fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', webdavRotationConsent: server.baseUrl + '/vault.json', authType: 'none', createDirs: true });
   await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://one.example', username: 'one', password: 'pw1' } });
   assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
   await fake.send({ type: 'vault:sync' });
@@ -241,4 +242,81 @@ test('拉取超过 40 KiB 的远端文件完整成功，截断 JSON 不改变本
   assert.equal(invalid.ok, false);
   assert.match(invalid.error, /JSON 解析失败/);
   assert.deepEqual((await fake.send({ type: 'vault:list' })).vault, before);
+});
+
+test('同步写入中断前保存远端快照，旧文件不被截断', async t => {
+  const server = await startWebDavServer(); t.after(() => server.close());
+  const fake = loadBackground();
+  const remote = Vault.serialize({ version: 1, entries: [{ id: 'remote-1', host: 'remote.example', url: 'https://remote.example', username: 'remote', password: 'old-secret' }], tombstones: {} });
+  server.seed('/vault.json', remote);
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://local.example', username: 'local', password: 'local-secret' } });
+  fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', webdavRotationConsent: server.baseUrl + '/vault.json', authType: 'none', createDirs: false });
+  const oldFetch = global.fetch;
+  global.fetch = async (url, init) => {
+    if (init.method === 'PUT' && /-sync-history-\d+\.json$/.test(new URL(url).pathname)) {
+      assert.ok((fake.store.get('vaultHistory') || []).some(item => item.text === remote));
+      await oldFetch(url, { ...init, body: init.body.slice(0, 40) });
+      throw new Error('模拟中断');
+    }
+    return oldFetch(url, init);
+  };
+  try {
+    const result = await fake.send({ type: 'vault:sync' });
+    assert.equal(result.ok, false); assert.match(result.error, /模拟中断/);
+    assert.ok((fake.store.get('vaultHistory') || []).some(item => item.text === remote));
+    assert.equal(fake.store.get('vaultCache').dirty, true);
+    assert.equal(server.files.get('/vault.json').content, remote);
+    assert.equal(server.files.get('/vault-sync-history-1.json').content.length, 40);
+  } finally { global.fetch = oldFetch; }
+});
+
+test('过大远端快照无法安全保存时停止覆盖且保留已有快照', async t => {
+  const server = await startWebDavServer(); t.after(() => server.close());
+  const fake = loadBackground();
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://local.example', username: 'local', password: 'pw' } });
+  const previous = { at: '2026-01-01T00:00:00.000Z', kind: 'before-import', bytes: 5, text: 'saved' };
+  fake.store.set('vaultHistory', [previous]);
+  fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', webdavRotationConsent: server.baseUrl + '/vault.json', authType: 'none', createDirs: false });
+  const large = Vault.serialize({ entries: [{ id: 'r', host: 'remote.example', url: 'https://remote.example', username: 'remote', password: 'pw', notes: 'x'.repeat(4 * 1024 * 1024 + 100) }], tombstones: {} });
+  server.seed('/vault.json', large);
+  const result = await fake.send({ type: 'vault:sync' });
+  assert.equal(result.ok, false); assert.match(result.error, /快照/);
+  assert.equal(server.calls.filter(c => c.method === 'PUT').length, 0);
+  assert.deepEqual(fake.store.get('vaultHistory'), [previous]);
+  assert.equal(server.files.get('/vault.json').content, large);
+});
+
+test('WebDAV 返回成功但历史槽内容被截断时，不报告同步成功', async t => {
+  const server = await startWebDavServer(); t.after(() => server.close());
+  const fake = loadBackground();
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://local.example', username: 'local', password: 'local-secret' } });
+  fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', webdavRotationConsent: server.baseUrl + '/vault.json', authType: 'none', createDirs: false });
+  const old = Vault.serialize({ entries: [{ id: 'r', host: 'remote.example', url: 'https://remote.example', username: 'remote', password: 'old-secret' }], tombstones: {} });
+  server.seed('/vault.json', old);
+  const oldFetch = global.fetch;
+  global.fetch = (url, init) => oldFetch(url, init.method === 'PUT' && /-sync-history-\d+\.json$/.test(new URL(url).pathname) ? { ...init, body: init.body.slice(0, 60) } : init);
+  try {
+    const result = await fake.send({ type: 'vault:sync' });
+    assert.equal(result.ok, false); assert.match(result.error, /回读不一致/);
+    assert.ok((fake.store.get('vaultHistory') || []).some(item => item.text === old));
+    assert.equal(fake.store.get('vaultCache').dirty, true);
+    assert.equal(server.files.get('/vault.json').content, old);
+  } finally { global.fetch = oldFetch; }
+});
+
+test('强制写入回读不一致时保留待同步标志和覆盖前快照', async t => {
+  const server = await startWebDavServer(); t.after(() => server.close());
+  const fake = loadBackground();
+  const remote = Vault.serialize({ entries: [{ id: 'r', host: 'example.org', username: 'old', password: 'before' }], tombstones: {} });
+  server.seed('/vault.json', remote);
+  fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', webdavRotationConsent: server.baseUrl + '/vault.json', authType: 'none', createDirs: false });
+  const oldFetch = global.fetch;
+  global.fetch = (url, init) => oldFetch(url, init.method === 'PUT' && /-sync-history-\d+\.json$/.test(new URL(url).pathname) ? { ...init, body: init.body.slice(0, 30) } : init);
+  try {
+    const result = await fake.send({ type: 'vault:push' });
+    assert.equal(result.ok, false); assert.match(result.error, /回读不一致/);
+    assert.equal(fake.store.get('vaultCache').dirty, true);
+    assert.ok(fake.store.get('vaultHistory').some(item => item.text === remote));
+    assert.equal(server.files.get('/vault.json').content, remote);
+  } finally { global.fetch = oldFetch; }
 });

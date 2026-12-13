@@ -13,6 +13,7 @@ const { loadBackground, waitFor } = require('./helpers/background-harness.js');
 function baseSettings(server) {
   return {
     webdavUrl: server.baseUrl + '/pwdmg/vault.json',
+    webdavRotationConsent: server.baseUrl + '/pwdmg/vault.json',
     authType: 'basic',
     username: 'me',
     password: 'secret',
@@ -53,14 +54,14 @@ test('每次覆盖远端前会把旧文件留成本地快照', async (t) => {
   const { server, fake } = await setup(t);
 
   await capture(fake, 'alice', 'pw-alice');
-  await waitFor(() => (server.files.has('/pwdmg/vault.json') ? true : null), { label: '第一次上传' });
+  await waitFor(() => (!!server.latestPlain() ? true : null), { label: '第一次上传' });
 
   let history = await fake.send({ type: 'vault:history' });
   assert.equal(history.items.length, 0, '远端本来不存在，不需要快照');
 
   await capture(fake, 'bob', 'pw-bob');
   await waitFor(() => {
-    const file = server.files.get('/pwdmg/vault.json');
+    const file = server.latestPlain();
     return file && file.content.includes('pw-bob') ? true : null;
   }, { label: '第二次上传' });
 
@@ -160,7 +161,7 @@ test('远端返回网页（损坏）时，可以用本地覆盖把它修好', as
   // 服务器不再返回坏内容后，同步应当恢复正常
   delete htmlPages['/pwdmg/vault.json'];
   await waitFor(() => {
-    const file = server.files.get('/pwdmg/vault.json');
+    const file = server.latestPlain();
     return file && file.content.startsWith('{') ? true : null;
   }, { label: '远端恢复成 JSON' });
 

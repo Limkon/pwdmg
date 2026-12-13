@@ -100,3 +100,21 @@ test('密码提示', () => {
   assert.equal(C.passwordHint('12345678'), '建议 12 位以上');
   assert.equal(C.passwordHint('123456789012'), '强度不错');
 });
+
+test('主同步槽版本序号经过加密认证，明文校验可发现截断与误改', async () => {
+  const kdf = C.createKdf(10000);
+  const key = await C.deriveKey('sync-password', kdf);
+  const other = await C.deriveKey('wrong-password', kdf);
+  const body = await C.encodeSyncSlot('{"entries":[]}', 42, { encrypted: true, key, kdf });
+  assert.equal(C.inspectSyncSlot(body).envelope.kdf.salt, kdf.salt);
+  assert.equal((await C.decodeSyncSlot(body, key)).sequence, 42);
+  await assert.rejects(C.decodeSyncSlot(body, other), /主密码不正确/);
+  await assert.rejects(C.decodeSyncSlot(body, null), /解锁/);
+  const tampered = JSON.parse(body); tampered.sequence = 43;
+  await assert.rejects(C.decodeSyncSlot(JSON.stringify(tampered), key), /序号/);
+  const plain = await C.encodeSyncSlot('{"entries":[]}', 1, {});
+  assert.equal((await C.decodeSyncSlot(plain)).vault, '{"entries":[]}');
+  const damaged = JSON.parse(plain); damaged.payload += ' ';
+  await assert.rejects(C.decodeSyncSlot(JSON.stringify(damaged)), /校验/);
+  await assert.rejects(C.decodeSyncSlot(plain.slice(0, -2)), /格式/);
+});

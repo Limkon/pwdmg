@@ -13,6 +13,7 @@ const SHARED = (name) => require(path.resolve(__dirname, '..', 'src/shared', nam
 function baseSettings(server) {
   return {
     webdavUrl: server.baseUrl + '/pwdmg/vault.json',
+    webdavRotationConsent: server.baseUrl + '/pwdmg/vault.json',
     authType: 'basic',
     username: 'me',
     password: 'secret',
@@ -77,7 +78,7 @@ test('记录凭据 → 自动上传 WebDAV → 其他设备能读到', async (t)
   // 后台会在响应后异步上传
   const remote = await waitFor(
     async () => {
-      const file = server.files.get('/pwdmg/vault.json');
+      const file = server.latestPlain();
       return file && /s3cret!/.test(file.content) ? file : null;
     },
     { label: '上传 vualt.json' }
@@ -89,7 +90,11 @@ test('记录凭据 → 自动上传 WebDAV → 其他设备能读到', async (t)
   assert.equal(parsed.entries[0].username, 'alice');
   assert.equal(parsed.entries[0].password, 's3cret!');
 
-  const list = await fake.send({ type: 'vault:list' });
+  // A slot can be visible before readback and local commit have completed.
+  const list = await waitFor(async () => {
+    const state = await fake.send({ type: 'vault:list' });
+    return state && !state.dirty && state.lastSyncAt ? state : null;
+  }, { label: '写后校验及本地提交完成' });
   assert.equal(list.dirty, false);
   assert.ok(list.lastSyncAt);
   assert.equal(list.lastError, null);
@@ -152,7 +157,7 @@ test('多设备合并：远端新增会拉下来，本地改动会上传', async
 
   const file = await waitFor(
     async () => {
-      const current = server.files.get('/pwdmg/vault.json');
+      const current = server.latestPlain();
       if (!current) return null;
       const parsed = Vault.parse(current.content);
       return parsed.entries.length === 2 ? current : null;
@@ -178,14 +183,14 @@ test('删除会写入墓碑并同步到远端', async (t) => {
     { url: 'https://example.com/login' }
   );
 
-  await waitFor(async () => server.files.get('/pwdmg/vault.json'), { label: '首次上传' });
+  await waitFor(async () => server.latestPlain(), { label: '首次上传' });
 
   const del = await fake.send({ type: 'vault:deleteEntry', id: captured.entry.id });
   assert.equal(del.ok, true);
 
   const file = await waitFor(
     async () => {
-      const current = server.files.get('/pwdmg/vault.json');
+      const current = server.latestPlain();
       if (!current) return null;
       const parsed = Vault.parse(current.content);
       return parsed.entries.length === 0 ? current : null;
@@ -344,7 +349,7 @@ test('同步上传进行中删除条目，删除不会被旧快照覆盖', async
 
   const file = await waitFor(
     async () => {
-      const current = server.files.get('/pwdmg/vault.json');
+      const current = server.latestPlain();
       if (!current) return null;
       const parsed = Vault.parse(current.content);
       return parsed.entries.length === 0 ? current : null;
@@ -432,11 +437,11 @@ test('地址只填到目录时，测试连接和保存都落到 vault.json', asy
   assert.equal(saved.saved, true, saved.reason);
 
   await waitFor(
-    () => (server.files.has('/pwdmg/vault.json') ? true : null),
+    () => (!!server.latestPlain() ? true : null),
     { label: '写入补全后的 vault.json' }
   );
   assert.equal(server.dirs.has('/pwdmg/'), true);
-  assert.equal(server.files.get('/pwdmg/vault.json').content.includes('pw-dir'), true);
+  assert.equal(server.latestPlain().content.includes('pw-dir'), true);
 });
 
 /* ------------------------------------------------------------------ *

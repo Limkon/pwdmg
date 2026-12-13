@@ -35,17 +35,21 @@
       if (type === 'r2' && !/^[a-f0-9]{32}$/i.test(source.accountId || '')) throw new Error('R2 Account ID 必须为 32 位十六进制');
       if (String(source.prefix || '').split('/').some(part => part === '.' || part === '..')) throw new Error('对象前缀不能包含 . 或 .. 路径段');
     }
-    endpoint(source);
+    if (source.mainSync) {
+      const u = new URL(source.url);
+      if (!['https:', 'http:'].includes(u.protocol) || u.username || u.password || u.hash) throw new Error('WebDAV 地址无效');
+    } else endpoint(source);
     return source;
   }
   async function fetchSafe(url, options) {
     return fetch(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(15000) });
   }
-  async function readLimited(response) {
-    if (Number(response.headers.get('content-length')) > limit) throw new Error('备份文件过大');
+  async function readLimited(response, maxBytes) {
+    const readLimit = maxBytes || limit;
+    if (Number(response.headers.get('content-length')) > readLimit) throw new Error('备份文件过大');
     if (!response.body || !response.body.getReader) {
       const text = await response.text();
-      if (encoder.encode(text).length > limit) throw new Error('备份文件过大');
+      if (encoder.encode(text).length > readLimit) throw new Error('备份文件过大');
       return text;
     }
     const reader = response.body.getReader(), chunks = [];
@@ -53,12 +57,13 @@
     while (true) {
       const { done, value } = await reader.read(); if (done) break;
       size += value.byteLength;
-      if (size > limit) { await reader.cancel(); throw new Error('备份文件过大'); }
+      if (size > readLimit) { await reader.cancel(); throw new Error('备份文件过大'); }
       chunks.push(value);
     }
     const bytes = new Uint8Array(size); let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+    catch (_) { const err = new Error('备份文件不是有效 UTF-8'); err.code = 'invalid-utf8'; throw err; }
   }
   // Shared sources use distinct objects; legacy backup sources keep their old path.
   function backupUrl(url) {
@@ -141,6 +146,191 @@
     }
     return result;
   }
+  // Fixed names make history discoverable without directory listing or MOVE.
+  // The old single-file backup is never modified by this protocol.
+  function rotationUrls(source) {
+    const base = source.mainSync ? new URL(source.url).href : source.sharedSync ? backupUrl(source.url) : https(source.url).href;
+    const u = new URL(base), dot = u.pathname.lastIndexOf('.'), slash = u.pathname.lastIndexOf('/');
+    const stem = dot > slash ? u.pathname.slice(0, dot) : u.pathname;
+    const ext = dot > slash ? u.pathname.slice(dot) : '.json';
+    // Sync and backup must never share a slot or a lock, even when the same
+    // account and original file are used for both purposes.
+    const suffix = source.mainSync ? '-sync-history' : '-history';
+    const urls = [1, 2, 3].map(n => { const v = new URL(u); v.pathname = stem + suffix + '-' + n + ext; return v.href; });
+    const lock = new URL(u); lock.pathname = stem + suffix + '.lock';
+    return { base, slots: urls, lock: lock.href };
+  }
+  function davAuth(source) {
+    if (source.mainSync && source.authType === 'none') return '';
+    if (source.mainSync && source.authType === 'bearer') return source.token ? 'Bearer ' + source.token : '';
+    return 'Basic ' + btoa(String.fromCharCode(...encoder.encode((source.username || '') + ':' + (source.secret || ''))));
+  }
+  async function davGet(url, auth, maxBytes) {
+    const res = await fetchSafe(url, { method: 'GET', headers: { Authorization: auth } });
+    if (res.status === 404) return { exists: false };
+    if (res.status === 401 || res.status === 403) throw new Error('WebDAV 认证失败（HTTP ' + res.status + '），请检查账号和权限');
+    if (!res.ok) throw new Error('WebDAV 读取失败（HTTP ' + res.status + '），未更改远端文件');
+    return { exists: true, text: await readLimited(res, maxBytes), etag: res.headers.get('etag') };
+  }
+  async function scanRotation(source, verify) {
+    const auth = davAuth(source), paths = rotationUrls(source), rows = [];
+    for (const url of paths.slots) {
+      let file;
+      try { file = await davGet(url, auth, source.mainSync ? 32 * 1024 * 1024 : undefined); }
+      catch (err) {
+        if (err && err.code === 'invalid-utf8') { rows.push({ url, exists: true, valid: false }); continue; }
+        throw err;
+      }
+      if (!file.exists) { rows.push({ url, exists: false }); continue; }
+      try {
+        const verified = await verify(file.text);
+        if (!verified || !Number.isSafeInteger(verified.sequence) || verified.sequence < 0) throw new Error('无效备份');
+        rows.push({ url, exists: true, valid: true, text: file.text, etag: file.etag, sequence: verified.sequence, verified });
+      } catch (_) { rows.push({ url, exists: true, valid: false, text: file.text, etag: file.etag }); }
+    }
+    return { auth, paths, rows };
+  }
+  function orderedVersions(rows) {
+    const valid = rows.filter(x => x.valid).sort((a, b) => b.sequence - a.sequence);
+    for (let i = 1; i < valid.length; i++) {
+      if (valid[i].sequence === valid[i - 1].sequence && valid[i].text !== valid[i - 1].text) {
+        throw new Error('备份版本序号冲突，已停止自动选择，请保留所有文件并检查');
+      }
+    }
+    return valid;
+  }
+  async function readRotated(source, verify) {
+    validate(source);
+    const { auth, paths, rows } = await scanRotation(source, verify);
+    const valid = orderedVersions(rows);
+    if (valid.length) return { text: valid[0].text, fallback: rows.some(x => x.exists && !x.valid) };
+    const old = await davGet(paths.base, auth);
+    if (old.exists) { await verify(old.text); return { text: old.text, legacy: true, fallback: rows.some(x => x.exists && !x.valid) }; }
+    throw new Error(rows.some(x => x.exists) ? '无可验证的备份：文件可能损坏或备份密码不匹配；未删除任何文件' : '没有找到备份文件');
+  }
+  // Internal primitive for main sync: callers must authenticate candidates
+  // before treating the visible sequence as authoritative.
+  async function readSyncRows(source) {
+    validate(source);
+    if (!source.mainSync) throw new Error('不是主同步存储源');
+    const scan = await scanRotation(source, async () => { throw new Error('not verified'); });
+    const legacy = await davGet(scan.paths.base, scan.auth, 32 * 1024 * 1024);
+    return { rows: scan.rows, legacy };
+  }
+  async function writeRotated(source, verify, makeText, options) {
+    const opts = options || {};
+    validate(source);
+    const auth = davAuth(source), paths = rotationUrls(source), token = crypto.randomUUID();
+    const common = { Authorization: auth }, lockBody = JSON.stringify({ token });
+    // Probe on an isolated name *before* touching the shared lock. Some servers ignore
+    // If-None-Match; probing the lock itself could clobber another device's lock.
+    const probe = new URL(paths.lock); probe.pathname += '.probe-' + token;
+    const probeUrl = probe.href;
+    let probeOwned = false;
+    try {
+      const headers = { ...common, 'If-None-Match': '*', 'Content-Type': 'application/json' };
+      const first = await fetchSafe(probeUrl, { method: 'PUT', headers, body: lockBody });
+      if (!first.ok) throw new Error('无法验证条件创建（HTTP ' + first.status + '）');
+      probeOwned = true;
+      const second = await fetchSafe(probeUrl, { method: 'PUT', headers, body: lockBody });
+      if (second.status !== 412) throw new Error('服务器未可靠执行条件创建，已停止备份以避免并发覆盖');
+      const check = await davGet(probeUrl, auth);
+      if (!check.exists || check.text !== lockBody || !check.etag || /^W\//i.test(check.etag)) throw new Error('无法验证条件创建和强 ETag，已停止备份');
+      const wrong = '"pwdmg-invalid-' + token + '"';
+      const wrongPut = await fetchSafe(probeUrl, { method: 'PUT', headers: { ...common, 'If-Match': wrong, 'Content-Type': 'application/json' }, body: lockBody });
+      if (wrongPut.status !== 412) throw new Error('服务器未可靠执行 If-Match，已停止备份');
+      const wrongDelete = await fetchSafe(probeUrl, { method: 'DELETE', headers: { ...common, 'If-Match': wrong } });
+      if (wrongDelete.status !== 412) throw new Error('服务器不支持安全的条件删除，已停止备份');
+      const after = await davGet(probeUrl, auth);
+      if (!after.exists || after.text !== lockBody || after.etag !== check.etag) throw new Error('条件写入校验失败，已停止备份');
+      // Reject servers that reject every If-Match, not just incorrect ones.
+      const correctPut = await fetchSafe(probeUrl, { method: 'PUT', headers: { ...common, 'If-Match': after.etag, 'Content-Type': 'application/json' }, body: lockBody });
+      if (!correctPut.ok) throw new Error('服务器不支持有效的 If-Match，已停止备份');
+      const rewritten = await davGet(probeUrl, auth);
+      if (!rewritten.exists || rewritten.text !== lockBody || !rewritten.etag || /^W\//i.test(rewritten.etag)) throw new Error('条件写入回读失败，已停止备份');
+      const correctDelete = await fetchSafe(probeUrl, { method: 'DELETE', headers: { ...common, 'If-Match': rewritten.etag } });
+      if (!correctDelete.ok || (await davGet(probeUrl, auth)).exists) throw new Error('服务器不支持有效的条件删除，已停止备份');
+      probeOwned = false;
+    } finally {
+      if (probeOwned) { try { await fetchSafe(probeUrl, { method: 'DELETE', headers: common }); } catch (_) { /* best effort */ } }
+    }
+    const putLock = await fetchSafe(paths.lock, { method: 'PUT', headers: { ...common, 'If-None-Match': '*', 'Content-Type': 'application/json' }, body: lockBody });
+    if (putLock.status === 412) throw new Error('存储源正在备份或上次备份锁尚未清除；确认所有设备均已停止备份后，可手动清理对应的 -history.lock 文件');
+    if (!putLock.ok) throw new Error('无法安全创建 WebDAV 备份锁（HTTP ' + putLock.status + '）');
+    let lockEtag = null, ownsLock = false, completed = false, releaseWarning = '';
+    try {
+      // A server which ignores If-None-Match is unsafe for multiple writers.
+      const probe = await fetchSafe(paths.lock, { method: 'PUT', headers: { ...common, 'If-None-Match': '*', 'Content-Type': 'application/json' }, body: lockBody });
+      if (probe.status !== 412) throw new Error('服务器未可靠执行条件创建，已停止备份以避免并发覆盖');
+      const lock = await davGet(paths.lock, auth);
+      if (!lock.exists || lock.text !== lockBody || !lock.etag || /^W\//i.test(lock.etag)) throw new Error('无法验证备份锁及强 ETag，已停止备份');
+      lockEtag = lock.etag; ownsLock = true;
+      const { rows } = await scanRotation(source, verify);
+      const valid = orderedVersions(rows);
+      if (source.mainSync) {
+        // A main-sync writer must compare the version it merged with the one
+        // observed under the lock. Otherwise a concurrent device's changes
+        // could be lost even though the individual slot PUT is conditional.
+        if (!Object.prototype.hasOwnProperty.call(opts, 'expectedText')) throw new Error('缺少同步版本比较条件，已停止写入');
+        if (!valid.length && rows.some(x => x.exists)) throw new Error('同步历史均无法验证，已停止写入并保留所有文件');
+        if (opts.checkRows) await opts.checkRows(rows, valid);
+        let current = valid[0] ? valid[0].text : null;
+        if (current === null) {
+          const legacy = await davGet(paths.base, auth, source.mainSync ? 32 * 1024 * 1024 : undefined);
+          current = legacy.exists ? legacy.text : null;
+        }
+        if (current !== opts.expectedText) {
+          const err = new Error('远端同步版本已变更，请重新读取并合并');
+          err.code = 'conflict';
+          throw err;
+        }
+      }
+      if (!valid.length && rows.some(x => x.exists)) {
+        // A wrong key is indistinguishable from corruption; do not start a new
+        // sequence beside unverifiable history unless the legacy file is valid.
+        const legacy = await davGet(paths.base, auth, source.mainSync ? 32 * 1024 * 1024 : undefined);
+        if (!legacy.exists) throw new Error('历史文件均无法验证，已停止备份；请检查密码或保留文件排查');
+        try { await verify(legacy.text); } catch (_) { throw new Error('历史文件和旧备份均无法验证，已停止备份'); }
+      }
+      // Unknown/corrupt slots are retained: they may contain a backup using another password.
+      let candidate = rows.find(x => !x.exists);
+      if (!candidate && valid.length >= 2) candidate = valid[valid.length - 1];
+      if (!candidate && source.mainSync && valid.length && opts.canReplace) {
+        for (const row of rows) {
+          if (row.exists && !row.valid && row.text && await opts.canReplace(row, valid)) { candidate = row; break; }
+        }
+      }
+      if (!candidate) throw new Error('没有可安全覆盖的历史槽位；损坏或无法解密的文件已保留');
+      if (candidate.exists && (!candidate.etag || /^W\//i.test(candidate.etag))) throw new Error('历史文件缺少强 ETag，无法安全轮换');
+      const sequence = (valid[0] ? valid[0].sequence : 0) + 1;
+      if (!Number.isSafeInteger(sequence)) throw new Error('备份序号已用尽');
+      const body = await makeText(sequence, { rows, valid, candidate });
+      if (typeof body !== 'string' || encoder.encode(body).length > (source.mainSync ? 32 * 1024 * 1024 : limit)) throw new Error('备份文件无效或超过 10 MB');
+      const stillLocked = await davGet(paths.lock, auth);
+      if (!stillLocked.exists || stillLocked.text !== lockBody || stillLocked.etag !== lockEtag) throw new Error('备份锁已变化，已停止写入');
+      const headers = { ...common, 'Content-Type': 'application/json' };
+      if (candidate.exists) headers['If-Match'] = candidate.etag;
+      else headers['If-None-Match'] = '*';
+      const put = await fetchSafe(candidate.url, { method: 'PUT', headers, body });
+      if (!put.ok) throw new Error('历史备份写入失败（HTTP ' + put.status + '），其他版本未更改');
+      const readback = await davGet(candidate.url, auth, source.mainSync ? 32 * 1024 * 1024 : undefined);
+      if (!readback.exists || readback.text !== body) throw new Error('新备份回读不一致，其他版本已保留');
+      const checked = await (opts.verifyNew || verify)(readback.text);
+      if (!checked || checked.sequence !== sequence) throw new Error('新备份验证失败，其他版本已保留');
+      completed = true;
+    } finally {
+      if (ownsLock) {
+        try {
+          const current = await davGet(paths.lock, auth);
+          if (current.exists && current.text === lockBody && current.etag === lockEtag) {
+            const del = await fetchSafe(paths.lock, { method: 'DELETE', headers: { ...common, 'If-Match': lockEtag } });
+            if (!del.ok && del.status !== 404) throw new Error('无法移除锁');
+          } else if (current.exists) throw new Error('锁已变化');
+        } catch (_) { releaseWarning = '备份锁未能清除；确认没有其他设备正在备份后，需手动清理锁文件'; }
+      }
+    }
+    return { warning: completed ? releaseWarning : '' };
+  }
   async function transfer(source, action, body) {
     validate(source);
     if (!['test', 'backup', 'restore'].includes(action)) throw new Error('不支持的操作');
@@ -148,7 +338,9 @@
     const method = action === 'test' ? 'HEAD' : action === 'backup' ? 'PUT' : 'GET';
     if (source.type === 's3' || source.type === 'r2') return s3(source, method, body);
     const auth = btoa(String.fromCharCode(...encoder.encode((source.username || '') + ':' + (source.secret || ''))));
-    const response = await fetchSafe(source.sharedSync ? backupUrl(source.url) : source.url, { method, headers: { Authorization: 'Basic ' + auth, ...(body != null ? { 'Content-Type': 'application/json' } : {}) }, body: body == null ? undefined : body });
+    const url = source.sharedSync ? backupUrl(source.url) : source.url;
+    if (action === 'backup') throw new Error('WebDAV 备份必须使用安全历史轮换');
+    const response = await fetchSafe(url, { method, headers: { Authorization: 'Basic ' + auth, ...(body != null ? { 'Content-Type': 'application/json' } : {}) }, body: body == null ? undefined : body });
     if (!response.ok && !(method === 'HEAD' && response.status === 404)) throw new Error('WebDAV 请求失败（HTTP ' + response.status + '）');
     return method === 'GET' ? { text: await readLimited(response) } : {};
   }
@@ -167,5 +359,5 @@
       },
     };
   }
-  return { validate, endpoint, transfer, backupUrl, createSyncClient };
+  return { validate, endpoint, transfer, backupUrl, createSyncClient, rotationUrls, readRotated, writeRotated, readSyncRows };
 });

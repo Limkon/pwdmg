@@ -8,7 +8,7 @@
  */
 const path = require('node:path');
 
-const SHARED_FILES = ['api', 'util', 'vault', 'webdav', 'crypto', 'backup-providers', 'store'];
+const SHARED_FILES = ['api', 'util', 'vault', 'webdav', 'crypto', 'backup-providers', 'main-sync', 'store'];
 const ROOT = path.resolve(__dirname, '..', '..');
 
 function createFakeBrowserApi() {
