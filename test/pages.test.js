@@ -1186,3 +1186,16 @@ test('设置页：留空有效期不会误开启永久记住', { skip }, async (
   assert.equal(messages.some(m => m.type === 'vault:rememberDevice'), false);
   dom.window.close();
 });
+
+test('设置页：存储源名称、类型和备份状态在行内纵向居中', { skip }, () => {
+  const dom = new JSDOM(read('src/options/options.html'));
+  const { window } = dom, { document } = window;
+  const style = document.createElement('style'); style.textContent = read('src/options/options.css'); document.head.appendChild(style);
+  const row = document.createElement('tr');
+  for (const value of ['S1', 'WebDAV', '已启用', '操作']) {
+    const cell = document.createElement('td'); cell.textContent = value; row.appendChild(cell);
+  }
+  document.getElementById('backup-sources').appendChild(row);
+  for (const cell of [...row.cells].slice(0, 3)) assert.equal(window.getComputedStyle(cell).verticalAlign, 'middle');
+  dom.window.close();
+});
