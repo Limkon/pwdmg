@@ -196,3 +196,126 @@ test('后台拉取损坏历史时回退并显示提示，不删除受损槽', as
   assert.equal(list.vault.entries[0].username, 'alice'); assert.match(list.notice, /回退/);
   assert.equal(dav.files.get('/vault-sync-history-2.json').content, '{"broken":');
 });
+
+for (const stage of ['put', 'readback']) {
+  test('槽位已创建后' + (stage === 'put' ? '上传' : '回读') + '超时，保留待同步并可安全重试', async () => {
+    const { loadBackground } = require('./helpers/background-harness');
+    const old = global.fetch, dav = server();
+    const url = 'https://example.com/vault.json';
+    const source = { name: 'main', type: 'webdav', mainSync: true, url };
+    const paths = P.rotationUrls(source);
+    const fake = loadBackground();
+    await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://site.example', username: 'alice', password: 'secret' } });
+    fake.store.set('settings', { webdavUrl: url, webdavRotationConsent: url, authType: 'none', createDirs: false });
+    let slotWritten = false, injected = false;
+    global.fetch = async (target, options) => {
+      if (paths.slots.includes(target) && options.method === 'PUT') {
+        const result = await dav.fetch(target, options); slotWritten = true;
+        if (stage === 'put' && !injected) { injected = true; throw new DOMException('signal timed out', 'TimeoutError'); }
+        return result;
+      }
+      if (stage === 'readback' && slotWritten && !injected && paths.slots.includes(target) && options.method === 'GET') {
+        injected = true; throw new DOMException('signal timed out', 'TimeoutError');
+      }
+      return dav.fetch(target, options);
+    };
+    try {
+      const result = await fake.send({ type: 'vault:sync' });
+      assert.equal(result.ok, false);
+      assert.match(result.error, stage === 'put' ? /写入历史槽超时/ : /写入后回读历史槽超时/);
+      assert.match(result.error, /远端可能已收到写入/);
+      assert.equal(fake.store.get('vaultCache').dirty, true);
+      const written = dav.files.get(paths.slots[0]); assert.ok(written);
+      assert.equal((await C.decodeSyncSlot(written.text)).sequence, 1);
+      assert.equal(dav.files.has(paths.lock), false);
+      const retry = await fake.send({ type: 'vault:sync' });
+      assert.equal(retry.ok, true, retry.error);
+      assert.equal(fake.store.get('vaultCache').dirty, false);
+      assert.equal(dav.files.get(paths.slots[0]).text, written.text);
+      assert.ok(dav.files.has(paths.slots[1]));
+    } finally { global.fetch = old; }
+  });
+}
+
+test('回读响应体超时也标明阶段，未确认同步', async () => {
+  const { loadBackground } = require('./helpers/background-harness');
+  const old = global.fetch, dav = server();
+  const url = 'https://example.com/vault.json';
+  const source = { name: 'main', type: 'webdav', mainSync: true, url };
+  const paths = P.rotationUrls(source), fake = loadBackground();
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://site.example', username: 'alice', password: 'secret' } });
+  fake.store.set('settings', { webdavUrl: url, webdavRotationConsent: url, authType: 'none', createDirs: false });
+  let written = false, injected = false;
+  global.fetch = async (target, options) => {
+    if (paths.slots.includes(target) && options.method === 'PUT') {
+      const response = await dav.fetch(target, options); written = true; return response;
+    }
+    if (written && !injected && paths.slots.includes(target) && options.method === 'GET') {
+      injected = true;
+      return new Response(new ReadableStream({ start(controller) { controller.error(new DOMException('signal timed out', 'TimeoutError')); } }), { status: 200 });
+    }
+    return dav.fetch(target, options);
+  };
+  try {
+    const result = await fake.send({ type: 'vault:sync' });
+    assert.equal(result.ok, false); assert.match(result.error, /写入后回读历史槽超时/);
+    assert.equal(fake.store.get('vaultCache').dirty, true);
+    assert.ok(dav.files.get(paths.slots[0]));
+  } finally { global.fetch = old; }
+});
+
+test('存在历史槽后不再读取旧文件，旧文件读取卡住不阻塞同步', async () => {
+  const old = global.fetch, dav = server();
+  const url = 'https://example.com/vault.json';
+  const source = { name: 'main', type: 'webdav', mainSync: true, url }, paths = P.rotationUrls(source);
+  const text = V.serialize(V.empty());
+  dav.seed(paths.base, text);
+  dav.seed(paths.slots[0], await C.encodeSyncSlot(text, 1, {}));
+  global.fetch = async (target, options) => {
+    if (target === paths.base && options.method === 'GET') throw new Error('旧文件读取不应发生');
+    return dav.fetch(target, options);
+  };
+  try {
+    const sync = M.create(source, P, C, V);
+    const current = await sync.read(); assert.equal(current.exists, true);
+    await sync.write(current.text, text, { encrypted: false }, null);
+    assert.equal((await sync.read()).vault.entries.length, 0);
+    assert.equal(dav.files.get(paths.base).text, text);
+  } finally { global.fetch = old; }
+});
+
+test('无历史槽时旧文件读取失败不得当成远端不存在', async () => {
+  const old = global.fetch, dav = server();
+  const url = 'https://example.com/vault.json';
+  const source = { name: 'main', type: 'webdav', mainSync: true, url };
+  global.fetch = (target, options) => target === url && options.method === 'GET' ? Promise.reject(new Error('旧文件网络错误')) : dav.fetch(target, options);
+  try {
+    await assert.rejects(M.create(source, P, C, V).read(), /旧文件网络错误/);
+    assert.equal(dav.files.size, 0);
+  } finally { global.fetch = old; }
+});
+
+test('WebDAV 慢响应不再按旧的 15 秒限制提前中止', async () => {
+  const oldFetch = global.fetch, originalTimeout = AbortSignal.timeout, dav = server();
+  const url = 'https://example.com/vault.json';
+  const source = { name: 'main', type: 'webdav', mainSync: true, url };
+  const text = V.serialize(V.empty()); dav.seed(url, text);
+  const observed = [];
+  // Scale the deadlines down to exercise an actual aborted signal without
+  // making the regression suite wait 16 seconds on every run.
+  AbortSignal.timeout = ms => { observed.push(ms); return originalTimeout.call(AbortSignal, ms === 60000 ? 300 : 10); };
+  global.fetch = async (target, options) => {
+    if (target === url && options.method === 'GET') {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 40);
+        options.signal.addEventListener('abort', () => { clearTimeout(timer); reject(options.signal.reason); }, { once: true });
+      });
+    }
+    return dav.fetch(target, options);
+  };
+  try {
+    const result = await M.create(source, P, C, V).read();
+    assert.equal(result.legacy, true);
+    assert.ok(observed.length >= 4); assert.ok(observed.every(ms => ms === 60000));
+  } finally { global.fetch = oldFetch; AbortSignal.timeout = originalTimeout; }
+});
