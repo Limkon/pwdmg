@@ -31,6 +31,7 @@
     if (!result || !result.ok) throw new Error((result && result.error) || '保存失败');
     sources = result.sources;
     render();
+    window.dispatchEvent(new Event('pwdmg-sync-settings-changed'));
   }
   async function reloadSources() {
     const data = await api.storage.local.get(storageKey);
@@ -45,13 +46,34 @@
     sources.forEach((source, i) => {
       const li = document.createElement('li'), label = document.createElement('span');
       const types = { webdav: 'WebDAV', s3: 'S3', r2: 'Cloudflare R2', telegram: 'Telegram' };
-      label.textContent = source.name + ' · ' + (types[source.type || 'webdav'] || '') + ' · ' + (source.enabled ? '启用' : '停用') + (source.url ? ' · ' + source.url : '');
+      label.textContent = source.name + ' · ' + (types[source.type || 'webdav'] || '') + ' · ' + (source.enabled ? '备份启用' : '备份停用') + (source.url ? ' · ' + source.url : '');
       li.append(label);
+      if (source.sharedSync && source.type !== 'telegram') {
+        const button = document.createElement('button'); button.type = 'button'; button.className = 'btn ghost'; button.textContent = '设为同步源';
+        button.onclick = () => run(async () => {
+          requireUnlocked();
+          if (!confirm('将此存储源设为同步源？同步凭据会保存在本机扩展设置中（不受备份密码保护），已有同步源将被替换。同步会合并远端和本地数据。')) return;
+          P.validate(source);
+          if (source.type === 'webdav') {
+            const syncUrl = window.PwdmgWebdav.normalizeUrl(source.url);
+            for (const other of sources) {
+              if (other.id === source.id || (other.type && other.type !== 'webdav')) continue;
+              const otherUrl = other.sharedSync ? P.backupUrl(other.url) : other.url;
+              if (window.PwdmgWebdav.normalizeUrl(otherUrl) === syncUrl) throw new Error('同步文件与已有备份地址相同，为保护旧备份已阻止操作');
+            }
+          }
+          const result = await sendMessage({ type: 'sync:activateSource', source, key: configKey });
+          if (!result || !result.ok) throw new Error((result && result.error) || '设置同步源失败');
+          window.dispatchEvent(new Event('pwdmg-sync-settings-changed'));
+          status('已设置同步源：' + source.name + '；备份使用独立的 -bak 文件。');
+        });
+        li.append(button);
+      }
       for (const [title, action] of [
         ['编辑', () => run(async () => edit(i))],
         ['测试', () => run(async () => { requireUnlocked(); await P.transfer(source, 'test'); status(source.name + '：连接成功'); })],
-        [source.enabled ? '停用' : '启用', () => run(async () => { requireUnlocked(); source.enabled = !source.enabled; await saveSources(); })],
-        ['删除', () => run(async () => { requireUnlocked(); if (confirm('删除此存储源设置？不会删除远端文件。')) { sources.splice(i, 1); await saveSources(); } })]
+        [source.enabled ? '停用备份' : '启用备份', () => run(async () => { requireUnlocked(); source.enabled = !source.enabled; await saveSources(); })],
+        ['删除', () => run(async () => { requireUnlocked(); if (confirm('删除此存储源设置？如果正在用于同步，也会停止使用并删除本机同步凭据；不会删除远端文件。')) { sources.splice(i, 1); await saveSources(); } })]
       ]) {
         const button = document.createElement('button'); button.type = 'button'; button.className = 'btn ghost'; button.textContent = title; button.onclick = action; li.append(button);
       }
@@ -62,6 +84,7 @@
   const fields = { name: 'name', url: 'url', user: 'username', secret: 'secret', endpoint: 'endpoint', account: 'accountId', bucket: 'bucket', region: 'region', prefix: 'prefix', access: 'accessKeyId', 'access-secret': 'secretAccessKey', bot: 'botToken', chat: 'chatId' };
   function updateType() {
     const type = $('backup-type').value;
+    $('backup-shared-row').hidden = type === 'telegram';
     document.querySelectorAll('[data-backup-type]').forEach(node => { node.hidden = !node.dataset.backupType.split(' ').includes(type); });
   }
   function clearSecrets() {
@@ -71,6 +94,9 @@
     requireUnlocked(); editing = i;
     const source = sources[i] || {};
     $('backup-type').value = source.type || 'webdav';
+    $('backup-type').disabled = i >= 0;
+    $('backup-shared').checked = i < 0 ? true : !!source.sharedSync;
+    $('backup-shared').disabled = i >= 0;
     for (const [field, key] of Object.entries(fields)) $('backup-' + field).value = source[key] || '';
     $('backup-file-id').value = (source.remoteRef && source.remoteRef.fileId) || '';
     updateType(); $('backup-editor').hidden = false;
@@ -89,11 +115,11 @@
   }
   async function restore(text) {
     const vault = await decode(text);
-    if (!confirm('将用备份替换当前密码库，并覆盖主 WebDAV 密码库（如已配置）。当前内容会先保存本地快照。继续？')) return;
+    if (!confirm('将用备份替换当前密码库，并覆盖同步源密码库（如已配置）。当前内容会先保存本地快照。继续？')) return;
     const result = await sendMessage({ type: 'vault:restoreBackup', text: V.serialize(vault) });
     if (!result || !result.ok) throw new Error((result && result.error) || '恢复失败');
     window.dispatchEvent(new Event('pwdmg-backup-restored'));
-    status('已恢复 ' + result.entries + ' 个账号' + (result.sync && result.sync.ok ? '，已同步主 WebDAV' : '；主 WebDAV 未同步，请检查连接'));
+    status('已恢复 ' + result.entries + ' 个账号' + (result.sync && result.sync.ok ? '，已同步同步源' : '；同步源 未同步，请检查连接'));
   }
   $('backup-unlock').onclick = () => run(async () => {
     const p = password(), data = await api.storage.local.get([storageKey, 'backupAutoKey', 'backupLastStatus']);
@@ -113,7 +139,7 @@
   $('backup-save-source').onclick = () => run(async () => {
     requireUnlocked();
     const previous = sources[editing] || {};
-    const source = { id: previous.id || crypto.randomUUID(), type: $('backup-type').value, enabled: editing < 0 ? true : previous.enabled };
+    const source = { id: previous.id || crypto.randomUUID(), type: $('backup-type').value, enabled: editing < 0 ? true : previous.enabled, sharedSync: $('backup-type').value !== 'telegram' && $('backup-shared').checked };
     for (const [field, key] of Object.entries(fields)) source[key] = $('backup-' + field).value.trim();
     if (source.type === 'r2' && !source.region) source.region = 'auto';
     const fileId = $('backup-file-id').value.trim();
@@ -121,6 +147,15 @@
     source.resetRef = fileId !== oldFileId || source.botToken !== previous.botToken || source.chatId !== previous.chatId;
     if (fileId) source.remoteRef = source.resetRef ? { fileId } : previous.remoteRef;
     P.validate(source);
+    if (source.sharedSync && source.type === 'webdav') {
+      const nextBackup = window.PwdmgWebdav.normalizeUrl(P.backupUrl(source.url));
+      for (const other of sources) {
+        if (other.id === source.id || (other.type && other.type !== 'webdav')) continue;
+        const otherUrl = other.sharedSync ? P.backupUrl(other.url) : other.url;
+        if (window.PwdmgWebdav.normalizeUrl(otherUrl) === nextBackup) throw new Error('新备份地址与已有备份地址相同，请选择其他同步文件地址');
+        if (window.PwdmgWebdav.normalizeUrl(otherUrl) === window.PwdmgWebdav.normalizeUrl(source.url)) throw new Error('同步地址与已有备份地址相同，请选择其他文件地址');
+      }
+    }
     // Must be requested directly from the click gesture, before any asynchronous work.
     const permission = await api.permissions.request({ origins: [P.endpoint(source).origin + '/*'] });
     if (!permission) throw new Error('未授予存储源访问权限');
@@ -128,11 +163,11 @@
       const settings = await window.PwdmgStore.getSettings();
       if (settings.webdavUrl) {
         let mainUrl = ''; try { mainUrl = window.PwdmgWebdav.normalizeUrl(settings.webdavUrl); } catch (_) { /* invalid main URL */ }
-        if (mainUrl === window.PwdmgWebdav.normalizeUrl(source.url)) throw new Error('备份地址不能与主密码库地址相同');
+        if (mainUrl === window.PwdmgWebdav.normalizeUrl(source.sharedSync ? P.backupUrl(source.url) : source.url)) throw new Error('备份地址不能与主密码库地址相同');
       }
     }
     if (editing < 0) sources.push(source); else sources[editing] = source;
-    await saveSources(); clearSecrets(); $('backup-editor').hidden = true; status('存储源已加密保存');
+    await saveSources(); clearSecrets(); $('backup-editor').hidden = true; status('存储源已加密保存' + (source.sharedSync ? '；点击「设为同步源」启用同步。' : ''));
   });
   $('backup-auto').onchange = () => run(async () => {
     if (!$('backup-auto').checked) { await api.storage.local.remove('backupAutoKey'); status('自动备份已关闭，本机派生密钥已清除'); return; }
@@ -162,12 +197,12 @@
       catch (err) { reports.push(source.name + '：失败（' + err.message + '）'); }
     }
     if (!successes) throw new Error('所有来源均无法读取：' + reports.join('；'));
-    const summary = reports.join('\n') + '\n\n合并后共 ' + merged.entries.length + ' 个账号。按更新时间及删除标记合并；将合并到当前密码库并同步主 WebDAV，失败的来源未纳入。继续？';
+    const summary = reports.join('\n') + '\n\n合并后共 ' + merged.entries.length + ' 个账号。按更新时间及删除标记合并；将合并到当前密码库并同步同步源，失败的来源未纳入。继续？';
     if (!confirm(summary)) { status('已取消智能合并；' + reports.join('；')); return; }
     const result = await sendMessage({ type: 'vault:import', text: V.serialize(remoteMerged) });
     if (!result || !result.ok) throw new Error((result && result.error) || '合并失败');
     window.dispatchEvent(new Event('pwdmg-backup-restored'));
-    status('已合并来源数据；' + reports.join('；') + (result.sync && result.sync.ok ? '；主 WebDAV 已同步' : '；主 WebDAV 未同步'));
+    status('已合并来源数据；' + reports.join('；') + (result.sync && result.sync.ok ? '；同步源 已同步' : '；同步源 未同步'));
   });
   $('backup-download').onclick = () => run(async () => { const text = await backupText(); const url = URL.createObjectURL(new Blob([text], { type: 'application/json' })); const a = document.createElement('a'); a.href = url; a.download = 'pwdmg-backup-' + new Date().toISOString().slice(0, 10) + '.json'; a.click(); setTimeout(() => URL.revokeObjectURL(url), 5000); status('加密备份已下载'); });
   $('backup-file').onchange = e => run(async () => { const file = e.target.files[0]; e.target.value = ''; if (!file) return; if (file.size > 10 * 1024 * 1024) throw new Error('备份文件过大'); await restore(await file.text()); });

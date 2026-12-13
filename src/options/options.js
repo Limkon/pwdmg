@@ -105,6 +105,8 @@
 
   function collectConnection() {
     return {
+      syncSource: null,
+      syncSourceId: '',
       webdavUrl: el('wd-url').value.trim(),
       authType: el('wd-auth').value,
       username: el('wd-user').value,
@@ -338,7 +340,7 @@
       setMsg('enc-enable-msg', '两次输入的主密码不一致', 'error');
       return;
     }
-    if (!window.confirm('启用后，WebDAV 上的文件会立即被加密覆盖；主密码丢失将无法恢复。继续？')) return;
+    if (!window.confirm('启用后，同步源上的文件会立即被加密覆盖；主密码丢失将无法恢复。继续？')) return;
 
     const btn = el('enc-enable-btn');
     btn.disabled = true;
@@ -385,7 +387,7 @@
 
   async function disableEncryption() {
     const ok = window.confirm(
-      '关闭加密后，WebDAV 上的密码库会变回明文 JSON，任何能访问该文件的人都能看到密码。确定继续？'
+      '关闭加密后，同步源上的密码库会变回明文 JSON，任何能访问该文件的人都能看到密码。确定继续？'
     );
     if (!ok) return;
     const res = await sendMessage({ type: 'vault:disableEncryption' });
@@ -435,18 +437,18 @@
     if (res.ok) {
       setResult(el('sync-status'), '同步完成 · 共 ' + (res.entries || 0) + ' 个账号', 'ok');
     } else {
-      setResult(el('sync-status'), '同步失败：' + (res.error || '未知错误'), 'error');
+      setResult(el('sync-status'), '同步失败：' + (res.configured === false ? '尚未配置同步源，请在第 1 项为共享存储源选择「设为同步源」。' : (res.error || '未知错误')), 'error');
     }
     await refreshVault({ keepStatus: true });
   }
 
   async function pullRemote() {
-    const ok = window.confirm('将用 WebDAV 上的文件覆盖本地缓存，未上传的本地改动会丢失。继续？');
+    const ok = window.confirm('将用 同步源上的文件覆盖本地缓存，未上传的本地改动会丢失。继续？');
     if (!ok) return;
-    setResult(el('sync-status'), '正在从 WebDAV 拉取…');
+    setResult(el('sync-status'), '正在从同步源拉取…');
     const res = await sendMessage({ type: 'vault:pull' });
-    if (res && res.ok) setResult(el('sync-status'), '已从 WebDAV 重新拉取', 'ok');
-    else setResult(el('sync-status'), '拉取失败：' + ((res && res.error) || '未知错误'), 'error');
+    if (res && res.ok) setResult(el('sync-status'), '已从同步源重新拉取', 'ok');
+    else setResult(el('sync-status'), '拉取失败：' + (res && res.error === '尚未配置 WebDAV 地址' ? '尚未配置同步源，请在第 1 项为共享存储源选择「设为同步源」。' : ((res && res.error) || '未知错误')), 'error');
     await refreshVault({ keepStatus: true });
   }
 
@@ -525,7 +527,7 @@
       (overwrite
         ? '已存在的账号：密码不同会被覆盖。'
         : '已存在的账号：会跳过，不覆盖（勾选「导入时覆盖已有密码」可以替换）。') +
-      '\n\n导入后会立即同步到 WebDAV，继续？';
+      '\n\n导入后会立即同步到已配置的存储源，继续？';
     if (!window.confirm(prompt)) return;
 
     setResult(el('sync-status'), '正在导入 ' + parsed.entries.length + ' 个账号…');
@@ -563,7 +565,7 @@
       setResult(el('sync-status'), '导入失败：' + err.message, 'error');
       return;
     }
-    const ok = window.confirm('将把 ' + parsed.entries.length + ' 个账号合并进当前密码库并同步到 WebDAV，继续？');
+    const ok = window.confirm('将把 ' + parsed.entries.length + ' 个账号合并进当前密码库并同步到已配置的存储源，继续？');
     if (!ok) return;
     const res = await sendMessage({ type: 'vault:import', text });
     if (res && res.ok) {
@@ -639,7 +641,7 @@
 
   async function restoreHistory(item) {
     const ok = window.confirm(
-      '用这份快照覆盖当前密码库并同步到 WebDAV？\n\n快照时间：' +
+      '用这份快照覆盖当前密码库并同步到已配置的存储源？\n\n快照时间：' +
         U.formatRelativeTime(item.at) +
         '\n当前内容会先被自动留存一份，可以再恢复回来。'
     );
@@ -658,7 +660,7 @@
 
   async function pushLocal() {
     const ok = window.confirm(
-      '把本地的密码库整体覆盖到 WebDAV？\n\n远端当前的改动会被丢弃（覆盖前会自动留一份快照）。' +
+      '把本地的密码库整体覆盖到已配置的同步源？\n\n远端当前的改动会被丢弃（覆盖前会自动留一份快照）。' +
         '远端文件损坏时用这个按钮修复。'
     );
     if (!ok) return;
@@ -899,7 +901,7 @@
       if (res.locked) {
         setResult(el('sync-status'), '密码库已加密并处于锁定状态，解锁后才会同步。', 'error');
       } else if (!res.configured) {
-        setResult(el('sync-status'), '尚未配置 WebDAV，账号目前只保存在本地缓存。', 'error');
+        setResult(el('sync-status'), '尚未配置同步源，请在第 1 项配置。', 'error');
       } else if (res.lastError) {
         setResult(el('sync-status'), '同步失败：' + res.lastError, 'error');
       } else {
@@ -921,14 +923,19 @@
     await refreshVault();
     await refreshHistory();
 
-    if (!state.settings.webdavUrl) {
-      el('wd-url').focus();
-      setResult(el('conn-result'), '首次使用：请先填写 WebDAV 文件地址。');
+    if (!state.settings.webdavUrl && !state.settings.syncSource) {
+      setResult(el('conn-result'), '可在下方添加共享存储源并设为同步源，或在这里填写旧版主 WebDAV 地址。');
     }
   }
 
   /* ------------------------------ 事件 ------------------------------ */
 
+  window.addEventListener('pwdmg-sync-settings-changed', () => { refreshAll().catch(() => undefined); });
+  el('go-main-webdav').addEventListener('click', () => {
+    el('main-webdav').open = true;
+    el('main-webdav').scrollIntoView({ behavior: 'smooth', block: 'start' });
+    el('wd-url').focus({ preventScroll: true });
+  });
   el('wd-auth').addEventListener('change', updateAuthVisibility);
   el('notice-dismiss').addEventListener('click', dismissNotice);
   el('btn-push').addEventListener('click', pushLocal);
