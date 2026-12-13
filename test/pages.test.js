@@ -1126,18 +1126,19 @@ test('弹窗：状态栏显示「本机已记住 · 还剩 N 天」', { skip }, 
   dom.window.close();
 });
 
-test('设置页：备份与恢复置顶且不再显示旧 WebDAV 表单', { skip }, () => {
+test('设置页：主密码加密置顶且不再显示旧 WebDAV 表单或旧备份迁移入口', { skip }, () => {
   const dom = new JSDOM(read('src/options/options.html'));
   const document = dom.window.document;
   const cards = [...document.querySelectorAll('main > section.card')];
   assert.deepEqual(cards.map((card) => card.querySelector('h2').textContent.trim().replace(/\s+/g, ' ')), [
-    '1 · 备份与恢复', '2 · 主密码加密（AES-GCM）', '3 · 记录与填充', '4 · 同步与数据', '5 · 密码库',
+    '1 · 主密码加密（AES-GCM）', '2 · 备份与恢复', '3 · 记录与填充', '4 · 同步与数据', '5 · 密码库',
   ]);
   assert.equal(document.querySelector('#wd-url'), null);
   assert.equal(document.querySelector('#main-webdav'), null);
-  assert.ok(cards[0].querySelector('#backup-sources'));
-  assert.ok(cards[0].querySelector('#sync-source-status'));
-  assert.ok(cards[0].querySelector('#backup-upload'));
+  assert.ok(cards[1].querySelector('#backup-sources'));
+  assert.ok(cards[1].querySelector('#sync-source-status'));
+  assert.equal(document.querySelector('#backup-legacy-details'), null);
+  assert.ok(cards[1].querySelector('#backup-upload'));
   assert.match(read('src/options/options.css'), /input:not\(\[type\]\)/);
   dom.window.close();
 });
