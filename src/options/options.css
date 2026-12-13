@@ -493,9 +493,9 @@ button.mini.danger:hover {
 #backup-editor { margin: 12px 0; padding: 14px; border: 1px solid var(--line); border-radius: 10px; }
 .storage-table-wrap { width: 100%; overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; margin: 10px 0 12px; }
 .storage-table { width: 100%; border-collapse: collapse; font-size: 12.5px; text-align: left; }
-.storage-table th, .storage-table td { padding: 10px; text-align: left; vertical-align: top; }
+.storage-table th, .storage-table td { padding: 10px; text-align: left; }
 .storage-table th { color: var(--muted); background: var(--primary-weak); }
-.storage-table td { border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.storage-table td { border-top: 1px solid var(--line); overflow-wrap: anywhere; vertical-align: middle; }
 .storage-table .storage-empty { color: var(--muted); text-align: center; padding: 20px; }
 .storage-row-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .storage-row-actions .btn { white-space: nowrap; }
