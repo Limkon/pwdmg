@@ -202,8 +202,8 @@ test('弹窗：列出当前站点账号、显示密码、填充', { skip }, asyn
   fillBtn.click();
   await until(() => calls.tabMessages.some((m) => m.message.type === 'content:fill'), '发送填充消息');
   const fillCall = calls.tabMessages.find((m) => m.message.type === 'content:fill');
-  assert.equal(fillCall.message.entry.username, 'alice');
-  assert.equal(fillCall.message.entry.password, 'pw-alice');
+  assert.equal(fillCall.message.entry.username, undefined);
+  assert.equal(fillCall.message.entry.password, undefined);
   // 带上条目 id，页面里填完才会记账（useCount / 最近使用）
   assert.equal(fillCall.message.entry.id, 'e1');
   await until(() => calls.closed === true, '填充成功后关闭弹窗');

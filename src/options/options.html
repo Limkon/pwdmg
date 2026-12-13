@@ -185,6 +185,10 @@
           <span><b>自动填充</b>：只有 1 个匹配账号且密码框为空时直接填入</span>
         </label>
         <label class="check">
+          <input id="opt-subdomains" type="checkbox" />
+          <span><b>允许父域与子域共用账号（不安全）</b>：仅在完全信任所有相关子域时启用；共享托管域名和公共后缀可能导致凭据泄露。</span>
+        </label>
+        <label class="check">
           <input id="opt-confirm-change" type="checkbox" />
           <span><b>密码变化时先确认</b>：同一站点同一账号检测到新密码时先询问再更新</span>
         </label>
@@ -230,6 +234,45 @@
 
       <section class="card">
         <h2>5 · 备份与恢复</h2>
+        <p class="hint">备份在浏览器中加密后上传。可配置多个 WebDAV、S3、Cloudflare R2 或 Telegram 存储源；备份密码与主密码独立，丢失后无法恢复。存储源凭据也使用此密码加密保存在本机。</p>
+        <label><span>备份加密密码（至少 12 位）</span><input id="backup-password" type="password" autocomplete="off" /></label>
+        <div class="row wrap"><button id="backup-unlock" class="btn" type="button">解锁存储源设置</button><button id="backup-lock" class="btn ghost" type="button">锁定设置</button></div>
+        <h3>存储源</h3>
+        <p class="hint">解锁后可添加多个存储源。WebDAV 请使用独立备份文件，不要与主密码库文件相同。</p>
+        <ul id="backup-sources" class="history"></ul>
+        <div id="backup-editor" hidden>
+          <div class="grid">
+            <label><span>名称</span><input id="backup-name" maxlength="100" /></label>
+            <label><span>类型</span><select id="backup-type"><option value="webdav">WebDAV</option><option value="s3">S3</option><option value="r2">Cloudflare R2</option><option value="telegram">Telegram Bot</option></select></label>
+            <label data-backup-type="webdav"><span>WebDAV 备份文件 HTTPS 地址</span><input id="backup-url" type="url" placeholder="https://example.com/backup.json" /></label>
+            <label data-backup-type="webdav"><span>用户名</span><input id="backup-user" autocomplete="off" /></label>
+            <label data-backup-type="webdav"><span>密码 / 应用专用密码</span><input id="backup-secret" type="password" autocomplete="new-password" /></label>
+            <label data-backup-type="s3"><span>S3 Endpoint（可选，HTTPS）</span><input id="backup-endpoint" placeholder="留空使用 AWS" /></label>
+            <label data-backup-type="r2"><span>Cloudflare Account ID</span><input id="backup-account" /></label>
+            <label data-backup-type="s3 r2"><span>Bucket</span><input id="backup-bucket" /></label>
+            <label data-backup-type="s3 r2"><span>Region（R2 填 auto）</span><input id="backup-region" placeholder="auto" /></label>
+            <label data-backup-type="s3 r2"><span>对象前缀（可选）</span><input id="backup-prefix" /></label>
+            <label data-backup-type="s3 r2"><span>Access Key ID</span><input id="backup-access" autocomplete="off" /></label>
+            <label data-backup-type="s3 r2"><span>Secret Access Key</span><input id="backup-access-secret" type="password" autocomplete="new-password" /></label>
+            <label data-backup-type="telegram"><span>Bot Token</span><input id="backup-bot" type="password" autocomplete="new-password" /></label>
+            <label data-backup-type="telegram"><span>Chat ID</span><input id="backup-chat" /></label>
+            <label data-backup-type="telegram"><span>已有 Telegram 文件 ID（可选，换设备恢复用）</span><input id="backup-file-id" /></label>
+          </div>
+          <div class="row wrap"><button id="backup-save-source" class="btn" type="button">保存存储源</button><button id="backup-cancel" class="btn ghost" type="button">取消</button></div>
+        </div>
+        <div class="row wrap"><button id="backup-add" class="btn ghost" type="button">+ 添加存储源</button></div>
+        <label><span>恢复来源</span><select id="backup-source"><option value="">请选择存储源</option></select></label>
+        <label class="check"><input id="backup-auto" type="checkbox" /><span>账号变化时自动备份到所有启用的存储源</span></label>
+        <p class="hint">开启后将在本机保存可解密备份和存储源凭据的派生密钥，以便浏览器重启后自动备份；有权读取扩展本地存储的人可使用该密钥。关闭开关可清除密钥。密码库锁定时不会备份；共享电脑模式会关闭自动备份并清除该密钥。</p>
+        <div class="backup-actions">
+          <button id="backup-upload" class="btn primary" type="button">加密并备份到所有启用的存储源</button>
+          <button id="backup-restore" class="btn ghost" type="button">从所选存储源恢复（替换）</button>
+          <button id="backup-merge" class="btn ghost" type="button">扫描全部来源并准备智能合并</button>
+          <button id="backup-download" class="btn ghost" type="button">下载加密备份文件</button>
+          <label class="btn ghost file">从本地加密文件恢复<input id="backup-file" type="file" accept=".json,application/json" hidden /></label>
+        </div>
+        <p id="backup-status" class="result" role="status"></p>
+        <h3>本地快照</h3>
         <div class="row wrap">
           <button id="btn-push" class="btn ghost" type="button">以本地覆盖远端</button>
           <button id="btn-history" class="btn ghost" type="button">刷新快照</button>
@@ -261,6 +304,9 @@
     <script src="../shared/webdav.js"></script>
     <script src="../shared/csv.js"></script>
     <script src="../shared/store.js"></script>
+    <script src="../shared/crypto.js"></script>
+    <script src="../shared/backup-providers.js"></script>
+    <script src="backup.js"></script>
     <script src="options.js"></script>
   </body>
 </html>

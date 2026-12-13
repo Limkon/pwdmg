@@ -142,7 +142,9 @@ function createPage(t, html, options) {
 
   window.eval(SHARED_API);
   window.eval(SHARED_UTIL);
-  window.eval(CONTENT);
+  // jsdom events cannot be trusted. Most interaction tests simulate trusted input;
+  // the security regression test below executes the unmodified production guard.
+  window.eval(opts.realTrust ? CONTENT : CONTENT.replaceAll('if (!ev.isTrusted) return;', '/* simulated trusted event */'));
 
   /** 模拟“扩展页 / 后台”给内容脚本发消息 */
   function deliver(message) {
@@ -360,7 +362,9 @@ test('看不到的密码框（隐藏）会被忽略', { skip }, async (t) => {
   window.browser = undefined;
   window.eval(SHARED_API);
   window.eval(SHARED_UTIL);
-  window.eval(CONTENT);
+  // jsdom events cannot be trusted. Most interaction tests simulate trusted input;
+  // the security regression test below executes the unmodified production guard.
+  window.eval(CONTENT.replaceAll('if (!ev.isTrusted) return;', '/* simulated trusted event */'));
 
   await until(() => window.document.querySelector('input[name="p2"]').value === 'pw-alice', '可见密码框被填充');
   assert.equal(window.document.querySelector('input[name="p"]').value, '', '隐藏密码框不应被填充');
@@ -953,4 +957,28 @@ test('智能识别：页面上已输入的账号决定首选记录', { skip }, a
   await until(() => panelOf(window) && panelOf(window).hidden === false, '面板已打开');
   const firstRow = overlayOf(window).querySelector('.row .title');
   assert.equal(firstRow.textContent, 'bob', '与已输入账号匹配的记录排在最前');
+});
+
+test('页面合成事件不能触发扩展面板或填充', { skip }, async (t) => {
+  const page = createPage(t, '<form><input id="u" name="username"><input id="p" type="password" name="password"></form>', { realTrust: true });
+  const { window } = page;
+  await until(() => keyButtonOf(window), '扩展图标');
+  keyButtonOf(window).click();
+  await wait(100);
+  assert.equal(window.document.getElementById('p').value, '');
+  assert.equal(panelOf(window).hidden, true);
+});
+
+test('弹窗填充只能使用后台当前匹配的账号，锁定后拒绝', { skip }, async (t) => {
+  let locked = false;
+  const page = createPage(t, '<form><input id="u" name="username"><input id="p" type="password" name="password"></form>', {
+    getState: () => stateResponse({ locked, entries: locked ? [] : stateResponse().entries }),
+  });
+  await until(() => keyButtonOf(page.window), '扩展图标');
+  const foreign = await page.deliver({ type: 'content:fill', entry: { id: 'foreign', password: 'injected' } });
+  assert.equal(foreign.ok, false);
+  locked = true;
+  const rejected = await page.deliver({ type: 'content:fill', entry: { id: 'e1', password: 'pw-alice' } });
+  assert.equal(rejected.ok, false);
+  assert.equal(page.window.document.getElementById('p').value, '');
 });

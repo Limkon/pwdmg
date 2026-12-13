@@ -82,7 +82,7 @@ function isDirty() {
   try {
     return git(['status', '--porcelain']).trim() !== '';
   } catch (err) {
-    return false;
+    throw new Error('无法检查 Git 工作区状态：' + err.message);
   }
 }
 
@@ -156,6 +156,14 @@ function main() {
     throw new Error('工作区有未提交的改动。先提交，或者加 --allow-dirty 只提交版本号文件');
   }
 
+  // Never include unrelated staged changes in a release commit, even with --allow-dirty.
+  if (options.tag && git(['diff', '--cached', '--name-only']).trim()) {
+    throw new Error('暂存区不是空的，请先处理已暂存的改动再打 tag');
+  }
+  if (options.tag && git(['tag', '--list', 'v' + target]).trim()) {
+    throw new Error('tag v' + target + ' 已存在，不会自动删除或替换');
+  }
+
   // 1. 版本号
   if (!options.packOnly) {
     writeVersions(target);
@@ -223,11 +231,6 @@ function main() {
     }
 
     const tagName = `v${target}`;
-    try {
-      git(['tag', '-d', tagName], { stdio: 'ignore' });
-    } catch (err) {
-      /* 没有旧 tag，忽略 */
-    }
     git(['tag', '-a', tagName, '-m', `pwdmg ${tagName}`]);
     ok(`已打 tag：${tagName}`);
 

@@ -208,6 +208,7 @@
     el('opt-autoprompt').checked = !!settings.autoPrompt;
     el('opt-autoopen').checked = !!settings.autoOpenPanel;
     el('opt-autofill').checked = !!settings.autoFillSingle;
+    el('opt-subdomains').checked = !!settings.allowSubdomains;
     el('opt-confirm-change').checked = !!settings.confirmPasswordChange;
     el('opt-interval').value = settings.syncIntervalMin || 15;
     el('opt-noifmatch').checked = !!settings.noIfMatch;
@@ -226,6 +227,7 @@
       autoOpenPanel: shared ? false : el('opt-autoopen').checked,
       autoFillSingle: shared ? false : el('opt-autofill').checked,
       confirmPasswordChange: el('opt-confirm-change').checked,
+      allowSubdomains: el('opt-subdomains').checked,
       syncIntervalMin: Number(el('opt-interval').value) || 15,
       noIfMatch: el('opt-noifmatch').checked,
       sharedMode: shared,
@@ -480,6 +482,10 @@
   }
 
   async function importVault(file) {
+    if (file.size > 32 * 1024 * 1024) {
+      setResult(el('sync-status'), '导入失败：文件超过 32 MB', 'error');
+      return;
+    }
     if (state.encryption && state.encryption.locked) {
       setResult(el('sync-status'), '请先解锁再导入', 'error');
       return;
@@ -981,7 +987,7 @@
     if (file) await importVault(file);
   });
 
-  ['opt-autosave', 'opt-autoprompt', 'opt-autoopen', 'opt-autofill', 'opt-confirm-change', 'opt-noifmatch'].forEach((id) => {
+  ['opt-autosave', 'opt-autoprompt', 'opt-autoopen', 'opt-autofill', 'opt-subdomains', 'opt-confirm-change', 'opt-noifmatch'].forEach((id) => {
     const node = el(id);
     if (node) node.addEventListener('change', saveBehavior);
   });
@@ -999,6 +1005,8 @@
     renderVault();
   }, 120);
   el('search').addEventListener('input', onSearch);
+
+  window.addEventListener('pwdmg-backup-restored', () => refreshAll().catch(() => undefined));
 
   init().catch((err) => {
     setResult(el('conn-result'), '初始化失败：' + (err && err.message ? err.message : err), 'error');

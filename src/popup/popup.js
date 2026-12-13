@@ -106,7 +106,7 @@
     state.configured = !!res.configured;
     state.encrypted = !!res.encrypted;
     state.locked = !!res.locked;
-    state.entries = !state.locked && isWeb && res.vault ? Vault.find(res.vault, state.url) : [];
+    state.entries = !state.locked && isWeb && res.vault ? Vault.find(res.vault, state.url, res.settings) : [];
 
     renderEncryption(res);
     renderEntries();
@@ -367,13 +367,10 @@
     // 带上 id，页面里填完后才会记账（useCount / 最近使用排序）
     const payload = {
       type: 'content:fill',
-      entry: { id: entry.id, username: entry.username, password: entry.password },
+      entry: { id: entry.id },
     };
-    let result = await sendToTab(state.tab.id, payload, { frameId: 0 });
-    if (!result || !result.ok) {
-      const fallback = await sendToTab(state.tab.id, payload);
-      if (fallback && fallback.ok) result = fallback;
-    }
+    // Do not send credentials to an arbitrary iframe; its origin may differ from the tab.
+    const result = await sendToTab(state.tab.id, payload, { frameId: 0 });
     if (result && result.ok) {
       window.close();
       return;
