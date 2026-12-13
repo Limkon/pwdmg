@@ -42,12 +42,20 @@
     const list = $('backup-sources'), select = $('backup-source');
     const selected = select.value;
     list.replaceChildren(); select.replaceChildren(new Option('请选择存储源', ''));
-    if (!sources) return;
+    if (!sources || !sources.length) {
+      const row = document.createElement('tr'), cell = document.createElement('td');
+      cell.colSpan = 4; cell.className = 'storage-empty';
+      cell.textContent = sources ? '尚未添加存储源' : '解锁后查看存储源';
+      row.append(cell); list.append(row); return;
+    }
     sources.forEach((source, i) => {
-      const li = document.createElement('li'), label = document.createElement('span');
+      const row = document.createElement('tr');
       const types = { webdav: 'WebDAV', s3: 'S3', r2: 'Cloudflare R2', telegram: 'Telegram' };
-      label.textContent = source.name + ' · ' + (types[source.type || 'webdav'] || '') + ' · ' + (source.enabled ? '备份启用' : '备份停用') + (source.url ? ' · ' + source.url : '');
-      li.append(label);
+      for (const text of [source.name, types[source.type || 'webdav'] || '', source.enabled ? '已启用' : '已停用']) {
+        const cell = document.createElement('td'); cell.textContent = text; row.append(cell);
+      }
+      const actionsCell = document.createElement('td'), actions = document.createElement('div');
+      actions.className = 'storage-row-actions'; actionsCell.append(actions); row.append(actionsCell);
       if (source.sharedSync && source.type !== 'telegram') {
         const button = document.createElement('button'); button.type = 'button'; button.className = 'btn ghost'; button.textContent = '设为同步源';
         button.onclick = () => run(async () => {
@@ -67,7 +75,7 @@
           window.dispatchEvent(new Event('pwdmg-sync-settings-changed'));
           status('已设置同步源：' + source.name + '；备份使用独立的 -bak 文件。');
         });
-        li.append(button);
+        actions.append(button);
       }
       for (const [title, action] of [
         ['编辑', () => run(async () => edit(i))],
@@ -75,9 +83,9 @@
         [source.enabled ? '停用备份' : '启用备份', () => run(async () => { requireUnlocked(); source.enabled = !source.enabled; await saveSources(); })],
         ['删除', () => run(async () => { requireUnlocked(); if (confirm('删除此存储源设置？如果正在用于同步，也会停止使用并删除本机同步凭据；不会删除远端文件。')) { sources.splice(i, 1); await saveSources(); } })]
       ]) {
-        const button = document.createElement('button'); button.type = 'button'; button.className = 'btn ghost'; button.textContent = title; button.onclick = action; li.append(button);
+        const button = document.createElement('button'); button.type = 'button'; button.className = 'btn ghost'; button.textContent = title; button.onclick = action; actions.append(button);
       }
-      list.append(li); select.add(new Option(source.name, String(i)));
+      list.append(row); select.add(new Option(source.name, String(i)));
     });
     select.value = selected;
   }
