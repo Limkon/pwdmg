@@ -223,3 +223,22 @@ test('同步进行时锁定不会被旧同步任务重新解锁', async t => {
   assert.equal(locked.locked, true);
   assert.equal(locked.vault.entries.length, 0);
 });
+
+test('拉取超过 40 KiB 的远端文件完整成功，截断 JSON 不改变本地密码库', async t => {
+  const server = await startWebDavServer(); t.after(() => server.close());
+  const fake = loadBackground();
+  const entry = { id: 'remote-large', host: 'large.example', url: 'https://large.example/', username: 'alice', password: 'secret', notes: '数据'.repeat(30000), createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' };
+  const text = JSON.stringify({ version: 1, updatedAt: '2026-01-01T00:00:00.000Z', entries: [entry], tombstones: {} });
+  assert.ok(text.length > 40960);
+  server.seed('/pwdmg/vault.json', text);
+  fake.store.set('settings', { webdavUrl: server.baseUrl + '/pwdmg/vault.json', authType: 'none' });
+  const pulled = await fake.send({ type: 'vault:pull' });
+  assert.equal(pulled.ok, true, pulled.error);
+  const before = (await fake.send({ type: 'vault:list' })).vault;
+  assert.equal(before.entries[0].notes, entry.notes);
+  server.seed('/pwdmg/vault.json', text.slice(0, 40960));
+  const invalid = await fake.send({ type: 'vault:pull' });
+  assert.equal(invalid.ok, false);
+  assert.match(invalid.error, /JSON 解析失败/);
+  assert.deepEqual((await fake.send({ type: 'vault:list' })).vault, before);
+});

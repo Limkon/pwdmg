@@ -99,6 +99,7 @@ test('备份设置页可配置 S3 并明确启用自动备份', async () => {
   w.confirm = () => true;
   w.PwdmgCrypto = { createKdf: () => ({ salt: 'salt' }), deriveKey: async () => ({}), exportKey: async () => 'derived-key' };
   w.PwdmgBackupProviders = P;
+  w.PwdmgWebdav = require('../src/shared/webdav.js');
   w.PwdmgVault = V;
   w.PwdmgStore = { getSettings: async () => ({}) };
   w.PwdmgApi = {
@@ -129,6 +130,21 @@ test('备份设置页可配置 S3 并明确启用自动备份', async () => {
   assert.match(w.document.getElementById('backup-status').textContent, /自动备份已开启/);
   w.document.getElementById('backup-auto').click();
   await waitFor(() => !values.backupAutoKey);
+
+  w.document.getElementById('backup-add').click();
+  for (const [id, value] of Object.entries({ name: 'Private', url: 'https://private.example/path/vault.json', user: 'private-user', secret: 'private-secret' })) w.document.getElementById('backup-' + id).value = value;
+  w.document.getElementById('backup-save-source').click();
+  await waitFor(() => w.document.querySelectorAll('#backup-sources tr').length === 2);
+  const table = w.document.getElementById('backup-sources');
+  assert.match(table.textContent, /Private/);
+  assert.doesNotMatch(table.textContent, /private\.example|private-user|private-secret/);
+  assert.doesNotMatch(table.innerHTML, /private\.example|private-user|private-secret/);
+  const edit = [...table.querySelectorAll('tr')][1].querySelectorAll('button')[1];
+  assert.equal(edit.textContent, '编辑');
+  edit.click();
+  await waitFor(() => !w.document.getElementById('backup-editor').hidden);
+  assert.equal(w.document.getElementById('backup-url').value, 'https://private.example/path/vault.json');
+  assert.equal(w.document.getElementById('backup-user').value, 'private-user');
   dom.window.close();
 });
 
