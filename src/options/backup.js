@@ -6,7 +6,6 @@
   const $ = id => document.getElementById(id);
   let sources = null, editing = -1, configKdf = null, configKey = '', openEpoch = 0;
   const status = text => { $('backup-status').textContent = text; };
-  let recoveryPassword = '';
   function requestOldPassword(message) {
     return new Promise(resolve => {
       const dialog = document.createElement('dialog');
@@ -28,7 +27,7 @@
     });
   }
 
-  async function run(fn) { try { await fn(); } catch (err) { status('操作失败：' + (err.message || err)); } finally { recoveryPassword = ''; } }
+  async function run(fn) { try { await fn(); } catch (err) { status('操作失败：' + (err.message || err)); } }
   function requireUnlocked() {
     if (!sources || !configKey) throw new Error('请先解锁主密码并打开存储源设置');
   }
@@ -127,7 +126,7 @@
   }
   async function inspectBackup(text) {
     if (new TextEncoder().encode(text).length > 10 * 1024 * 1024) throw new Error('备份文件过大');
-    const result = await sendMessage({ type: 'backup:decode', text, legacyPassword: recoveryPassword });
+    const result = await sendMessage({ type: 'backup:decode', text });
     if (!result || !result.ok) throw new Error((result && result.error) || '无法解密备份');
     const plain = result.text;
     if (!plain.trim()) throw new Error('备份内容为空');
@@ -136,29 +135,10 @@
     if (!Number.isSafeInteger(sequence) || sequence < 0) throw new Error('无效备份序号');
     return { vault, sequence };
   }
-  async function decode(text) {
-    try { return (await inspectBackup(text)).vault; }
-    catch (error) {
-      if (recoveryPassword || !/无法解密该备份/.test(error.message)) throw error;
-      const entered = await requestOldPassword('该文件需要原备份密码或旧主密码');
-      if (!entered) throw error;
-      recoveryPassword = entered;
-      return (await inspectBackup(text)).vault;
-    }
-  }
+  async function decode(text) { return (await inspectBackup(text)).vault; }
   async function readBackup(source) {
-    let target = source;
-    if ($('backup-use-legacy').checked) {
-      if (!recoveryPassword) {
-        const entered = await requestOldPassword('请输入该旧备份使用的密码；若无需旧密码可直接确定');
-        if (entered === null) throw new Error('已取消恢复');
-        recoveryPassword = entered;
-      }
-      target = { ...source }; delete target.backupGeneration;
-      if (target.type === 'telegram') target.remoteRef = target.legacyRemoteRef || null;
-    }
-    return (!target.type || target.type === 'webdav')
-      ? P.readRotated(target, inspectBackup) : P.transfer(target, 'restore');
+    return (!source.type || source.type === 'webdav')
+      ? P.readRotated(source, inspectBackup) : P.transfer(source, 'restore');
   }
   async function restore(text, fallback) {
     const vault = await decode(text);
@@ -188,7 +168,7 @@
     render(); status('存储源设置已通过主密码解锁' + (data.backupLastStatus ? '；上次备份：' + data.backupLastStatus.at + ' ' + data.backupLastStatus.text : ''));
   }
   $('backup-unlock').onclick = () => run(() => openSources(true));
-  function closeSources() { openEpoch++; sources = null; configKey = ''; configKdf = null; recoveryPassword = ''; clearSecrets(); $('backup-editor').hidden = true; render(); }
+  function closeSources() { openEpoch++; sources = null; configKey = ''; configKdf = null; clearSecrets(); $('backup-editor').hidden = true; render(); }
   $('backup-lock').onclick = () => { closeSources(); status('存储源设置已关闭；自动备份开关不受影响'); };
   window.addEventListener('pwdmg-master-state-changed', event => {
     if (!event.detail.encrypted || event.detail.locked) { closeSources(); return; }
@@ -207,7 +187,6 @@
     const oldFileId = previous.remoteRef && previous.remoteRef.fileId || '';
     source.resetRef = fileId !== oldFileId || source.botToken !== previous.botToken || source.chatId !== previous.chatId;
     if (fileId) source.remoteRef = source.resetRef ? { fileId } : previous.remoteRef;
-    if (previous.legacyRemoteRef) source.legacyRemoteRef = previous.legacyRemoteRef;
     P.validate(source);
     if (source.sharedSync && source.type === 'webdav') {
       const nextBackup = window.PwdmgWebdav.normalizeUrl(P.backupUrl(source.url));

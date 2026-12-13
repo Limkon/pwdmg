@@ -201,6 +201,7 @@
       cipher: null,
       locked: false,
       notice: '',
+      remoteKeyConflict: false,
     };
   }
 
@@ -259,6 +260,7 @@
     base.cipher = record.cipher || null;
     base.kdf = record.kdf || (record.cipher && record.cipher.kdf) || null;
     base.notice = typeof record.notice === 'string' ? record.notice : '';
+    base.remoteKeyConflict = !!record.remoteKeyConflict || base.notice === '远端密码库已重加密（其他设备可能改过主密码），请重新输入当前主密码';
 
     if (record.cipher) {
       base.encrypted = true;
@@ -325,6 +327,7 @@
       encrypted: !!cache.encrypted,
       kdf: cache.kdf || null,
       notice: cache.notice || '',
+      remoteKeyConflict: !!cache.remoteKeyConflict,
     };
 
     if (cache.encrypted) {
@@ -811,6 +814,10 @@
       c.etag = client.rotation ? null : etag || c.etag || null;
       c.lastSyncAt = U.nowIso();
       c.lastError = null;
+      if (c.remoteKeyConflict) {
+        c.remoteKeyConflict = false;
+        if (c.notice && /远端同步历史无法验证|远端密码库已重加密|本地已解锁，但远端密码库无法验证/.test(c.notice)) c.notice = '';
+      }
       consecutiveFailures = 0;
       await persist();
       await refreshBadge();
@@ -832,21 +839,18 @@
         c.locked = true;
         c.lastError = null;
       } else if (code === 'bad-key') {
-        // 本地密文与远端信封互相解不开（另一台设备可能改过主密码 / 重加密）：
-        // 清掉当前会话密钥，回到锁定态，让用户重新输入当前主密码（解锁时会用远端信封兜底）。
-        c.locked = true;
-        c.lastError = null;
-        c.notice = '远端密码库已重加密（其他设备可能改过主密码），请重新输入当前主密码';
-        c.key = null;
-        await S.writeSessionKey(null).catch(() => undefined);
-        await S.clearRememberedKey().catch(() => undefined);
+        // A remote verification failure does not invalidate the local key.
+        // Preserve access to local data; never write the unverifiable remote.
+        c.remoteKeyConflict = true;
+        c.lastError = '远端同步历史无法验证（可能密码不同或文件损坏），已停止同步，本地仍保持解锁。请先保留数据；可锁定后使用当前主密码重新解锁以检查远端。';
+        c.notice = c.lastError;
       } else {
         c.lastError = message;
         consecutiveFailures += 1;
       }
       await persist();
       await refreshBadge();
-      return { ok: false, configured: true, locked: code === 'locked' || code === 'bad-key', error: message, code: code || 'error' };
+      return { ok: false, configured: true, locked: code === 'locked', error: code === 'bad-key' ? c.lastError : message, code: code || 'error' };
     }
   }
 
@@ -1255,7 +1259,11 @@
     // 全新设备没有本地密文一种情形：本地验证失败时，
     // 用远端信封兜底（另一台设备改过主密码时本地 KDF 已失效，
     // 重新拿远端 KDF 可救回这次解锁；失败则按主密码错误处理）。
-    if (!verified && hasSyncSource(settings)) {
+    const localVerified = verified;
+    const localKey = localVerified ? key : null;
+    const mustVerifyRemote = !!c.remoteKeyConflict && hasSyncSource(settings);
+    let remoteVerified = false, remoteVerificationError = '';
+    if ((!verified || mustVerifyRemote) && hasSyncSource(settings)) {
       try {
         const client = syncClient(settings);
         const remote = client.rotation ? await client.rotation.read(null, password) : await client.read();
@@ -1263,15 +1271,31 @@
         if (envelope) {
           kdf = envelope.kdf;
           key = client.rotation ? remote.key : await Crypto.deriveKey(password, kdf);
-          localVault = client.rotation ? remote.vault : V.parse(await Crypto.decryptText(envelope, key));
+          const remoteVault = client.rotation ? remote.vault : V.parse(await Crypto.decryptText(envelope, key));
+          localVault = localVault ? V.merge(remoteVault, localVault) : remoteVault;
           verified = true;
+          remoteVerified = true;
         }
       } catch (err) {
-        /* 退回到主密码错误 */
+        if (mustVerifyRemote) remoteVerificationError = errText(err);
       }
+    }
+    if (mustVerifyRemote && !remoteVerified) {
+      if (!localVerified) return { ok: false, code: 'remote-verify', error: '无法验证远端密码库（密码可能不同、历史损坏或连接失败）：' + (remoteVerificationError || '未找到加密密码库') + '。本地及远端数据均未覆盖。' };
+      // Offline/local recovery must remain possible, including exporting
+      // unsynced changes with the old local password.
+      key = localKey; kdf = c.kdf; verified = true;
+      c.lastError = '本地已解锁，但远端密码库无法验证（密码可能不同、文件损坏或连接失败），同步已暂停；请先导出或备份本地数据。';
+      c.notice = c.lastError;
     }
     if (!verified) return { ok: false, code: 'bad-password', error: '主密码不正确' };
 
+    if (remoteVerified && c.cipher && !localVerified) {
+      if (c.dirty) return { ok: false, code: 'local-unsynced', error: '当前密码无法解密本机尚未同步的数据，已停止操作并保留本地及远端文件。请先用原主密码解锁并导出本机数据。' };
+      if (!await rememberHistory('local-before-remote-rekey', Crypto.serializeEnvelope(c.cipher))) return { ok: false, error: '无法安全保存本地原加密数据，已停止解锁并保留原数据。' };
+    }
+    const keyChanged = remoteVerified && localKey && JSON.stringify(c.kdf) !== JSON.stringify(kdf);
+    if (keyChanged) await prepareBackupMasterRekey(localKey, key, kdf);
     c.encrypted = true;
     c.kdf = kdf;
     await rememberKey(c, key);
@@ -1283,12 +1307,20 @@
       c.vault = V.merge(localVault, c.vault);
       if (V.serialize(c.vault) !== before) c.dirty = true;
     }
-    c.lastError = null;
+    if (!mustVerifyRemote || remoteVerified) c.lastError = null;
+    if (remoteVerified) {
+      c.remoteKeyConflict = false;
+      if (c.notice && /远端同步历史无法验证|远端密码库已重加密|本地已解锁，但远端密码库无法验证/.test(c.notice)) c.notice = '';
+    }
     await persist();
+    if (keyChanged) {
+      try { await finishBackupMasterRekey(key); await rekeyHistory(localKey, { encrypted: true, key, kdf }); }
+      catch (_) { c.notice = '密码库已解锁，但本地备份密钥或快照迁移尚未完成，请保留原数据并检查。'; await persist(); }
+    }
     await refreshBadge();
 
     // 解锁立即返回，同步在后台继续执行，避免因远端/写入慢而卡住界面
-    requestSync().catch(() => undefined);
+    if (!mustVerifyRemote || remoteVerified) requestSync().catch(() => undefined);
     notifyTabs();
     // 共享电脑模式：解锁后按当前分钟数设好闲置检测
     syncIdleWatch().catch(() => undefined);
@@ -2323,7 +2355,7 @@
     },
 
     async 'vault:unlock'(message) {
-      return unlockVault(message);
+      return serialize(() => unlockVault(message));
     },
 
     async 'vault:lock'() {
@@ -2349,8 +2381,12 @@
         return { ok: false, error: '共享电脑模式下无法开启“本机记住”', settings: before };
       }
       const remember = !!(message && message.remember);
-      const daysRaw = Number(message && message.days);
-      const days = remember && Number.isFinite(daysRaw) && daysRaw >= 0 ? Math.min(Math.round(daysRaw), 365) : 7;
+      const suppliedDays = message && message.days;
+      const daysRaw = Number(suppliedDays);
+      if (remember && (suppliedDays === undefined || suppliedDays === null || String(suppliedDays).trim() === '' || !Number.isInteger(daysRaw) || daysRaw < 0 || daysRaw > 365)) {
+        return { ok: false, error: '请输入 0 至 365 的整数天数；0 表示永久', settings: before };
+      }
+      const days = remember ? daysRaw : 7;
       const settings = await S.saveSettings({ rememberDevice: remember, rememberDeviceDays: days });
       if (!remember) {
         await S.clearRememberedKey();

@@ -158,11 +158,26 @@ label.check b {
   font-weight: 650;
 }
 
-.remember-days {
+.remember-row {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 30px;
+}
+
+.remember-row .check {
+  align-items: center;
+}
+
+.remember-row .check input[type="checkbox"] {
+  margin-top: 0;
+}
+
+.remember-days {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
   gap: 10px;
-  margin-top: 8px;
   font-size: 13px;
   color: var(--muted);
 }
@@ -170,7 +185,7 @@ label.check b {
 .remember-days input[type="number"] {
   width: 76px;
   padding: 6px 8px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--bg);
   color: var(--text);

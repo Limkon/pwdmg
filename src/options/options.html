@@ -30,14 +30,17 @@
         <p id="enc-status" class="result">检查中…</p>
 
         <div id="enc-remember" hidden>
-          <label class="check">
-            <input id="enc-remember-chk" type="checkbox" />
-            <span><b>在本机记住</b>：浏览器重启后免输入主密码</span>
-          </label>
-          <label class="remember-days">
-            <span>有效期（天）</span>
-            <input id="enc-remember-days" type="number" min="0" max="365" step="1" value="7" />
-          </label>
+          <div class="remember-row">
+            <label class="check">
+              <input id="enc-remember-chk" type="checkbox" />
+              <span><b>在本机记住</b>：浏览器重启后免输入主密码</span>
+            </label>
+            <label class="remember-days">
+              <span>有效期</span>
+              <input id="enc-remember-days" type="number" min="0" max="365" step="1" value="7" />
+              <span>（天）</span>
+            </label>
+          </div>
           <p class="hint">默认 7 天，每次解锁刷新有效期；<b>0 表示永久</b>（直到手动锁定或关闭开关）。仅保存从主密码派生的 AES 密钥，主密码永不存储。</p>
           <p id="enc-remember-status" class="result">检查中…</p>
           <span id="enc-remember-msg" class="result"></span>
@@ -134,7 +137,6 @@
         </div>
         <div class="row wrap"><button id="backup-add" class="btn ghost" type="button">+ 添加存储源</button></div>
         <label><span>恢复来源</span><select id="backup-source"><option value="">请选择存储源</option></select></label>
-        <label class="check"><input id="backup-use-legacy" type="checkbox" /><span>从合并主密码之前的旧备份路径恢复（不会修改旧文件）</span></label>
         <label class="check"><input id="backup-auto" type="checkbox" /><span>账号变化时自动备份到所有启用的存储源</span></label>
         <p class="hint">开启后将在本机保存可解密备份和存储源凭据的派生密钥，以便浏览器重启后自动备份；有权读取扩展本地存储的人可使用该密钥。关闭开关可清除密钥。密码库锁定时不会备份；共享电脑模式会关闭自动备份并清除该密钥。</p>
         <div class="backup-actions">

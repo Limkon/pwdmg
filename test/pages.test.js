@@ -1138,7 +1138,51 @@ test('设置页：主密码加密置顶且不再显示旧 WebDAV 表单或旧备
   assert.ok(cards[1].querySelector('#backup-sources'));
   assert.ok(cards[1].querySelector('#sync-source-status'));
   assert.equal(document.querySelector('#backup-legacy-details'), null);
+  assert.equal(document.querySelector('#backup-use-legacy'), null);
   assert.ok(cards[1].querySelector('#backup-upload'));
   assert.match(read('src/options/options.css'), /input:not\(\[type\]\)/);
+  dom.window.close();
+});
+
+test('设置页：本机记住与有效期同一行，永久有效期显示为零', { skip }, async () => {
+  const settings = { rememberDevice: true, rememberDeviceDays: 0 };
+  const dom = bootOptions({
+    storage: { settings },
+    sendMessage: async message => message.type === 'vault:list'
+      ? { ok: true, encrypted: true, locked: true, settings, remember: rememberStatus({ active: false, days: 0 }), vault: VAULT }
+      : { ok: true },
+  });
+  const { window } = dom, { document } = window;
+  const style = document.createElement('style'); style.textContent = read('src/options/options.css'); document.head.appendChild(style);
+  await until(() => document.getElementById('enc-remember').hidden === false, '本机记住选项');
+  const check = document.getElementById('enc-remember-chk');
+  const days = document.getElementById('enc-remember-days');
+  const row = document.querySelector('.remember-row');
+  assert.ok(row.contains(check) && row.contains(days));
+  assert.equal(window.getComputedStyle(row).display, 'flex');
+  assert.equal(window.getComputedStyle(row).flexWrap, 'wrap');
+  assert.equal(window.getComputedStyle(days.closest('label')).flexDirection, 'row');
+  assert.equal(days.value, '0');
+  assert.equal(days.disabled, false);
+  assert.equal(days.closest('label').textContent.replace(/\s/g, ''), '有效期（天）');
+  dom.window.close();
+});
+
+test('设置页：留空有效期不会误开启永久记住', { skip }, async () => {
+  const messages = [], settings = { rememberDevice: false, rememberDeviceDays: 7 };
+  const dom = bootOptions({ storage: { settings }, sendMessage: async message => {
+    messages.push(message);
+    if (message.type === 'vault:list') return { ok: true, encrypted: true, locked: true, settings, remember: { on: false }, vault: VAULT };
+    return { ok: true };
+  } });
+  const w = dom.window, d = w.document;
+  await until(() => d.getElementById('enc-remember').hidden === false, '本机记住选项');
+  d.getElementById('enc-remember-days').value = '';
+  const check = d.getElementById('enc-remember-chk'); check.checked = true;
+  check.dispatchEvent(new w.Event('change'));
+  assert.match(d.getElementById('enc-remember-msg').textContent, /0 至 365/);
+  assert.equal(check.checked, false);
+  assert.equal(d.getElementById('enc-remember-days').value, '7');
+  assert.equal(messages.some(m => m.type === 'vault:rememberDevice'), false);
   dom.window.close();
 });

@@ -242,8 +242,12 @@
     const { auth, paths, rows } = await scanRotation(source, verify);
     const valid = orderedVersions(rows);
     if (valid.length) return { text: valid[0].text, fallback: rows.some(x => x.exists && !x.valid) };
-    const old = await davGet(paths.base, auth);
-    if (old.exists) { await verify(old.text); return { text: old.text, legacy: true, fallback: rows.some(x => x.exists && !x.valid) }; }
+    // Current-generation backups start afresh; never silently restore the
+    // pre-unification single-file backup when the new slots are missing.
+    if (source.backupGeneration !== 'master') {
+      const old = await davGet(paths.base, auth);
+      if (old.exists) { await verify(old.text); return { text: old.text, legacy: true, fallback: rows.some(x => x.exists && !x.valid) }; }
+    }
     throw new Error(rows.some(x => x.exists) ? '无可验证的备份：文件可能损坏或备份密码不匹配；未删除任何文件' : '没有找到备份文件');
   }
   // Internal primitive for main sync: callers must authenticate candidates
@@ -333,6 +337,7 @@
       if (!valid.length && rows.some(x => x.exists)) {
         // A wrong key is indistinguishable from corruption; do not start a new
         // sequence beside unverifiable history unless the legacy file is valid.
+        if (source.backupGeneration === 'master' && !source.mainSync) throw new Error('历史文件均无法验证，已停止备份；请检查密码或保留文件排查');
         const legacy = await davGet(paths.base, auth, source.mainSync ? 32 * 1024 * 1024 : undefined);
         if (!legacy.exists) throw new Error('历史文件均无法验证，已停止备份；请检查密码或保留文件排查');
         try { await verify(legacy.text); } catch (_) { throw new Error('历史文件和旧备份均无法验证，已停止备份'); }
