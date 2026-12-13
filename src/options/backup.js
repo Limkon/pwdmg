@@ -73,7 +73,7 @@
           const result = await sendMessage({ type: 'sync:activateSource', source, key: configKey });
           if (!result || !result.ok) throw new Error((result && result.error) || '设置同步源失败');
           window.dispatchEvent(new Event('pwdmg-sync-settings-changed'));
-          status('已设置同步源：' + source.name + '；备份使用独立的 -bak 文件。');
+          status('已设置同步源：' + source.name + '；备份与同步文件分开保存。');
         });
         actions.append(button);
       }
@@ -115,15 +115,24 @@
     if (!result || !result.ok) throw new Error((result && result.error) || '无法读取密码库，请先解锁');
     return JSON.stringify(await seal(result.text, p));
   }
-  async function decode(text) {
+  async function inspectBackup(text) {
     if (new TextEncoder().encode(text).length > 10 * 1024 * 1024) throw new Error('备份文件过大');
     const plain = await unseal(JSON.parse(text), password());
     if (!plain.trim()) throw new Error('备份内容为空');
-    return V.parse(plain);
+    const vault = V.parse(plain), data = JSON.parse(plain), meta = data._pwdmgBackup;
+    const sequence = meta ? meta.sequence : 0;
+    if (!Number.isSafeInteger(sequence) || sequence < 0) throw new Error('无效备份序号');
+    return { vault, sequence };
   }
-  async function restore(text) {
+  async function decode(text) { return (await inspectBackup(text)).vault; }
+  async function readBackup(source) {
+    return (!source.type || source.type === 'webdav')
+      ? P.readRotated(source, inspectBackup) : P.transfer(source, 'restore');
+  }
+  async function restore(text, fallback) {
     const vault = await decode(text);
-    if (!confirm('将用备份替换当前密码库，并覆盖同步源密码库（如已配置）。当前内容会先保存本地快照。继续？')) return;
+    const warning = fallback ? '部分历史备份无法验证，可能因损坏或密码不同而被跳过；所选版本不一定是最新版本。\n\n' : '';
+    if (!confirm(warning + '将用备份替换当前密码库，并覆盖同步源密码库（如已配置）。当前内容会先保存本地快照。继续？')) return;
     const result = await sendMessage({ type: 'vault:restoreBackup', text: V.serialize(vault) });
     if (!result || !result.ok) throw new Error((result && result.error) || '恢复失败');
     window.dispatchEvent(new Event('pwdmg-backup-restored'));
@@ -192,7 +201,7 @@
     if (!result || !result.ok) throw new Error((result && result.error) || '备份失败');
     await reloadSources(); status(result.report);
   });
-  $('backup-restore').onclick = () => run(async () => { requireUnlocked(); const index = $('backup-source').value; if (index === '' || !sources[Number(index)]) throw new Error('请选择存储源'); await reloadSources(); await restore((await P.transfer(sources[Number(index)], 'restore')).text); });
+  $('backup-restore').onclick = () => run(async () => { requireUnlocked(); const index = $('backup-source').value; if (index === '' || !sources[Number(index)]) throw new Error('请选择存储源'); await reloadSources(); const result = await readBackup(sources[Number(index)]); await restore(result.text, result.fallback); });
   $('backup-merge').onclick = () => run(async () => {
     requireUnlocked(); await reloadSources();
     const scanSources = sources; if (!scanSources.length) throw new Error('没有存储源');
@@ -201,7 +210,7 @@
     let merged = V.parse(current.text), remoteMerged = V.empty(), successes = 0;
     const reports = [];
     for (const source of scanSources) {
-      try { const remote = await decode((await P.transfer(source, 'restore')).text); merged = V.merge(merged, remote); remoteMerged = V.merge(remoteMerged, remote); successes++; reports.push(source.name + '：' + remote.entries.length + ' 个账号'); }
+      try { const selected = await readBackup(source); const remote = await decode(selected.text); merged = V.merge(merged, remote); remoteMerged = V.merge(remoteMerged, remote); successes++; reports.push(source.name + '：' + remote.entries.length + ' 个账号' + (selected.fallback ? '（部分历史备份无法验证，可能不是最新）' : '')); }
       catch (err) { reports.push(source.name + '：失败（' + err.message + '）'); }
     }
     if (!successes) throw new Error('所有来源均无法读取：' + reports.join('；'));

@@ -16,6 +16,7 @@ const Csv = require(path.resolve(__dirname, '..', 'src/shared/csv.js'));
 function baseSettings(server) {
   return {
     webdavUrl: server.baseUrl + '/pwdmg/vault.json',
+    webdavRotationConsent: server.baseUrl + '/pwdmg/vault.json',
     authType: 'basic',
     username: 'me',
     password: 'secret',
@@ -77,7 +78,7 @@ test('CSV 导入：新增账号并同步到 WebDAV', async (t) => {
 
   await waitFor(
     () => {
-      const file = server.files.get('/pwdmg/vault.json');
+      const file = server.latestPlain();
       return file && file.content.includes('github.com') ? file : null;
     },
     { label: '导入结果已上传' }

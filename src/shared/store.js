@@ -26,6 +26,7 @@
   const DEFAULT_SETTINGS = {
     // WebDAV
     webdavUrl: '',
+    webdavRotationConsent: '',
     syncSource: null,
     syncSourceId: '',
     username: '',
@@ -63,6 +64,7 @@
     const sharedMode = !!s.sharedMode;
     const out = {
       webdavUrl: String(s.webdavUrl || '').trim(),
+      webdavRotationConsent: String(s.webdavRotationConsent || ''),
       syncSourceId: String(s.syncSourceId || ''),
       syncSource: s.syncSource && ['s3', 'r2'].includes(s.syncSource.type) && s.syncSource.sharedSync ? {
         name: String(s.syncSource.name || ''), type: s.syncSource.type, sharedSync: true,

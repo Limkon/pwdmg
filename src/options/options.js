@@ -109,6 +109,9 @@
     el('opt-confirm-change').checked = !!settings.confirmPasswordChange;
     el('opt-interval').value = settings.syncIntervalMin || 15;
     el('opt-noifmatch').checked = !!settings.noIfMatch;
+    let currentDav = '';
+    try { currentDav = window.PwdmgWebdav.normalizeUrl(settings.webdavUrl); } catch (_) {}
+    el('opt-rotation-consent').checked = !!currentDav && settings.webdavRotationConsent === currentDav;
     el('enc-remember-chk').checked = !!settings.rememberDevice;
     el('enc-remember-days').value = String(Number(settings.rememberDeviceDays) || 7);
     el('enc-remember-days').disabled = !settings.rememberDevice;
@@ -127,6 +130,7 @@
       allowSubdomains: el('opt-subdomains').checked,
       syncIntervalMin: Number(el('opt-interval').value) || 15,
       noIfMatch: el('opt-noifmatch').checked,
+      webdavRotationConsent: el('opt-rotation-consent').checked && state.settings && state.settings.webdavUrl ? window.PwdmgWebdav.normalizeUrl(state.settings.webdavUrl) : '',
       sharedMode: shared,
       autoLockMinutes: Number.isFinite(rawLock) ? Math.min(Math.max(Math.round(rawLock), 1), 60) : 5,
     };
@@ -893,7 +897,7 @@
     if (file) await importVault(file);
   });
 
-  ['opt-autosave', 'opt-autoprompt', 'opt-autoopen', 'opt-autofill', 'opt-subdomains', 'opt-confirm-change', 'opt-noifmatch'].forEach((id) => {
+  ['opt-autosave', 'opt-autoprompt', 'opt-autoopen', 'opt-autofill', 'opt-subdomains', 'opt-confirm-change', 'opt-noifmatch', 'opt-rotation-consent'].forEach((id) => {
     const node = el(id);
     if (node) node.addEventListener('change', saveBehavior);
   });

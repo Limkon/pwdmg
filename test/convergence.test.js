@@ -19,6 +19,7 @@ const { loadBackground } = require('./helpers/background-harness.js');
 function settingsFor(server) {
   return {
     webdavUrl: server.baseUrl + '/pwdmg/vault.json',
+    webdavRotationConsent: server.baseUrl + '/pwdmg/vault.json',
     authType: 'basic',
     username: 'me',
     password: 'secret',
@@ -123,7 +124,7 @@ test('三台设备随机操作后完全收敛，且不丢数据', { timeout: 180
   for (const device of devices) {
     fingerprints.push(fingerprint((await device.send({ type: 'vault:list' })).vault));
   }
-  const remote = JSON.parse(server.files.get('/pwdmg/vault.json').content);
+  const remote = JSON.parse(server.latestPlain().content);
   const remoteFingerprint = fingerprint(remote);
 
   assert.equal(fingerprints[0], fingerprints[1], '设备 1 与设备 2 应一致');

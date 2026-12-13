@@ -18,6 +18,7 @@ function baseSettings(server, extra) {
   return Object.assign(
     {
       webdavUrl: server.baseUrl + '/pwdmg/vault.json',
+      webdavRotationConsent: server.baseUrl + '/pwdmg/vault.json',
       authType: 'basic',
       username: 'me',
       password: 'secret',
@@ -114,7 +115,7 @@ test('远端被别的设备加密后，解锁时保留本地未同步的条目',
 
   const users = (await fake.send({ type: 'vault:list' })).vault.entries.map((e) => e.username).sort();
   assert.deepEqual(users, ['offline-local', 'remote-user']);
-  assert.equal(server.files.get('/pwdmg/vault.json').content.includes('"encrypted": true'), true, '不能退化成明文');
+  assert.equal(JSON.parse(server.latestSlot().content).encrypted, true, '不能退化成明文');
 });
 
 /* ------------------------------------------------------------------ *
@@ -129,13 +130,13 @@ test('远端文件被删掉时，下一次同步自动重建，不会“假装�
   fake.store.set('settings', baseSettings(server));
   await capture(fake, 'alice', 'pw-alice');
   await fake.send({ type: 'vault:sync' });
-  assert.ok(server.files.has('/pwdmg/vault.json'));
+  assert.ok(server.latestSlot());
 
-  server.files.delete('/pwdmg/vault.json');
+  for (let n = 1; n <= 3; n++) server.files.delete('/pwdmg/vault-sync-history-' + n + '.json');
   const sync = await fake.send({ type: 'vault:sync' });
   assert.equal(sync.ok, true, sync.error);
-  assert.ok(server.files.has('/pwdmg/vault.json'), '本地有数据就应该补传');
-  assert.equal(JSON.parse(server.files.get('/pwdmg/vault.json').content).entries.length, 1);
+  assert.ok(server.latestPlain(), '本地有数据就应该补传');
+  assert.equal(JSON.parse(server.latestPlain().content).entries.length, 1);
 });
 
 test('空密码库不会在远端凭空建文件', async (t) => {

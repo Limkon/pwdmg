@@ -28,7 +28,7 @@
         <label><span>备份加密密码（至少 12 位）</span><input id="backup-password" type="password" autocomplete="off" /></label>
         <div class="row wrap"><button id="backup-unlock" class="btn" type="button">解锁存储源设置</button><button id="backup-lock" class="btn ghost" type="button">锁定设置</button></div>
         <h3>存储源</h3>
-        <p class="hint">新增 WebDAV、S3、R2 共享源后点击「设为同步源」；备份使用独立的 -bak 文件。旧备份源不会自动改名。Telegram 仅支持备份。</p>
+        <p class="hint">新增 WebDAV、S3、R2 共享源后点击「设为同步源」。WebDAV 备份使用三个独立历史槽位，旧备份文件保留；服务器需支持强 ETag 和条件写入 / 删除。Telegram 仅支持备份。</p>
         <div class="storage-table-wrap">
           <table class="storage-table">
             <thead><tr><th scope="col">名称</th><th scope="col">类型</th><th scope="col">备份状态</th><th scope="col">操作</th></tr></thead>
@@ -226,10 +226,14 @@
           <span><b>导入时覆盖已有密码</b>：默认只新增，已存在的账号会跳过（CSV 导入时生效）</span>
         </label>
         <label class="check">
+          <input id="opt-rotation-consent" type="checkbox" />
+          <span><b>启用 WebDAV 安全多槽同步</b>：旧版设备不认识新槽位，必须先升级或停止所有旧版设备同步。旧 vault.json 会保留但不再更新；确认后才能上传。启用加密前已存在的明文旧文件和历史槽不会自动加密或删除，请在确认备份安全后自行处理。</span>
+        </label>
+        <label class="check">
           <input id="opt-noifmatch" type="checkbox" />
           <span
             ><b>兼容模式：不使用 If-Match</b>：服务器 ETag 不可靠（弱校验符 / 每次都变）时勾选，
-            否则同步会一直报「服务器拒绝了条件写入（HTTP 412）」。多设备同时写入时以最后一次为准。</span
+            仅适用于 S3 / R2；WebDAV 安全多槽同步始终要求可靠的条件请求。</span
           >
         </label>
         <p id="sync-status" class="result"></p>
