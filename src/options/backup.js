@@ -5,25 +5,11 @@
   const C = window.PwdmgCrypto, P = window.PwdmgBackupProviders, V = window.PwdmgVault;
   const $ = id => document.getElementById(id);
   const storageKey = 'encryptedBackupSources';
-  let sources = null, editing = -1, unlockedPassword = '', configKdf = null, configKey = '';
+  let sources = null, editing = -1, configKdf = null, configKey = '', openEpoch = 0;
   const status = text => { $('backup-status').textContent = text; };
-  const password = () => {
-    const p = $('backup-password').value;
-    if (p.length < 12) throw new Error('备份密码至少需要 12 位');
-    return p;
-  };
-  async function seal(text, pass) {
-    const kdf = C.createKdf();
-    return C.encryptText(text, await C.deriveKey(pass, kdf), kdf);
-  }
-  async function unseal(value, pass) {
-    const envelope = C.parseEnvelope(JSON.stringify(value));
-    if (!envelope) throw new Error('不是有效的加密备份');
-    return C.decryptText(envelope, await C.deriveKey(pass, envelope.kdf));
-  }
   async function run(fn) { try { await fn(); } catch (err) { status('操作失败：' + (err.message || err)); } }
   function requireUnlocked() {
-    if (!sources || password() !== unlockedPassword) throw new Error('请先使用备份密码解锁存储源设置');
+    if (!sources || !configKey) throw new Error('请先解锁主密码并打开存储源设置');
   }
   async function saveSources() {
     requireUnlocked();
@@ -34,8 +20,9 @@
     window.dispatchEvent(new Event('pwdmg-sync-settings-changed'));
   }
   async function reloadSources() {
-    const data = await api.storage.local.get(storageKey);
-    if (data[storageKey]) sources = JSON.parse(await C.decryptText(data[storageKey], await C.importKey(configKey)));
+    const result = await sendMessage({ type: 'backup:session' });
+    if (!result || !result.ok) throw new Error((result && result.error) || '无法解锁存储源');
+    configKey = result.key; configKdf = result.kdf; sources = result.sources;
     render();
   }
   function render() {
@@ -60,7 +47,7 @@
         const button = document.createElement('button'); button.type = 'button'; button.className = 'btn ghost'; button.textContent = '设为同步源';
         button.onclick = () => run(async () => {
           requireUnlocked();
-          if (!confirm('将此存储源设为同步源？同步凭据会保存在本机扩展设置中（不受备份密码保护），已有同步源将被替换。同步会合并远端和本地数据。')) return;
+          if (!confirm('将此存储源设为同步源？同步凭据会保存在本机扩展设置中（不受主密码保护），已有同步源将被替换。同步会合并远端和本地数据。')) return;
           P.validate(source);
           if (source.type === 'webdav') {
             const syncUrl = window.PwdmgWebdav.normalizeUrl(source.url);
@@ -110,14 +97,18 @@
     updateType(); $('backup-editor').hidden = false;
   }
   async function backupText() {
-    const p = password();
+    requireUnlocked();
     const result = await sendMessage({ type: 'vault:export' });
     if (!result || !result.ok) throw new Error((result && result.error) || '无法读取密码库，请先解锁');
-    return JSON.stringify(await seal(result.text, p));
+    const sealed = await sendMessage({ type: 'backup:encode', text: result.text });
+    if (!sealed || !sealed.ok) throw new Error((sealed && sealed.error) || '加密备份失败');
+    return sealed.text;
   }
   async function inspectBackup(text) {
     if (new TextEncoder().encode(text).length > 10 * 1024 * 1024) throw new Error('备份文件过大');
-    const plain = await unseal(JSON.parse(text), password());
+    const result = await sendMessage({ type: 'backup:decode', text, legacyPassword: $('backup-password').value });
+    if (!result || !result.ok) throw new Error((result && result.error) || '无法解密备份');
+    const plain = result.text;
     if (!plain.trim()) throw new Error('备份内容为空');
     const vault = V.parse(plain), data = JSON.parse(plain), meta = data._pwdmgBackup;
     const sequence = meta ? meta.sequence : 0;
@@ -126,8 +117,13 @@
   }
   async function decode(text) { return (await inspectBackup(text)).vault; }
   async function readBackup(source) {
-    return (!source.type || source.type === 'webdav')
-      ? P.readRotated(source, inspectBackup) : P.transfer(source, 'restore');
+    let target = source;
+    if ($('backup-use-legacy').checked) {
+      target = { ...source }; delete target.backupGeneration;
+      if (target.type === 'telegram') target.remoteRef = target.legacyRemoteRef || null;
+    }
+    return (!target.type || target.type === 'webdav')
+      ? P.readRotated(target, inspectBackup) : P.transfer(target, 'restore');
   }
   async function restore(text, fallback) {
     const vault = await decode(text);
@@ -138,31 +134,45 @@
     window.dispatchEvent(new Event('pwdmg-backup-restored'));
     status('已恢复 ' + result.entries + ' 个账号' + (result.sync && result.sync.ok ? '，已同步同步源' : '；同步源 未同步，请检查连接'));
   }
-  $('backup-unlock').onclick = () => run(async () => {
-    const p = password(), data = await api.storage.local.get([storageKey, 'backupAutoKey', 'backupLastStatus']);
-    const existing = data[storageKey];
-    const decoded = existing ? JSON.parse(await unseal(existing, p)) : [];
-    if (!Array.isArray(decoded)) throw new Error('存储源设置格式无效');
-    configKdf = existing ? existing.kdf : C.createKdf();
-    configKey = await C.exportKey(await C.deriveKey(p, configKdf));
-    sources = decoded.map(item => ({ ...item, id: item.id || crypto.randomUUID(), type: item.type || 'webdav' }));
-    unlockedPassword = p; $('backup-auto').checked = !!data.backupAutoKey;
-    render(); status('存储源设置已解锁' + (data.backupLastStatus ? '；上次备份：' + data.backupLastStatus.at + ' ' + data.backupLastStatus.text : ''));
+  async function openSources() {
+    const epoch = ++openEpoch;
+    let result = await sendMessage({ type: 'backup:session' });
+    if (result && result.code === 'backup-migration') {
+      $('backup-legacy-details').open = true;
+      const legacyPassword = $('backup-password').value;
+      if (!legacyPassword) throw new Error(result.error);
+      result = await sendMessage({ type: 'backup:unify', legacyPassword });
+    }
+    if (epoch !== openEpoch) return;
+    if (!result || !result.ok) throw new Error((result && result.error) || '请先启用并解锁主密码');
+    configKdf = result.kdf; configKey = result.key;
+    sources = result.sources.map(item => ({ ...item, id: item.id || crypto.randomUUID(), type: item.type || 'webdav' }));
+    $('backup-password').value = '';
+    const data = await api.storage.local.get(['backupAutoKey', 'backupLastStatus']);
+    $('backup-auto').checked = !!data.backupAutoKey;
+    render(); status('存储源设置已通过主密码解锁' + (data.backupLastStatus ? '；上次备份：' + data.backupLastStatus.at + ' ' + data.backupLastStatus.text : ''));
+  }
+  $('backup-unlock').onclick = () => run(openSources);
+  function closeSources() { openEpoch++; sources = null; configKey = ''; configKdf = null; $('backup-password').value = ''; clearSecrets(); $('backup-editor').hidden = true; render(); }
+  $('backup-lock').onclick = () => { closeSources(); status('存储源设置已关闭；自动备份开关不受影响'); };
+  window.addEventListener('pwdmg-master-state-changed', event => {
+    if (!event.detail.encrypted || event.detail.locked) { closeSources(); return; }
+    if (!sources) run(openSources);
   });
-  $('backup-lock').onclick = () => { sources = null; configKey = ''; configKdf = null; unlockedPassword = ''; $('backup-password').value = ''; clearSecrets(); $('backup-editor').hidden = true; render(); status('存储源设置已锁定；自动备份开关不受影响'); };
   $('backup-add').onclick = () => run(async () => edit(-1));
   $('backup-type').onchange = updateType;
   $('backup-cancel').onclick = () => { clearSecrets(); $('backup-editor').hidden = true; };
   $('backup-save-source').onclick = () => run(async () => {
     requireUnlocked();
     const previous = sources[editing] || {};
-    const source = { id: previous.id || crypto.randomUUID(), type: $('backup-type').value, enabled: editing < 0 ? true : previous.enabled, sharedSync: $('backup-type').value !== 'telegram' && $('backup-shared').checked };
+    const source = { id: previous.id || crypto.randomUUID(), backupGeneration: previous.backupGeneration || 'master', type: $('backup-type').value, enabled: editing < 0 ? true : previous.enabled, sharedSync: $('backup-type').value !== 'telegram' && $('backup-shared').checked };
     for (const [field, key] of Object.entries(fields)) source[key] = $('backup-' + field).value.trim();
     if (source.type === 'r2' && !source.region) source.region = 'auto';
     const fileId = $('backup-file-id').value.trim();
     const oldFileId = previous.remoteRef && previous.remoteRef.fileId || '';
     source.resetRef = fileId !== oldFileId || source.botToken !== previous.botToken || source.chatId !== previous.chatId;
     if (fileId) source.remoteRef = source.resetRef ? { fileId } : previous.remoteRef;
+    if (previous.legacyRemoteRef) source.legacyRemoteRef = previous.legacyRemoteRef;
     P.validate(source);
     if (source.sharedSync && source.type === 'webdav') {
       const nextBackup = window.PwdmgWebdav.normalizeUrl(P.backupUrl(source.url));
@@ -198,7 +208,7 @@
   });
   $('backup-upload').onclick = () => run(async () => {
     requireUnlocked(); const result = await sendMessage({ type: 'backup:run', key: configKey });
-    if (!result || !result.ok) throw new Error((result && result.error) || '备份失败');
+    if (!result || !result.ok) throw new Error((result && (result.report || result.error)) || '备份失败：后台没有返回具体原因');
     await reloadSources(); status(result.report);
   });
   $('backup-restore').onclick = () => run(async () => { requireUnlocked(); const index = $('backup-source').value; if (index === '' || !sources[Number(index)]) throw new Error('请选择存储源'); await reloadSources(); const result = await readBackup(sources[Number(index)]); await restore(result.text, result.fallback); });

@@ -286,7 +286,7 @@
 
   async function disableEncryption() {
     const ok = window.confirm(
-      '关闭加密后，同步源上的密码库会变回明文 JSON，任何能访问该文件的人都能看到密码。确定继续？'
+      '关闭加密后，同步源上的密码库会变回明文 JSON，任何能访问该文件的人都能看到密码。统一密码备份将暂停；再次启用后可能需要旧主密码重新关联备份设置。确定继续？'
     );
     if (!ok) return;
     const res = await sendMessage({ type: 'vault:disableEncryption' });
@@ -787,6 +787,7 @@
       remember: res.remember || null,
     };
     renderEncryption(state.encryption);
+    window.dispatchEvent(new CustomEvent('pwdmg-master-state-changed', { detail: { encrypted: !!res.encrypted, locked: !!res.locked } }));
     renderVault();
     renderExportHint();
 

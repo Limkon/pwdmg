@@ -1467,11 +1467,14 @@
       const oldLocalKey = c.key || (await getKey(c));
       const localKdf = Crypto.createKdf();
       const localKey = await Crypto.deriveKey(newPassword, localKdf);
+      await prepareBackupMasterRekey(oldLocalKey, localKey, localKdf);
       c.kdf = localKdf;
       c.dirty = true;
       bumpRev(c);
       await rememberKey(c, localKey);
       await persist();
+      try { await finishBackupMasterRekey(localKey); }
+      catch (_) { c.notice = '主密码已修改，但备份密钥迁移尚未完成；解锁后打开备份设置可重试，旧备份未删除。'; await persist(); }
       await rekeyHistory(oldLocalKey, { encrypted: true, key: localKey, kdf: localKdf });
       await refreshBadge();
       notifyTabs();
@@ -1491,6 +1494,7 @@
     const key = await Crypto.deriveKey(newPassword, kdf);
 
     try {
+      await prepareBackupMasterRekey(oldKey, key, kdf);
       c.dirty = true; // 防止并发同步用旧密钥覆盖
       bumpRev(c);
       const rewriteRev = c.rev || 0;
@@ -1512,6 +1516,8 @@
       c.lastError = null;
       c.lastSyncAt = U.nowIso();
       await persist();
+      try { await finishBackupMasterRekey(key); }
+      catch (_) { c.notice = '主密码已修改，但备份密钥迁移尚未完成；解锁后打开备份设置可重试，旧备份未删除。'; await persist(); }
       await refreshBadge();
       if (c.dirty) scheduleFollowUpSync();
       notifyTabs();
@@ -1529,11 +1535,130 @@
    * 消息处理
    * ------------------------------------------------------------------ */
 
+  // Backup data keeps a stable random/legacy key. Only that key is wrapped by
+  // the vault master key, so changing the master password does not invalidate
+  // existing backup slots or require rewriting any remote file.
+  function migrateBackupSources(sources) {
+    return sources.map(source => {
+      if (source.backupGeneration === 'master') return source;
+      const next = Object.assign({}, source, { backupGeneration: 'master' });
+      if (source.type === 'telegram' && source.remoteRef) {
+        next.legacyRemoteRef = source.remoteRef;
+        delete next.remoteRef;
+      }
+      return next;
+    });
+  }
+  async function commitBackupMigration(config, sources, key, wrap) {
+    const migrated = migrateBackupSources(sources);
+    const sealed = await Crypto.encryptText(JSON.stringify(migrated), key, config.kdf);
+    await api.storage.local.set({ backupLegacyConfig: config, encryptedBackupSources: sealed, backupMasterWrap: wrap });
+    return sealed;
+  }
+  async function backupMasterContext(create) {
+    const c = await getCache();
+    if (!c.encrypted || isLocked(c)) throw new Error('请先启用并解锁主密码加密，再使用备份和存储源');
+    const masterKey = c.key || await getKey(c);
+    if (!masterKey || !c.kdf) throw lockedError();
+    const data = await api.storage.local.get(['encryptedBackupSources', 'backupMasterWrap', 'backupMasterPending', 'backupAutoKey']);
+    if (!data.backupMasterWrap && !data.backupMasterPending) {
+      if (data.encryptedBackupSources) {
+        if (data.backupAutoKey) {
+          try {
+            const existingKey = await Crypto.importKey(data.backupAutoKey);
+            const existing = JSON.parse(await Crypto.decryptText(data.encryptedBackupSources, existingKey));
+            if (Array.isArray(existing)) {
+              const wrap = await Crypto.encryptText(data.backupAutoKey, masterKey, c.kdf);
+              const config = await commitBackupMigration(data.encryptedBackupSources, existing, existingKey, wrap);
+              return { c, masterKey, data, raw: data.backupAutoKey, key: existingKey, config, wrap };
+            }
+          } catch (_) { /* legacy password required */ }
+        }
+        return { needsMigration: true, c, masterKey, data };
+      }
+      if (!create) throw new Error('尚未初始化统一密码');
+      const raw = Crypto.bytesToBase64(Crypto.randomBytes(32));
+      const key = await Crypto.importKey(raw);
+      const config = await Crypto.encryptText('[]', key, c.kdf);
+      const wrap = await Crypto.encryptText(raw, masterKey, c.kdf);
+      if (isLocked(c)) throw lockedError();
+      await api.storage.local.set({ encryptedBackupSources: config, backupMasterWrap: wrap });
+      return { c, masterKey, data: { encryptedBackupSources: config, backupMasterWrap: wrap }, raw, key, config, wrap };
+    }
+    for (const wrap of [data.backupMasterWrap, data.backupMasterPending]) {
+      if (!wrap) continue;
+      try {
+        const raw = await Crypto.decryptText(wrap, masterKey);
+        const key = await Crypto.importKey(raw);
+        if (!data.encryptedBackupSources) throw new Error('存储源配置缺失');
+        const decoded = JSON.parse(await Crypto.decryptText(data.encryptedBackupSources, key));
+        if (!Array.isArray(decoded)) throw new Error('存储源配置无效');
+        if (wrap === data.backupMasterPending) {
+          await api.storage.local.set({ backupMasterWrap: wrap });
+          await api.storage.local.remove('backupMasterPending');
+        }
+        return { c, masterKey, data, raw, key, config: data.encryptedBackupSources, wrap };
+      } catch (_) { /* try the pending version, then request legacy password */ }
+    }
+    return { needsMigration: true, c, masterKey, data };
+  }
+  async function prepareBackupMasterRekey(oldKey, newKey, newKdf) {
+    const data = await api.storage.local.get(['backupMasterWrap', 'backupMasterPending', 'encryptedBackupSources']);
+    if (!data.backupMasterWrap && !data.backupMasterPending) return false;
+    let raw = null;
+    for (const wrap of [data.backupMasterWrap, data.backupMasterPending]) {
+      if (!wrap) continue;
+      try { raw = await Crypto.decryptText(wrap, oldKey); break; } catch (_) { /* try next */ }
+    }
+    if (!raw) throw new Error('无法用当前主密码解锁备份密钥；请先完成备份密码迁移，再修改主密码');
+    const backupKey = await Crypto.importKey(raw);
+    if (data.encryptedBackupSources) await Crypto.decryptText(data.encryptedBackupSources, backupKey);
+    const pending = await Crypto.encryptText(raw, newKey, newKdf);
+    await api.storage.local.set({ backupMasterPending: pending });
+    return true;
+  }
+  async function finishBackupMasterRekey(key) {
+    const data = await api.storage.local.get('backupMasterPending');
+    if (!data.backupMasterPending) return;
+    await Crypto.decryptText(data.backupMasterPending, key);
+    await api.storage.local.set({ backupMasterWrap: data.backupMasterPending });
+    await api.storage.local.remove('backupMasterPending');
+  }
+  async function decodeUnifiedBackup(text, legacyPassword) {
+    const env = Crypto.parseEnvelope(text);
+    if (!env) throw new Error('不是有效的加密备份');
+    const ctx = await backupMasterContext(false);
+    if (ctx.needsMigration) throw new Error('请先完成旧备份密码迁移');
+    const candidates = [ctx.key];
+    if (env.pwdmgKeyWrap) {
+      try { candidates.push(await Crypto.importKey(await Crypto.decryptText(env.pwdmgKeyWrap, ctx.masterKey))); } catch (_) { /* older master or another key */ }
+    }
+    if (legacyPassword) {
+      if (env.pwdmgKeyWrap) {
+        try {
+          const oldMaster = await Crypto.deriveKey(legacyPassword, env.pwdmgKeyWrap.kdf);
+          candidates.push(await Crypto.importKey(await Crypto.decryptText(env.pwdmgKeyWrap, oldMaster)));
+        } catch (_) { /* may be an original backup password instead */ }
+      }
+      try { candidates.push(await Crypto.deriveKey(legacyPassword, env.kdf)); } catch (_) { /* invalid legacy KDF */ }
+    }
+    for (const key of candidates) {
+      try { return await Crypto.decryptText(env, key); } catch (_) { /* next key */ }
+    }
+    throw new Error('无法解密该备份；如为旧备份或改密前的备份，请输入当时使用的密码');
+  }
+
   // Serialize manual and automatic uploads so a Telegram message reference is never raced.
   let backupChain = Promise.resolve();
   function runBackup(keyText) {
     const task = backupChain.then(async () => {
-      const data = await api.storage.local.get(['encryptedBackupSources', 'backupAutoKey']);
+      const c = await getCache();
+      if (isLocked(c)) throw new Error('密码库已锁定，自动备份将在解锁后重试');
+      if (c.encrypted) {
+        const migrated = await backupMasterContext(true);
+        if (migrated.needsMigration) throw new Error('请先输入旧备份密码完成一次性迁移');
+      }
+      const data = await api.storage.local.get(['encryptedBackupSources', 'backupAutoKey', 'backupMasterWrap']);
       const config = data.encryptedBackupSources;
       const rawKey = keyText || data.backupAutoKey;
       const backupSettings = await S.getSettings();
@@ -1547,14 +1672,37 @@
       if (!Array.isArray(sources)) throw new Error('存储源设置无效');
       const enabled = sources.filter(source => source.enabled);
       if (!enabled.length) throw new Error('没有启用的存储源');
-      const c = await getCache();
-      if (isLocked(c)) throw new Error('密码库已锁定，自动备份将在解锁后重试');
       const snapshot = V.serialize(c.vault);
-      const text = JSON.stringify(await Crypto.encryptText(snapshot, key, config.kdf));
+      let wrap = data.backupMasterWrap || null;
+      if (wrap) {
+        const ctx = await backupMasterContext(false);
+        if (ctx.needsMigration) throw new Error('备份密钥尚未与当前主密码关联，请先完成迁移');
+        if (ctx.raw !== rawKey) throw new Error('备份自动密钥已过期，请重新开启自动备份');
+        wrap = ctx.wrap;
+      }
+      async function makeEnvelope(plain) {
+        const env = await Crypto.encryptText(plain, key, config.kdf);
+        if (wrap) env.pwdmgKeyWrap = wrap;
+        return JSON.stringify(env);
+      }
+      const text = await makeEnvelope(snapshot);
       async function verifyBackup(value) {
         const envelope = Crypto.parseEnvelope(value);
         if (!envelope) throw new Error('备份不是有效加密文件');
-        const plain = await Crypto.decryptText(envelope, key);
+        let plain;
+        if (wrap) {
+          // New-generation slots must always remain portable to a fresh device.
+          if (!envelope.pwdmgKeyWrap) throw new Error('备份缺少主密码密钥封装，已保留该历史文件');
+          try {
+            const alternate = await Crypto.importKey(await Crypto.decryptText(envelope.pwdmgKeyWrap, c.key));
+            plain = await Crypto.decryptText(envelope, alternate);
+          } catch (_) {
+            // A slot written before the local master-password change still
+            // uses the same stable backup key and remains recoverable with
+            // the old master password on other devices.
+            plain = await Crypto.decryptText(envelope, key);
+          }
+        } else plain = await Crypto.decryptText(envelope, key);
         V.parse(plain);
         const data = JSON.parse(plain), meta = data._pwdmgBackup;
         const sequence = meta ? meta.sequence : 0;
@@ -1564,7 +1712,7 @@
       async function makeBackup(sequence) {
         const data = JSON.parse(snapshot);
         data._pwdmgBackup = { sequence };
-        return JSON.stringify(await Crypto.encryptText(JSON.stringify(data), key, config.kdf));
+        return makeEnvelope(JSON.stringify(data));
       }
       const results = [];
       let failures = 0;
@@ -1597,7 +1745,7 @@
       }
       const report = results.join('；');
       await api.storage.local.set({ backupLastStatus: { at: U.nowIso(), text: report } });
-      return { ok: true, report, failures };
+      return { ok: failures === 0, report, failures };
     });
     backupChain = task.catch(() => undefined);
     return task;
@@ -1938,8 +2086,12 @@
 
     async 'sync:activateSource'(message) {
       const task = backupChain.then(async () => {
-      const data = await api.storage.local.get('encryptedBackupSources');
+      const data = await api.storage.local.get(['encryptedBackupSources', 'backupMasterWrap']);
       if (!data.encryptedBackupSources || !message.key) throw new Error('请先解锁存储源设置');
+      if (data.backupMasterWrap) {
+        const ctx = await backupMasterContext(false);
+        if (ctx.needsMigration || ctx.raw !== message.key) throw new Error('请先解锁主密码和存储源设置');
+      }
       const key = await Crypto.importKey(message.key);
       const sources = JSON.parse(await Crypto.decryptText(data.encryptedBackupSources, key));
       const source = Array.isArray(sources) && sources.find(item => item.id === (message.source && message.source.id));
@@ -1968,11 +2120,62 @@
       backupChain = task.catch(() => undefined);
       return task;
     },
+    async 'backup:session'() {
+      const ctx = await backupMasterContext(true);
+      if (ctx.needsMigration) return { ok: false, code: 'backup-migration', error: '检测到旧备份设置，请输入旧备份密码完成一次性迁移' };
+      return { ok: true, key: ctx.raw, kdf: ctx.config.kdf, sources: JSON.parse(await Crypto.decryptText(ctx.config, ctx.key)) };
+    },
+    async 'backup:unify'(message) {
+      const ctx = await backupMasterContext(false);
+      if (!ctx.needsMigration) return { ok: true, key: ctx.raw, kdf: ctx.config.kdf, sources: JSON.parse(await Crypto.decryptText(ctx.config, ctx.key)) };
+      const pass = String(message.legacyPassword || '');
+      if (!pass) throw new Error('请输入旧备份密码（或原主密码）');
+      const data = ctx.data;
+      let raw = null;
+      for (const wrap of [data.backupMasterWrap, data.backupMasterPending]) {
+        if (!wrap) continue;
+        try { raw = await Crypto.decryptText(wrap, await Crypto.deriveKey(pass, wrap.kdf)); break; } catch (_) { /* try legacy backup */ }
+      }
+      if (!raw && data.encryptedBackupSources && !data.backupMasterWrap && !data.backupMasterPending) {
+        const key = await Crypto.deriveKey(pass, data.encryptedBackupSources.kdf);
+        await Crypto.decryptText(data.encryptedBackupSources, key);
+        raw = await Crypto.exportKey(key);
+      }
+      if (!raw) throw new Error('旧密码不正确，原有备份和存储源未更改');
+      const key = await Crypto.importKey(raw);
+      const decoded = JSON.parse(await Crypto.decryptText(data.encryptedBackupSources, key));
+      if (!Array.isArray(decoded)) throw new Error('旧存储源配置无效，未更改任何文件');
+      const wrap = await Crypto.encryptText(raw, ctx.masterKey, ctx.c.kdf);
+      let sources = decoded;
+      if (!data.backupMasterWrap && !data.backupMasterPending) {
+        await commitBackupMigration(data.encryptedBackupSources, decoded, key, wrap);
+        sources = migrateBackupSources(decoded);
+      } else await api.storage.local.set({ backupMasterWrap: wrap });
+      await api.storage.local.remove('backupMasterPending');
+      return { ok: true, key: raw, kdf: data.encryptedBackupSources.kdf, sources };
+    },
+    async 'backup:encode'(message) {
+      const ctx = await backupMasterContext(false);
+      if (ctx.needsMigration) throw new Error('请先完成旧备份密码迁移');
+      const plain = String(message.text || ''); V.parse(plain);
+      const envelope = await Crypto.encryptText(plain, ctx.key, ctx.config.kdf);
+      envelope.pwdmgKeyWrap = ctx.wrap;
+      return { ok: true, text: JSON.stringify(envelope) };
+    },
+    async 'backup:decode'(message) {
+      const text = await decodeUnifiedBackup(String(message.text || ''), String(message.legacyPassword || ''));
+      V.parse(text);
+      return { ok: true, text };
+    },
     async 'backup:run'(message) { return runBackup(message.key); },
     async 'backup:saveSources'(message) {
       const task = backupChain.then(async () => {
         const key = await Crypto.importKey(message.key);
-        const data = await api.storage.local.get('encryptedBackupSources');
+        const data = await api.storage.local.get(['encryptedBackupSources', 'backupMasterWrap']);
+        if (data.backupMasterWrap) {
+          const ctx = await backupMasterContext(false);
+          if (ctx.needsMigration || ctx.raw !== message.key) throw new Error('请先解锁主密码和存储源设置');
+        }
         let previous = [];
         if (data.encryptedBackupSources) previous = JSON.parse(await Crypto.decryptText(data.encryptedBackupSources, key));
         const sources = message.sources;
@@ -2198,7 +2401,7 @@
       sendResponse({ ok: false, error: '页面无权执行此操作' });
       return false;
     }
-    const securityTypes = new Set(['vault:unlock', 'vault:lock', 'vault:enableEncryption', 'vault:disableEncryption', 'vault:changeMasterPassword', 'vault:rememberDevice', 'vault:pull', 'vault:restoreHistory', 'vault:restoreBackup']);
+    const securityTypes = new Set(['vault:unlock', 'vault:lock', 'vault:enableEncryption', 'vault:disableEncryption', 'vault:changeMasterPassword', 'vault:rememberDevice', 'vault:pull', 'vault:restoreHistory', 'vault:restoreBackup', 'backup:session', 'backup:unify', 'backup:encode', 'backup:decode']);
     Promise.resolve()
       .then(() => securityTypes.has(type) ? serializeSecurity(() => handler(message, sender)) : handler(message, sender))
       .then((result) => sendResponse(result || { ok: true }))

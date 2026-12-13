@@ -71,7 +71,7 @@ test('备份源不能指向目录形式配置的主密码库', async () => {
   fake.store.set('settings', { webdavUrl: 'https://dav.example/folder', authType: 'none' });
   fake.store.set('encryptedBackupSources', await Crypto.encryptText(JSON.stringify([{ id: 'a', name: 'same', enabled: true, type: 'webdav', url: 'https://dav.example/folder/vault.json' }]), key, kdf));
   const result = await fake.send({ type: 'backup:run', key: raw });
-  assert.equal(result.ok, true);
+  assert.equal(result.ok, false);
   assert.equal(result.failures, 1);
   assert.match(result.report, /冲突/);
 });
