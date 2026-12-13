@@ -4,9 +4,8 @@
 (function () {
   'use strict';
 
-  const { api, sendMessage } = window.PwdmgApi;
+  const { sendMessage } = window.PwdmgApi;
   const U = window.PwdmgUtil;
-  const Webdav = window.PwdmgWebdav;
   const Csv = window.PwdmgCsv;
   const Vault = window.PwdmgVault;
   const Store = window.PwdmgStore;
@@ -35,32 +34,6 @@
     return (bytes / 1024 / 1024).toFixed(1) + ' MB';
   }
 
-  function originPatternOf(url) {
-    try {
-      const u = new URL(url);
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
-      return u.origin + '/*';
-    } catch (err) {
-      return '';
-    }
-  }
-
-  /**
-   * 申请 WebDAV 域名的访问权限。
-   * 必须作为点击处理函数里的第一个异步调用：Chrome 要求 permissions.request()
-   * 处于用户手势上下文中，中间插入其它 await 可能丢失手势。
-   * Firefox 在安装时已授予 host_permissions，这里失败/被拒绝也不影响后续请求。
-   */
-  function requestOriginPermission(url) {
-    const pattern = originPatternOf(url);
-    if (!pattern) return Promise.resolve(false);
-    try {
-      return Promise.resolve(api.permissions.request({ origins: [pattern] })).catch(() => false);
-    } catch (err) {
-      return Promise.resolve(false);
-    }
-  }
-
   async function copyText(text) {
     try {
       await navigator.clipboard.writeText(text);
@@ -81,84 +54,6 @@
       return ok;
     } catch (err) {
       return false;
-    }
-  }
-
-  /* ------------------------------ 连接设置 ------------------------------ */
-
-  function fillConnection(settings) {
-    el('wd-url').value = settings.webdavUrl || '';
-    el('wd-auth').value = settings.authType || 'basic';
-    el('wd-user').value = settings.username || '';
-    el('wd-pass').value = settings.password || '';
-    el('wd-token').value = settings.token || '';
-    el('wd-createdirs').checked = !!settings.createDirs;
-    updateAuthVisibility();
-  }
-
-  function updateAuthVisibility() {
-    const auth = el('wd-auth').value;
-    document.querySelectorAll('[data-auth]').forEach((node) => {
-      node.style.display = node.getAttribute('data-auth') === auth ? '' : 'none';
-    });
-  }
-
-  function collectConnection() {
-    return {
-      syncSource: null,
-      syncSourceId: '',
-      webdavUrl: el('wd-url').value.trim(),
-      authType: el('wd-auth').value,
-      username: el('wd-user').value,
-      password: el('wd-pass').value,
-      token: el('wd-token').value.trim(),
-      createDirs: el('wd-createdirs').checked,
-    };
-  }
-
-  async function saveConnection() {
-    const button = el('save-conn');
-    const resultNode = el('conn-result');
-    const payload = collectConnection();
-
-    if (!payload.webdavUrl) {
-      setResult(resultNode, '请填写 WebDAV 文件地址', 'error');
-      return;
-    }
-    if (!/^https?:\/\//i.test(payload.webdavUrl)) {
-      setResult(resultNode, '地址必须以 http:// 或 https:// 开头', 'error');
-      return;
-    }
-
-    // 填成目录（或以 / 结尾）时自动补成 …/vault.json，避免 GET 拿到目录列表网页
-    const normalized = Webdav.normalizeUrl(payload.webdavUrl);
-    if (normalized !== payload.webdavUrl) {
-      payload.webdavUrl = normalized;
-      el('wd-url').value = normalized;
-      setResult(resultNode, '已自动补全为文件地址：' + normalized);
-    }
-
-    button.disabled = true;
-    setResult(resultNode, '正在申请访问该地址的权限…');
-    const permission = requestOriginPermission(payload.webdavUrl);
-    await permission;
-
-    state.settings = await Store.saveSettings(payload);
-    await sendMessage({ type: 'settings:changed' });
-
-    setResult(resultNode, '正在测试连接…');
-    const res = await sendMessage({ type: 'vault:test', settings: state.settings });
-    button.disabled = false;
-
-    if (res && res.ok) {
-      const extra = res.bytes ? '（文件约 ' + formatBytes(res.bytes) + '）' : '';
-      const etagNote = res.etagWeak
-        ? ' · 服务器返回弱 ETag（W/ 开头），若同步报 412 请勾选下方「兼容模式」'
-        : '';
-      setResult(resultNode, (res.message || '连接成功') + extra + etagNote, res.etagWeak ? 'warn' : 'ok');
-      await refreshVault();
-    } else {
-      setResult(resultNode, '连接失败：' + ((res && res.error) || '未知错误'), 'error');
     }
   }
 
@@ -910,33 +805,38 @@
     }
   }
 
+  function renderSyncSource(settings) {
+    const node = el('sync-source-status');
+    if (settings.syncSourceId) {
+      node.textContent = '已配置同步源；可在下方存储源列表管理或更换。';
+    } else if (settings.webdavUrl) {
+      node.textContent = '正在使用之前配置的 WebDAV 同步连接；原配置继续生效。可在下方添加共享存储源并设为同步源以更换。';
+    } else {
+      node.textContent = '尚未配置同步源；请在下方添加共享存储源并设为同步源。';
+    }
+  }
+
   async function refreshAll() {
     state.settings = await Store.getSettings();
+    renderSyncSource(state.settings);
     fillBehavior(state.settings);
     await refreshVault();
   }
 
   async function init() {
     state.settings = await Store.getSettings();
-    fillConnection(state.settings);
+    renderSyncSource(state.settings);
     fillBehavior(state.settings);
     await refreshVault();
     await refreshHistory();
-
-    if (!state.settings.webdavUrl && !state.settings.syncSource) {
-      setResult(el('conn-result'), '可在下方添加共享存储源并设为同步源，或在这里填写旧版主 WebDAV 地址。');
-    }
   }
 
   /* ------------------------------ 事件 ------------------------------ */
 
   window.addEventListener('pwdmg-sync-settings-changed', () => { refreshAll().catch(() => undefined); });
-  el('go-main-webdav').addEventListener('click', () => {
-    el('main-webdav').open = true;
-    el('main-webdav').scrollIntoView({ behavior: 'smooth', block: 'start' });
-    el('wd-url').focus({ preventScroll: true });
+  el('go-storage-section').addEventListener('click', () => {
+    el('storage-section').scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
-  el('wd-auth').addEventListener('change', updateAuthVisibility);
   el('notice-dismiss').addEventListener('click', dismissNotice);
   el('btn-push').addEventListener('click', pushLocal);
   el('btn-history').addEventListener('click', refreshHistory);
@@ -984,7 +884,6 @@
       unlockEncryption();
     }
   });
-  el('save-conn').addEventListener('click', saveConnection);
   el('btn-sync').addEventListener('click', syncNow);
   el('btn-pull').addEventListener('click', pullRemote);
   el('btn-export').addEventListener('click', exportVault);
@@ -1016,6 +915,6 @@
   window.addEventListener('pwdmg-backup-restored', () => refreshAll().catch(() => undefined));
 
   init().catch((err) => {
-    setResult(el('conn-result'), '初始化失败：' + (err && err.message ? err.message : err), 'error');
+    setResult(el('sync-source-status'), '初始化失败：' + (err && err.message ? err.message : err), 'error');
   });
 })();
