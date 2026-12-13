@@ -595,3 +595,37 @@ test('主密码修改中断后可使用 pending 封装恢复，旧文件仍保�
   assert.equal((await fake.send({ type: 'vault:changeMasterPassword', oldPassword: 'main-password-123', newPassword: 'changed-password-123' })).ok, true);
   assert.equal((await fake.send({ type: 'backup:decode', text: file.text })).ok, true);
 });
+
+test('旧设置仅在点击打开时安全询问密码，取消不迁移数据', async () => {
+  const { JSDOM } = require('jsdom'), fs = require('node:fs');
+  const html = fs.readFileSync(require.resolve('../src/options/options.html'), 'utf8');
+  const dom = new JSDOM(html, { runScripts: 'outside-only', url: 'https://extension.test/options.html' });
+  const w = dom.window, messages = [];
+  w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  w.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new w.Event('close')); };
+  w.PwdmgCrypto = {}; w.PwdmgBackupProviders = P; w.PwdmgVault = V;
+  w.PwdmgApi = { api: { storage: { local: { get: async () => ({}) } } }, sendMessage: async message => {
+    messages.push(message);
+    if (message.type === 'backup:session') return { ok: false, code: 'backup-migration' };
+    if (message.type === 'backup:unify') return { ok: true, key: 'key', kdf: {}, sources: [] };
+    return { ok: true };
+  } };
+  w.eval(fs.readFileSync(require.resolve('../src/options/backup.js'), 'utf8'));
+  w.dispatchEvent(new w.CustomEvent('pwdmg-master-state-changed', { detail: { encrypted: true, locked: false } }));
+  await waitFor(() => w.document.getElementById('backup-status').textContent.includes('点击'));
+  assert.equal(w.document.querySelector('dialog'), null);
+  w.document.getElementById('backup-unlock').click();
+  await waitFor(() => w.document.querySelector('dialog'));
+  assert.equal(w.document.querySelector('dialog input').type, 'password');
+  w.document.querySelector('dialog button[type="button"]').click();
+  await waitFor(() => w.document.querySelector('dialog') === null);
+  assert.equal(messages.some(m => m.type === 'backup:unify'), false);
+  w.document.getElementById('backup-unlock').click();
+  await waitFor(() => w.document.querySelector('dialog'));
+  w.document.querySelector('dialog input').value = 'old-secret';
+  w.document.querySelector('dialog form').dispatchEvent(new w.Event('submit', { bubbles: true, cancelable: true }));
+  await waitFor(() => w.document.getElementById('backup-status').textContent.includes('主密码解锁'));
+  assert.equal(messages.find(m => m.type === 'backup:unify').legacyPassword, 'old-secret');
+  assert.equal(w.document.querySelector('dialog'), null);
+  dom.window.close();
+});

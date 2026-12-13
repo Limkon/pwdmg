@@ -4,10 +4,31 @@
   const { api, sendMessage } = window.PwdmgApi;
   const C = window.PwdmgCrypto, P = window.PwdmgBackupProviders, V = window.PwdmgVault;
   const $ = id => document.getElementById(id);
-  const storageKey = 'encryptedBackupSources';
   let sources = null, editing = -1, configKdf = null, configKey = '', openEpoch = 0;
   const status = text => { $('backup-status').textContent = text; };
-  async function run(fn) { try { await fn(); } catch (err) { status('操作失败：' + (err.message || err)); } }
+  let recoveryPassword = '';
+  function requestOldPassword(message) {
+    return new Promise(resolve => {
+      const dialog = document.createElement('dialog');
+      dialog.setAttribute('aria-label', message);
+      const form = document.createElement('form'); form.method = 'dialog';
+      const label = document.createElement('label');
+      const title = document.createElement('span'); title.textContent = message;
+      const input = document.createElement('input'); input.type = 'password'; input.autocomplete = 'off';
+      label.append(title, input);
+      const actions = document.createElement('div'); actions.className = 'row';
+      const cancel = document.createElement('button'); cancel.type = 'button'; cancel.className = 'btn ghost'; cancel.textContent = '取消';
+      const ok = document.createElement('button'); ok.type = 'submit'; ok.className = 'btn primary'; ok.textContent = '确定';
+      actions.append(cancel, ok); form.append(label, actions); dialog.append(form); document.body.append(dialog);
+      let answer = null;
+      form.addEventListener('submit', event => { event.preventDefault(); answer = input.value; dialog.close(); });
+      cancel.addEventListener('click', () => dialog.close());
+      dialog.addEventListener('close', () => { input.value = ''; dialog.remove(); resolve(answer); }, { once: true });
+      dialog.showModal(); input.focus();
+    });
+  }
+
+  async function run(fn) { try { await fn(); } catch (err) { status('操作失败：' + (err.message || err)); } finally { recoveryPassword = ''; } }
   function requireUnlocked() {
     if (!sources || !configKey) throw new Error('请先解锁主密码并打开存储源设置');
   }
@@ -106,7 +127,7 @@
   }
   async function inspectBackup(text) {
     if (new TextEncoder().encode(text).length > 10 * 1024 * 1024) throw new Error('备份文件过大');
-    const result = await sendMessage({ type: 'backup:decode', text, legacyPassword: $('backup-password').value });
+    const result = await sendMessage({ type: 'backup:decode', text, legacyPassword: recoveryPassword });
     if (!result || !result.ok) throw new Error((result && result.error) || '无法解密备份');
     const plain = result.text;
     if (!plain.trim()) throw new Error('备份内容为空');
@@ -115,10 +136,24 @@
     if (!Number.isSafeInteger(sequence) || sequence < 0) throw new Error('无效备份序号');
     return { vault, sequence };
   }
-  async function decode(text) { return (await inspectBackup(text)).vault; }
+  async function decode(text) {
+    try { return (await inspectBackup(text)).vault; }
+    catch (error) {
+      if (recoveryPassword || !/无法解密该备份/.test(error.message)) throw error;
+      const entered = await requestOldPassword('该文件需要原备份密码或旧主密码');
+      if (!entered) throw error;
+      recoveryPassword = entered;
+      return (await inspectBackup(text)).vault;
+    }
+  }
   async function readBackup(source) {
     let target = source;
     if ($('backup-use-legacy').checked) {
+      if (!recoveryPassword) {
+        const entered = await requestOldPassword('请输入该旧备份使用的密码；若无需旧密码可直接确定');
+        if (entered === null) throw new Error('已取消恢复');
+        recoveryPassword = entered;
+      }
       target = { ...source }; delete target.backupGeneration;
       if (target.type === 'telegram') target.remoteRef = target.legacyRemoteRef || null;
     }
@@ -134,30 +169,30 @@
     window.dispatchEvent(new Event('pwdmg-backup-restored'));
     status('已恢复 ' + result.entries + ' 个账号' + (result.sync && result.sync.ok ? '，已同步同步源' : '；同步源 未同步，请检查连接'));
   }
-  async function openSources() {
+  async function openSources(allowPasswordPrompt) {
     const epoch = ++openEpoch;
     let result = await sendMessage({ type: 'backup:session' });
     if (result && result.code === 'backup-migration') {
-      $('backup-legacy-details').open = true;
-      const legacyPassword = $('backup-password').value;
-      if (!legacyPassword) throw new Error(result.error);
+      if (!allowPasswordPrompt) throw new Error('检测到旧存储源设置，请点击「使用已解锁的主密码打开存储源」并按提示输入原密码。');
+      const legacyPassword = await requestOldPassword('请输入原存储源设置使用的密码');
+      if (epoch !== openEpoch) return;
+      if (!legacyPassword) throw new Error('已取消打开旧存储源设置，原有数据未更改');
       result = await sendMessage({ type: 'backup:unify', legacyPassword });
     }
     if (epoch !== openEpoch) return;
     if (!result || !result.ok) throw new Error((result && result.error) || '请先启用并解锁主密码');
     configKdf = result.kdf; configKey = result.key;
     sources = result.sources.map(item => ({ ...item, id: item.id || crypto.randomUUID(), type: item.type || 'webdav' }));
-    $('backup-password').value = '';
     const data = await api.storage.local.get(['backupAutoKey', 'backupLastStatus']);
     $('backup-auto').checked = !!data.backupAutoKey;
     render(); status('存储源设置已通过主密码解锁' + (data.backupLastStatus ? '；上次备份：' + data.backupLastStatus.at + ' ' + data.backupLastStatus.text : ''));
   }
-  $('backup-unlock').onclick = () => run(openSources);
-  function closeSources() { openEpoch++; sources = null; configKey = ''; configKdf = null; $('backup-password').value = ''; clearSecrets(); $('backup-editor').hidden = true; render(); }
+  $('backup-unlock').onclick = () => run(() => openSources(true));
+  function closeSources() { openEpoch++; sources = null; configKey = ''; configKdf = null; recoveryPassword = ''; clearSecrets(); $('backup-editor').hidden = true; render(); }
   $('backup-lock').onclick = () => { closeSources(); status('存储源设置已关闭；自动备份开关不受影响'); };
   window.addEventListener('pwdmg-master-state-changed', event => {
     if (!event.detail.encrypted || event.detail.locked) { closeSources(); return; }
-    if (!sources) run(openSources);
+    if (!sources) run(() => openSources(false));
   });
   $('backup-add').onclick = () => run(async () => edit(-1));
   $('backup-type').onchange = updateType;

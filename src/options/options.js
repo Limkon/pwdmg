@@ -336,7 +336,7 @@
     if (res.ok) {
       setResult(el('sync-status'), '同步完成 · 共 ' + (res.entries || 0) + ' 个账号', 'ok');
     } else {
-      setResult(el('sync-status'), '同步失败：' + (res.configured === false ? '尚未配置同步源，请在第 1 项为共享存储源选择「设为同步源」。' : (res.error || '未知错误')), 'error');
+      setResult(el('sync-status'), '同步失败：' + (res.configured === false ? '尚未配置同步源，请在第 2 项为共享存储源选择「设为同步源」。' : (res.error || '未知错误')), 'error');
     }
     await refreshVault({ keepStatus: true });
   }
@@ -347,7 +347,7 @@
     setResult(el('sync-status'), '正在从同步源拉取…');
     const res = await sendMessage({ type: 'vault:pull' });
     if (res && res.ok) setResult(el('sync-status'), '已从同步源重新拉取', 'ok');
-    else setResult(el('sync-status'), '拉取失败：' + (res && res.error === '尚未配置 WebDAV 地址' ? '尚未配置同步源，请在第 1 项为共享存储源选择「设为同步源」。' : ((res && res.error) || '未知错误')), 'error');
+    else setResult(el('sync-status'), '拉取失败：' + (res && res.error === '尚未配置 WebDAV 地址' ? '尚未配置同步源，请在第 2 项为共享存储源选择「设为同步源」。' : ((res && res.error) || '未知错误')), 'error');
     await refreshVault({ keepStatus: true });
   }
 
@@ -801,7 +801,7 @@
       if (res.locked) {
         setResult(el('sync-status'), '密码库已加密并处于锁定状态，解锁后才会同步。', 'error');
       } else if (!res.configured) {
-        setResult(el('sync-status'), '尚未配置同步源，请在第 1 项配置。', 'error');
+        setResult(el('sync-status'), '尚未配置同步源，请在第 2 项配置。', 'error');
       } else if (res.lastError) {
         setResult(el('sync-status'), '同步失败：' + res.lastError, 'error');
       } else {
