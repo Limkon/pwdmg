@@ -1228,3 +1228,29 @@ test('共享电脑模式只禁用本机记住，自动提示、展开、填充�
   assert.equal(storage.settings.sharedMode, true);
   dom.window.close();
 });
+
+test('同步与数据展示当前源名称，兼容原有源与未配置状态', { skip }, async () => {
+  const storage = { settings: { syncSourceId: 'id-1', webdavUrl: 'https://example.com/vault.json' } };
+  const dom = bootOptions({ storage, sendMessage: async message => message.type === 'vault:list'
+    ? { ok: true, encrypted: true, locked: true, configured: true, vault: VAULT, settings: storage.settings }
+    : { ok: true } });
+  const w = dom.window, d = w.document;
+  const label = d.getElementById('current-sync-source');
+  await until(() => label.textContent.includes('解锁后显示名称'), '旧源名称提示');
+  w.dispatchEvent(new w.CustomEvent('pwdmg-backup-sources-updated', { detail: [{ id: 'other', name: 'Other' }, { id: 'id-1', name: 'S1' }] }));
+  assert.equal(label.textContent, '当前同步源：S1');
+  w.dispatchEvent(new w.CustomEvent('pwdmg-backup-sources-updated', { detail: [{ id: 'id-1', name: '<b>新名称</b>' }] }));
+  assert.equal(label.textContent, '当前同步源：<b>新名称</b>'); assert.equal(label.querySelector('b'), null);
+  w.dispatchEvent(new w.CustomEvent('pwdmg-backup-sources-updated', { detail: null }));
+  assert.match(label.textContent, /解锁后显示名称/);
+  storage.settings = { syncSourceId: 'id-2', syncSourceName: '云端', webdavUrl: 'https://example.com/vault.json' };
+  w.dispatchEvent(new w.Event('pwdmg-sync-settings-changed'));
+  await until(() => label.textContent === '当前同步源：云端', '新源名称');
+  storage.settings = { webdavUrl: 'https://example.com/vault.json' };
+  w.dispatchEvent(new w.Event('pwdmg-sync-settings-changed'));
+  await until(() => label.textContent === '当前同步源：原 WebDAV 同步连接', '旧版 WebDAV');
+  storage.settings = {};
+  w.dispatchEvent(new w.Event('pwdmg-sync-settings-changed'));
+  await until(() => label.textContent === '当前同步源：未配置', '未配置');
+  dom.window.close();
+});

@@ -213,7 +213,10 @@
       <section class="card">
         <h2>4 · 同步与数据</h2>
         <p class="hint">同步和拉取使用第 2 项中指定的同步源；加密备份通过第 2 项的备份恢复按钮操作。</p>
-        <button id="go-storage-section" class="btn ghost" type="button">配置同步存储源</button>
+        <div class="sync-source-row">
+          <button id="go-storage-section" class="btn ghost" type="button">配置同步存储源</button>
+          <span id="current-sync-source" class="hint" role="status">当前同步源：检查中…</span>
+        </div>
         <div class="row wrap">
           <button id="btn-sync" class="btn" type="button">立即同步</button>
           <button id="btn-pull" class="btn ghost" type="button">以远端覆盖本地</button>

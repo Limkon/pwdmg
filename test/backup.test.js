@@ -244,9 +244,11 @@ test('编辑或删除共享存储源会更新或移除后台同步凭据', async
   const edited = { ...source, secretAccessKey: 'new-secret' };
   assert.equal((await fake.send({ type: 'backup:saveSources', sources: [edited], key: keyText, kdf })).ok, true);
   assert.equal(fake.store.get('settings').syncSource.secretAccessKey, 'new-secret');
+  assert.equal(fake.store.get('settings').syncSourceName, edited.name);
   assert.equal((await fake.send({ type: 'backup:saveSources', sources: [], key: keyText, kdf })).ok, true);
   assert.equal(fake.store.get('settings').syncSource, null);
   assert.equal(fake.store.get('settings').syncSourceId, '');
+  assert.equal(fake.store.get('settings').syncSourceName, '');
 });
 
 test('启用新共享同步源时会合并并上传已有的本地数据', async () => {
@@ -269,6 +271,7 @@ test('启用新共享同步源时会合并并上传已有的本地数据', async
     await waitFor(() => version === 2);
     assert.equal(V.parse(body).entries[0].username, 'local');
     assert.equal(fake.store.get('settings').syncSourceId, source.id);
+    assert.equal(fake.store.get('settings').syncSourceName, source.name);
   } finally { global.fetch = old; }
 });
 
