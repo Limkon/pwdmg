@@ -85,12 +85,19 @@ test('首次创建使用 If-None-Match，不能覆盖并发出现的远端文件
   assert.equal(server.files.get('/vault.json').content, '{"existing":true}');
 });
 
-test('共享电脑模式清除自动备份密钥，手动备份以外不再上传', async () => {
+test('共享电脑模式保留自动备份密钥与已安排的任务，只清除本机记住密钥', async () => {
   const fake = loadBackground();
   fake.store.set('settings', { sharedMode: true });
   fake.store.set('backupAutoKey', 'local-secret-key');
+  fake.store.set('rememberedKey', { key: 'remembered-secret' });
+  fake.alarms.set('pwdmg-backup', { delayInMinutes: 0.5 });
   for (const listener of fake.listeners.storageChanged) listener({ settings: { newValue: { sharedMode: true } } }, 'local');
-  await waitFor(() => !fake.store.has('backupAutoKey'));
+  await waitFor(() => !fake.store.has('rememberedKey'));
+  assert.equal(fake.store.get('backupAutoKey'), 'local-secret-key');
+  assert.equal(fake.alarms.has('pwdmg-backup'), true);
+  const restarted = loadBackground({ store: fake.store, alarms: fake.alarms });
+  await restarted.send({ type: 'vault:status' });
+  assert.equal(restarted.store.get('backupAutoKey'), 'local-secret-key');
 });
 
 test('强制上传期间本地发生新改动时不会错误地标记为已同步', async t => {

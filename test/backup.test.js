@@ -123,7 +123,7 @@ test('备份设置页可配置 S3 并明确启用自动备份', async () => {
   w.PwdmgBackupProviders = P;
   w.PwdmgWebdav = require('../src/shared/webdav.js');
   w.PwdmgVault = V;
-  w.PwdmgStore = { getSettings: async () => ({}) };
+  w.PwdmgStore = { getSettings: async () => ({ sharedMode: true }) };
   w.PwdmgApi = {
     api: { storage: { local: { get: async () => ({ ...values }), set: async data => Object.assign(values, data), remove: async key => delete values[key] } }, permissions: { request: async () => true } },
     sendMessage: async message => {
@@ -677,4 +677,26 @@ test('S3 同步密钥参数变化时保留本地解锁，同一主密码可重�
     assert.equal(V.parse(decoded).entries[0].username, 'alice');
     assert.equal((await fake.send({ type: 'vault:list' })).locked, false);
   } finally { global.fetch = old; }
+});
+
+test('共享电脑模式允许自动备份，锁定时暂停且保留备份密钥', async () => {
+  const fake = loadBackground(), oldFetch = global.fetch, dav = fakeDav(); global.fetch = dav.fetch;
+  const kdf = C.createKdf(10000), key = await C.deriveKey('backup-passphrase-123', kdf), raw = await C.exportKey(key);
+  const source = { id: 'x', name: 'shared', type: 'webdav', url: 'https://dav.example/vault.json', sharedSync: true, enabled: true };
+  fake.store.set('settings', { sharedMode: true });
+  fake.store.set('encryptedBackupSources', await C.encryptText(JSON.stringify([source]), key, kdf));
+  fake.store.set('backupAutoKey', raw);
+  try {
+    assert.equal((await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://site.example', username: 'alice', password: 'pw' } })).ok, true);
+    for (const fn of fake.listeners.alarm) fn({ name: 'pwdmg-backup' });
+    await waitFor(() => fake.store.get('backupLastStatus')?.text.includes('成功'));
+    assert.equal(fake.store.get('backupAutoKey'), raw);
+    assert.ok(P.rotationUrls(source).slots.some(slot => dav.files.has(slot)));
+    assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
+    assert.equal((await fake.send({ type: 'vault:lock' })).ok, true);
+    for (const fn of fake.listeners.alarm) fn({ name: 'pwdmg-backup' });
+    await waitFor(() => fake.store.get('backupLastStatus')?.text.includes('已锁定'));
+    assert.equal(fake.store.get('backupAutoKey'), raw);
+    assert.ok(fake.alarms.has('pwdmg-backup'));
+  } finally { global.fetch = oldFetch; }
 });

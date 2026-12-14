@@ -48,7 +48,7 @@
     lastExportAt: '',
     rememberDevice: false,
     rememberDeviceDays: 7,
-    // 共享电脑模式：别人也会用这台电脑时开启，强制关闭自动暴露与本机记住
+    // 共享电脑模式：闲置后锁定，与本机记住互斥
     sharedMode: false,
     autoLockMinutes: 5,
   };
@@ -93,13 +93,8 @@
       sharedMode,
       autoLockMinutes: clampNumber(s.autoLockMinutes, 1, 60, 5),
     };
-    // 共享电脑模式：强制关闭一切“自动暴露”与“本机记住”，避免别人一打开页面就看到账号
-    if (sharedMode) {
-      out.autoPrompt = false;
-      out.autoOpenPanel = false;
-      out.autoFillSingle = false;
-      out.rememberDevice = false;
-    }
+    // 闲置自动锁定与本机记住互斥，其余行为由用户自行选择。
+    if (sharedMode) out.rememberDevice = false;
     return out;
   }
 

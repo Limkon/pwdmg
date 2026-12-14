@@ -1199,3 +1199,32 @@ test('设置页：存储源名称、类型和备份状态在行内纵向居中',
   for (const cell of [...row.cells].slice(0, 3)) assert.equal(window.getComputedStyle(cell).verticalAlign, 'middle');
   dom.window.close();
 });
+
+test('共享电脑模式只禁用本机记住，自动提示、展开、填充可配置并保存', { skip }, async () => {
+  const storage = { settings: { sharedMode: false, rememberDevice: true, rememberDeviceDays: 7, autoPrompt: true, autoOpenPanel: true, autoFillSingle: true } };
+  const saved = [];
+  const dom = bootOptions({ storage, onSet: data => { Object.assign(storage, data); saved.push(data); }, sendMessage: async message => {
+    if (message.type === 'vault:list') return { ok: true, encrypted: true, locked: false, settings: storage.settings, remember: rememberStatus(), vault: VAULT };
+    return { ok: true };
+  } });
+  const w = dom.window, d = w.document;
+  await until(() => d.getElementById('enc-remember').hidden === false, '设置页加载');
+  const shared = d.getElementById('opt-shared'); shared.checked = true; shared.dispatchEvent(new w.Event('change'));
+  await until(() => saved.some(item => item.settings && item.settings.sharedMode), '保存共享模式');
+  for (const id of ['opt-autoprompt', 'opt-autoopen', 'opt-autofill']) {
+    assert.equal(d.getElementById(id).disabled, false, id);
+    assert.equal(d.getElementById(id).checked, true, id);
+  }
+  assert.equal(d.getElementById('enc-remember-chk').disabled, true);
+  assert.equal(d.getElementById('enc-remember-chk').checked, false);
+  assert.equal(storage.settings.rememberDevice, false);
+  assert.equal(storage.settings.autoPrompt, true);
+  assert.equal(storage.settings.autoOpenPanel, true);
+  assert.equal(storage.settings.autoFillSingle, true);
+  const autoFill = d.getElementById('opt-autofill'); autoFill.checked = false; autoFill.dispatchEvent(new w.Event('change'));
+  await until(() => storage.settings.autoFillSingle === false, '保存关闭自动填充');
+  autoFill.checked = true; autoFill.dispatchEvent(new w.Event('change'));
+  await until(() => storage.settings.autoFillSingle === true, '保存开启自动填充');
+  assert.equal(storage.settings.sharedMode, true);
+  dom.window.close();
+});
