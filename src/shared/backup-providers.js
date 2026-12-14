@@ -352,7 +352,7 @@
     const opts = options || {};
     validate(source);
     const auth = davAuth(source), paths = rotationUrls(source), token = crypto.randomUUID();
-    const common = { Authorization: auth }, lockBody = JSON.stringify({ token });
+    const common = { Authorization: auth }, lockBody = JSON.stringify({ format: 'pwdmg-lock-v1', token, expiresAt: Date.now() + 30 * 60 * 1000 });
     // Probe on an isolated name *before* touching the shared lock. Some servers ignore
     // If-None-Match; probing the lock itself could clobber another device's lock.
     const probe = new URL(paths.lock); probe.pathname += '.probe-' + token;
@@ -394,17 +394,36 @@
     } finally {
       if (probeOwned) { try { await davFetch(probeUrl, { method: 'DELETE', headers: common }); } catch (_) { /* best effort */ } }
     }
-    const putLock = await davFetch(paths.lock, { method: 'PUT', headers: { ...common, 'If-None-Match': '*', 'Content-Type': 'application/json' }, body: lockBody });
-    if (putLock.status === 412) throw new Error(source.mainSync ? '同步锁已存在：可能正在同步或上次锁未清除。请确认所有设备已停止同步后再处理对应的 -sync-history.lock 文件；不要删除历史文件' : '备份锁已存在：可能正在备份或上次锁未清除。请确认所有设备已停止备份后再处理对应的 -history.lock 文件；不要删除历史文件');
-    if (!putLock.ok) throw new Error('无法安全创建 WebDAV 锁：' + davHttp('创建安全锁', putLock.status));
-    let lockEtag = null, ownsLock = false, completed = false, releaseWarning = '';
+    let lockEtag = null, mayOwnLock = false, completed = false, releaseWarning = '', failure = null;
     try {
+      let putLock;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        // A lost PUT response may still mean the server created our lock.
+        mayOwnLock = true;
+        putLock = await davFetch(paths.lock, { method: 'PUT', headers: { ...common, 'If-None-Match': '*', 'Content-Type': 'application/json' }, body: lockBody });
+        if (putLock.status !== 412) break;
+        mayOwnLock = false;
+        if (attempt) break;
+        const existing = await davGet(paths.lock, auth);
+        let lease;
+        try { lease = JSON.parse(existing.text); } catch (_) { /* old or unknown lock */ }
+        // Never infer expiry for legacy/unknown locks. The ETag makes takeover
+        // conditional on the exact object inspected, not a subsequent owner.
+        const strong = existing.etag && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(existing.etag);
+        if (!existing.exists || !strong || !lease || lease.format !== 'pwdmg-lock-v1' || typeof lease.token !== 'string' ||
+            !Number.isSafeInteger(lease.expiresAt) || lease.expiresAt > Date.now()) break;
+        const removed = await davFetch(paths.lock, { method: 'DELETE', headers: { ...common, 'If-Match': existing.etag } });
+        if (removed.status === 412 || removed.status === 404) continue;
+        if (!removed.ok) throw new Error('过期锁无法自动清除：' + davHttp('条件删除锁', removed.status));
+      }
+      if (putLock.status === 412) throw new Error(source.mainSync ? '同步锁已存在：可能正在同步或是无法自动判断的旧锁。请稍后重试；确认所有设备已停止同步后才能处理 -sync-history.lock 文件，不要删除历史文件' : '备份锁已存在：可能正在备份或是无法自动判断的旧锁。请稍后重试；确认所有设备已停止备份后才能处理 -history.lock 文件，不要删除历史文件');
+      if (!putLock.ok) throw new Error('无法安全创建 WebDAV 锁：' + davHttp('创建安全锁', putLock.status));
       // A server which ignores If-None-Match is unsafe for multiple writers.
       const probe = await davFetch(paths.lock, { method: 'PUT', headers: { ...common, 'If-None-Match': '*', 'Content-Type': 'application/json' }, body: lockBody });
       if (probe.status !== 412) throw new Error('服务器未可靠执行条件创建（安全锁探测返回 HTTP ' + probe.status + '，预期 412），已停止备份以避免并发覆盖');
       const lock = await davGet(paths.lock, auth);
       if (!lock.exists || lock.text !== lockBody || !lock.etag || /^W\//i.test(lock.etag)) throw new Error('无法验证备份锁及强 ETag，已停止备份');
-      lockEtag = lock.etag; ownsLock = true;
+      lockEtag = lock.etag;
       const { rows } = await scanRotation(source, verify);
       const valid = orderedVersions(rows);
       if (source.mainSync) {
@@ -461,8 +480,9 @@
       if (typeof body !== 'string' || encoder.encode(body).length > (source.mainSync ? 32 * 1024 * 1024 : limit)) throw new Error('备份文件无效或超过 10 MB');
       const prepared = await (opts.verifyNew || verify)(body);
       if (!prepared || prepared.sequence !== sequence) throw new Error('新版本写入前校验失败，未更改历史文件');
+      if (Date.now() >= JSON.parse(lockBody).expiresAt) throw new Error('操作超过锁有效期，已停止写入，请重试');
       const stillLocked = await davGet(paths.lock, auth);
-      if (!stillLocked.exists || stillLocked.text !== lockBody || stillLocked.etag !== lockEtag) throw new Error('备份锁已变化，已停止写入');
+      if (!stillLocked.exists || stillLocked.text !== lockBody || stillLocked.etag !== lockEtag || Date.now() >= JSON.parse(lockBody).expiresAt) throw new Error('备份锁已变化或过期，已停止写入');
       const headers = { ...common, 'Content-Type': 'application/json' };
       if (candidate.exists) headers['If-Match'] = candidate.etag;
       else headers['If-None-Match'] = '*';
@@ -473,16 +493,20 @@
       const checked = await (opts.verifyNew || verify)(readback.text);
       if (!checked || checked.sequence !== sequence) throw new Error('新备份验证失败，其他版本已保留');
       completed = true;
-    } finally {
-      if (ownsLock) {
+    } catch (error) { failure = error; } finally {
+      if (mayOwnLock) {
         try {
           const current = await davGet(paths.lock, auth);
-          if (current.exists && current.text === lockBody && current.etag === lockEtag) {
-            const del = await davFetch(paths.lock, { method: 'DELETE', headers: { ...common, 'If-Match': lockEtag } });
-            if (!del.ok && del.status !== 404) throw new Error('无法移除锁');
-          } else if (current.exists) throw new Error('锁已变化');
-        } catch (err) { releaseWarning = '备份锁未能清除（' + ((err && err.message) || '未知错误') + '）；确认没有其他设备正在备份后，需手动清理锁文件'; }
+          if (current.exists && current.text === lockBody && current.etag && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(current.etag)) {
+            const del = await davFetch(paths.lock, { method: 'DELETE', headers: { ...common, 'If-Match': current.etag } });
+            if (!del.ok && del.status !== 404) throw new Error('无法移除锁 (HTTP ' + del.status + ')');
+          } else if (current.exists && current.text === lockBody) throw new Error('锁缺少强 ETag');
+        } catch (err) { releaseWarning = '锁未能自动清除（' + ((err && err.message) || '未知错误') + '）；请稍后重试，旧格式锁需确认所有设备停止后手动处理'; }
       }
+    }
+    if (failure) {
+      if (releaseWarning) failure.message += '；' + releaseWarning;
+      throw failure;
     }
     return { warning: completed ? releaseWarning : '' };
   }

@@ -1227,3 +1227,61 @@ test('对象备份无流读取回退拒绝无效 UTF-8', async () => {
   try { await assert.rejects(P.transfer(s3(), 'restore'), /有效 UTF-8/); }
   finally { global.fetch = original; }
 });
+
+test('租约锁过期后条件接管，未过期和旧锁不自动删除', async () => {
+  const old = global.fetch, dav = fakeDav(); global.fetch = dav.fetch;
+  const source = { name: 'dav', type: 'webdav', url: 'https://dav.example/vault.json', sharedSync: true };
+  const paths = P.rotationUrls(source), verify = async text => JSON.parse(text), make = async sequence => JSON.stringify({ sequence });
+  try {
+    dav.seed(paths.lock, JSON.stringify({ format: 'pwdmg-lock-v1', token: 'other', expiresAt: Date.now() + 60000 }));
+    await assert.rejects(P.writeRotated(source, verify, make), /锁已存在/);
+    assert.ok(dav.files.has(paths.lock));
+    dav.seed(paths.lock, JSON.stringify({ token: 'old' }));
+    await assert.rejects(P.writeRotated(source, verify, make), /锁已存在/);
+    assert.ok(dav.files.has(paths.lock));
+    dav.seed(paths.lock, JSON.stringify({ format: 'pwdmg-lock-v1', token: 'old', expiresAt: Date.now() - 1 }));
+    await P.writeRotated(source, verify, make);
+    assert.equal(dav.files.has(paths.lock), false);
+    assert.equal((await verify((await P.readRotated(source, verify)).text)).sequence, 1);
+  } finally { global.fetch = old; }
+});
+
+test('锁创建后验证失败或响应丢失时，仅清理自己的锁', async () => {
+  const old = global.fetch, dav = fakeDav();
+  const source = { name: 'dav', type: 'webdav', url: 'https://dav.example/vault.json', sharedSync: true };
+  const paths = P.rotationUrls(source), verify = async text => JSON.parse(text), make = async sequence => JSON.stringify({ sequence });
+  try {
+    let mode = 'probe', lockPuts = 0;
+    global.fetch = async (url, options) => {
+      if (url === paths.lock && options.method === 'PUT') {
+        lockPuts++;
+        if (mode === 'probe' && lockPuts === 2) return new Response('', { status: 500 });
+        if (mode === 'lost' && lockPuts === 1) { await dav.fetch(url, options); throw new Error('response lost'); }
+      }
+      return dav.fetch(url, options);
+    };
+    await assert.rejects(P.writeRotated(source, verify, make), /条件创建/);
+    assert.equal(dav.files.has(paths.lock), false);
+    mode = 'lost'; lockPuts = 0;
+    await assert.rejects(P.writeRotated(source, verify, make), /response lost/);
+    assert.equal(dav.files.has(paths.lock), false);
+  } finally { global.fetch = old; }
+});
+
+test('过期锁条件删除发生竞争时不删除新锁', async () => {
+  const old = global.fetch, dav = fakeDav();
+  const source = { name: 'dav', type: 'webdav', url: 'https://dav.example/vault.json', sharedSync: true };
+  const paths = P.rotationUrls(source), verify = async text => JSON.parse(text), make = async sequence => JSON.stringify({ sequence });
+  const newLock = JSON.stringify({ format: 'pwdmg-lock-v1', token: 'new', expiresAt: Date.now() + 60000 });
+  dav.seed(paths.lock, JSON.stringify({ format: 'pwdmg-lock-v1', token: 'old', expiresAt: Date.now() - 1 }));
+  let raced = false;
+  global.fetch = async (url, options) => {
+    if (!raced && url === paths.lock && options.method === 'DELETE') { raced = true; dav.seed(paths.lock, newLock); }
+    return dav.fetch(url, options);
+  };
+  try {
+    await assert.rejects(P.writeRotated(source, verify, make), /锁已存在/);
+    assert.equal(dav.files.get(paths.lock).text, newLock);
+    assert.equal(paths.slots.some(url => dav.files.has(url)), false);
+  } finally { global.fetch = old; }
+});
