@@ -17,6 +17,7 @@
     settings: null,
     filter: '',
     editingId: null,
+    syncSourceNames: null,
   };
 
   /* ------------------------------ 工具 ------------------------------ */
@@ -805,7 +806,19 @@
 
   function renderSyncSource(settings) {
     const node = el('sync-source-status');
+    const current = el('current-sync-source');
+    const matched = state.syncSourceNames && state.syncSourceNames.find(item => item.id === settings.syncSourceId);
     if (settings.syncSourceId) {
+      const name = (matched && matched.name) || settings.syncSourceName || (settings.syncSource && settings.syncSource.name);
+      current.textContent = name ? '当前同步源：' + name : '当前同步源：已配置（解锁后显示名称）';
+    } else if (settings.syncSource) {
+      current.textContent = '当前同步源：' + (settings.syncSource.name || (settings.syncSource.type || '').toUpperCase());
+    } else if (settings.webdavUrl) {
+      current.textContent = '当前同步源：原 WebDAV 同步连接';
+    } else {
+      current.textContent = '当前同步源：未配置';
+    }
+    if (settings.syncSourceId || settings.syncSource) {
       node.textContent = '已配置同步源；可在下方存储源列表管理或更换。';
     } else if (settings.webdavUrl) {
       node.textContent = '正在使用之前配置的 WebDAV 同步连接；原配置继续生效。可在下方添加共享存储源并设为同步源以更换。';
@@ -831,6 +844,10 @@
 
   /* ------------------------------ 事件 ------------------------------ */
 
+  window.addEventListener('pwdmg-backup-sources-updated', event => {
+    state.syncSourceNames = event.detail;
+    if (state.settings) renderSyncSource(state.settings);
+  });
   window.addEventListener('pwdmg-sync-settings-changed', () => { refreshAll().catch(() => undefined); });
   el('go-storage-section').addEventListener('click', () => {
     el('storage-section').scrollIntoView({ behavior: 'smooth', block: 'start' });

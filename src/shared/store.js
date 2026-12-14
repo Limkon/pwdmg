@@ -29,6 +29,7 @@
     webdavRotationConsent: '',
     syncSource: null,
     syncSourceId: '',
+    syncSourceName: '',
     username: '',
     password: '',
     authType: 'basic', // 'basic' | 'bearer' | 'none'
@@ -66,6 +67,7 @@
       webdavUrl: String(s.webdavUrl || '').trim(),
       webdavRotationConsent: String(s.webdavRotationConsent || ''),
       syncSourceId: String(s.syncSourceId || ''),
+      syncSourceName: String(s.syncSourceName || ''),
       syncSource: s.syncSource && ['s3', 'r2'].includes(s.syncSource.type) && s.syncSource.sharedSync ? {
         name: String(s.syncSource.name || ''), type: s.syncSource.type, sharedSync: true,
         endpoint: String(s.syncSource.endpoint || ''), accountId: String(s.syncSource.accountId || ''),

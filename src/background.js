@@ -2136,8 +2136,8 @@
         const c = await getCache();
         c.dirty = true; bumpRev(c); await persist();
         const patch = source.type === 'webdav'
-          ? { syncSource: null, syncSourceId: source.id, noIfMatch: false, webdavUrl: source.url, authType: 'basic', username: source.username || '', password: source.secret || '', token: '' }
-          : { syncSource: source, syncSourceId: source.id, noIfMatch: false, webdavUrl: '', username: '', password: '', token: '' };
+          ? { syncSource: null, syncSourceId: source.id, syncSourceName: String(source.name || ''), noIfMatch: false, webdavUrl: source.url, authType: 'basic', username: source.username || '', password: source.secret || '', token: '' }
+          : { syncSource: source, syncSourceId: source.id, syncSourceName: String(source.name || ''), noIfMatch: false, webdavUrl: '', username: '', password: '', token: '' };
         await S.saveSettings(patch);
       });
       await setupAlarm(); await refreshBadge();
@@ -2227,9 +2227,9 @@
             if (active && JSON.stringify(active) !== JSON.stringify(oldActive)) {
               const c = await getCache(); c.dirty = true; bumpRev(c); await persist();
             }
-            const patch = !active ? { syncSourceId: '', syncSource: null, webdavUrl: '', username: '', password: '', token: '' }
-              : active.type === 'webdav' ? { syncSource: null, webdavUrl: active.url, authType: 'basic', username: active.username || '', password: active.secret || '', token: '' }
-              : { syncSource: active, webdavUrl: '', username: '', password: '', token: '' };
+            const patch = !active ? { syncSourceId: '', syncSourceName: '', syncSource: null, webdavUrl: '', username: '', password: '', token: '' }
+              : active.type === 'webdav' ? { syncSource: null, syncSourceName: String(active.name || ''), webdavUrl: active.url, authType: 'basic', username: active.username || '', password: active.secret || '', token: '' }
+              : { syncSource: active, syncSourceName: String(active.name || ''), webdavUrl: '', username: '', password: '', token: '' };
             await S.saveSettings(patch);
           }
         });

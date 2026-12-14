@@ -46,6 +46,9 @@
     render();
   }
   function render() {
+    window.dispatchEvent(new CustomEvent('pwdmg-backup-sources-updated', {
+      detail: sources ? sources.map(source => ({ id: source.id, name: source.name })) : null,
+    }));
     const list = $('backup-sources'), select = $('backup-source');
     const selected = select.value;
     list.replaceChildren(); select.replaceChildren(new Option('请选择存储源', ''));
