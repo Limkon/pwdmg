@@ -42,7 +42,19 @@
     return source;
   }
   async function fetchSafe(url, options, timeoutMs) {
-    return fetch(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(timeoutMs || 15000) });
+    const duration = timeoutMs || 15000;
+    // AbortSignal.timeout is unavailable in some otherwise supported browsers.
+    // Keep the fallback timer alive after headers arrive so it also covers the
+    // response body; aborting at the deadline is harmless for a completed body.
+    let signal;
+    if (typeof AbortSignal.timeout === 'function') signal = AbortSignal.timeout(duration);
+    else {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), duration);
+      if (timer && typeof timer.unref === 'function') timer.unref();
+      signal = controller.signal;
+    }
+    return fetch(url, { ...options, redirect: 'error', signal });
   }
   const DAV_TIMEOUT_MS = 60000;
   function davTimeout(error, stage) {
@@ -84,9 +96,11 @@
     const readLimit = maxBytes || limit;
     if (Number(response.headers.get('content-length')) > readLimit) throw new Error('备份文件过大');
     if (!response.body || !response.body.getReader) {
-      const text = await response.text();
-      if (encoder.encode(text).length > readLimit) throw new Error('备份文件过大');
-      return text;
+      if (typeof response.arrayBuffer !== 'function') throw new Error('无法安全读取备份字节');
+      const bytes = await response.arrayBuffer();
+      if (bytes.byteLength > readLimit) throw new Error('备份文件过大');
+      try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+      catch (_) { const err = new Error('备份文件不是有效 UTF-8'); err.code = 'invalid-utf8'; throw err; }
     }
     const reader = response.body.getReader(), chunks = [];
     let size = 0;
@@ -112,6 +126,7 @@
     return u.href;
   }
   async function s3(source, method, body, options) {
+    if (method === 'PUT' && (typeof body !== 'string' || encoder.encode(body).length > limit)) throw new Error('对象内容无效或超过 10 MB，已停止写入');
     const base = endpoint(source);
     const virtual = source.type === 's3' && !source.endpoint;
     const key = [String(source.prefix || '').replace(/^\/+|\/+$/g, ''), (source.sharedSync ? ((options && options.sync) ? 'pwdmg.json' : (source.backupGeneration === 'master' ? 'pwdmg-bak-master.json' : 'pwdmg-bak.json')) : (source.backupGeneration === 'master' ? 'pwdmg-backup-master.json' : 'pwdmg-backup.json'))].filter(Boolean).join('/');
@@ -133,19 +148,46 @@
       else if (options.createOnly) headers['if-none-match'] = '*';
     }
     const response = await fetchSafe(url.href, { method, headers, body: body == null ? undefined : body });
-    if (options && options.sync && method === 'GET' && response.status === 404) return { exists: false, text: '', etag: null };
-    if (response.status === 412 || (options && options.sync && response.status === 409)) {
+    if (options && (options.sync || options.backupObject) && method === 'GET' && response.status === 404) return { exists: false, text: '', etag: null };
+    if (response.status === 412 || (options && (options.sync || options.backupObject) && response.status === 409)) {
       const err = new Error('对象已被其他设备修改（HTTP ' + response.status + '）'); err.code = 'conflict'; throw err;
     }
     if (!response.ok && !(method === 'HEAD' && response.status === 404)) throw new Error('S3 请求失败（HTTP ' + response.status + '）');
     const etag = response.headers.get('etag');
-    if (options && options.sync) return method === 'GET' ? { exists: true, text: await readLimited(response), etag, etagWeak: /^W\//i.test(etag || '') } : { etag };
+    if (options && (options.sync || options.backupObject)) return method === 'GET' ? { exists: true, text: await readLimited(response), etag, etagWeak: /^W\//i.test(etag || '') } : { etag };
     return method === 'GET' ? { text: await readLimited(response) } : {};
+  }
+  async function writeObjectBackup(source, body, verify) {
+    validate(source);
+    if (!['s3', 'r2'].includes(source.type) || typeof verify !== 'function') throw new Error('对象备份缺少验证器');
+    if (typeof body !== 'string' || encoder.encode(body).length > limit) throw new Error('备份内容无效或超过 10 MB，已停止上传');
+    try { await verify(body); } catch (_) { throw new Error('新对象备份无法验证，未写入远端'); }
+    const current = await s3(source, 'GET', null, { backupObject: true });
+    if (current.exists) {
+      try { await verify(current.text); }
+      catch (_) { throw new Error('已有对象备份无法验证，已停止覆盖并保留原文件'); }
+    }
+    const strong = typeof current.etag === 'string' && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(current.etag);
+    const unsafe = current.exists && !strong;
+    await s3(source, 'PUT', body, {
+      backupObject: true,
+      conditional: !unsafe,
+      etag: strong ? current.etag : null,
+      createOnly: !current.exists,
+    });
+    const readback = await s3(source, 'GET', null, { backupObject: true });
+    if (!readback.exists || readback.text !== body) throw new Error('对象备份回读不一致，写入结果未确认；请保留其他备份');
+    await verify(readback.text);
+    return { warning: unsafe ? '备份对象未提供强 ETag，本次已无条件覆盖；并发可能丢失数据，中断可能损坏备份' : '' };
   }
   async function telegramCall(source, method, init) {
     const response = await fetchSafe('https://api.telegram.org/bot' + source.botToken + '/' + method, init);
     const result = await response.json().catch(() => null);
-    if (!response.ok || !result || !result.ok) throw new Error('Telegram ' + method + ' 失败（HTTP ' + response.status + '）');
+    if (!response.ok || !result || !result.ok) {
+      const error = new Error('Telegram ' + method + ' 失败（HTTP ' + response.status + '）');
+      error.status = response.status;
+      throw error;
+    }
     return result.result;
   }
   function form(source, body) {
@@ -162,24 +204,15 @@
       if (!response.ok) throw new Error('Telegram 下载失败（HTTP ' + response.status + '）');
       return { text: await readLimited(response) };
     }
+    // Bot API cannot reliably retrieve the current media of an arbitrary old
+    // message or conditionally edit it. A stored file ID does not prove that
+    // the message still contains that file. Send a new backup instead of
+    // overwriting an unverifiable message; never delete old messages.
     const old = source.remoteRef;
-    if (old && old.messageId && old.chatId) {
-      try {
-        const f = new FormData(); f.append('chat_id', String(old.chatId)); f.append('message_id', String(old.messageId));
-        f.append('media', JSON.stringify({ type: 'document', media: 'attach://backup', caption: 'pwdmg 加密备份' }));
-        f.append('backup', new Blob([body], { type: 'application/json' }), 'pwdmg-backup.json');
-        const result = await telegramCall(source, 'editMessageMedia', { method: 'POST', body: f });
-        if (!result.document || !result.document.file_id) throw new Error('Telegram 未返回文件 ID');
-        return { remoteRef: { fileId: result.document.file_id, messageId: old.messageId, chatId: old.chatId } };
-      } catch (_) { /* Message may be too old to edit. Send a new file instead. */ }
-    }
     const sent = await telegramCall(source, 'sendDocument', { method: 'POST', body: form(source, body) });
     if (!sent.document || !sent.document.file_id) throw new Error('Telegram 未返回文件 ID');
     const result = { remoteRef: { fileId: sent.document.file_id, messageId: sent.message_id, chatId: String((sent.chat && sent.chat.id) || source.chatId) } };
-    if (old && old.messageId && old.chatId) {
-      try { await telegramCall(source, 'deleteMessage', { method: 'POST', body: new URLSearchParams({ chat_id: String(old.chatId), message_id: String(old.messageId) }) }); }
-      catch (_) { result.warning = '旧 Telegram 备份消息无法删除，仍然保留'; }
-    }
+    if (old && old.messageId && old.chatId) result.warning = '旧 Telegram 备份消息已保留；新备份可能产生额外消息';
     return result;
   }
   // Fixed names make history discoverable without directory listing or MOVE.
@@ -265,7 +298,57 @@
       : await davGet(scan.paths.base, scan.auth, 32 * 1024 * 1024);
     return { rows: scan.rows, legacy };
   }
+  function unsupportedCondition(message) {
+    const error = new Error(message); error.code = 'unsupported-condition'; return error;
+  }
+  function unprotectedWarning() {
+    return '服务器条件操作不可用，本次已直接覆盖最新版本；多设备并发可能丢失数据，网络中断可能损坏该版本';
+  }
+  async function writeRotatedUnconditionally(source, verify, makeText, options) {
+    const opts = options || {}, auth = davAuth(source), paths = rotationUrls(source);
+    // Do not bypass a lock held by a compatible writer. This check cannot
+    // prevent a new lock or another unsafe writer racing after the read.
+    if ((await davGet(paths.lock, auth)).exists) throw new Error('检测到同步或备份锁，不能直接覆盖；请等待当前操作结束');
+    const { rows } = await scanRotation(source, verify);
+    const valid = orderedVersions(rows);
+    if (!valid.length && rows.some(row => row.exists)) throw new Error('所有历史文件均无法验证，已停止覆盖并保留所有文件');
+    if (source.mainSync) {
+      if (!Object.prototype.hasOwnProperty.call(opts, 'expectedText')) throw new Error('缺少同步版本比较条件，已停止写入');
+      if (opts.checkRows) await opts.checkRows(rows, valid);
+      let current = valid[0] ? valid[0].text : null;
+      if (current === null) {
+        const legacy = await davGet(paths.base, auth, 32 * 1024 * 1024);
+        current = legacy.exists ? legacy.text : null;
+      }
+      if (current !== opts.expectedText) {
+        const error = new Error('远端同步版本已变更，请重新读取并合并'); error.code = 'conflict'; throw error;
+      }
+    }
+    const candidate = valid[0] || rows.find(row => !row.exists);
+    if (!candidate) throw new Error('没有可覆盖的历史槽位');
+    const sequence = (valid[0] ? valid[0].sequence : 0) + 1;
+    if (!Number.isSafeInteger(sequence)) throw new Error('备份序号已用尽');
+    const body = await makeText(sequence, { rows, valid, candidate });
+    if (typeof body !== 'string' || encoder.encode(body).length > (source.mainSync ? 32 * 1024 * 1024 : limit)) throw new Error('备份文件无效或超过大小限制');
+    const prepared = await (opts.verifyNew || verify)(body);
+    if (!prepared || prepared.sequence !== sequence) throw new Error('新版本写入前校验失败，未更改历史文件');
+    if ((await davGet(paths.lock, auth)).exists) throw new Error('检测到同步或备份锁，不能直接覆盖；请等待当前操作结束');
+    const response = await davFetch(candidate.url, { method: 'PUT', headers: { Authorization: auth, 'Content-Type': 'application/json' }, body }, '直接覆盖历史槽');
+    if (!response.ok) throw new Error(davHttp('直接覆盖历史槽', response.status) + '；写入结果未确认');
+    const readback = await davGet(candidate.url, auth, source.mainSync ? 32 * 1024 * 1024 : undefined, '直接覆盖后回读');
+    if (!readback.exists || readback.text !== body) throw new Error('直接覆盖后回读不一致，最新版本可能损坏；请保留其他历史文件');
+    const checked = await (opts.verifyNew || verify)(readback.text);
+    if (!checked || checked.sequence !== sequence) throw new Error('直接覆盖后校验失败，最新版本可能损坏；请保留其他历史文件');
+    return { warning: unprotectedWarning(), unsafe: true };
+  }
   async function writeRotated(source, verify, makeText, options) {
+    try { return await writeRotatedSafely(source, verify, makeText, options); }
+    catch (error) {
+      if (!options || !options.allowUnsafeFallback || !error || error.code !== 'unsupported-condition') throw error;
+      return writeRotatedUnconditionally(source, verify, makeText, options);
+    }
+  }
+  async function writeRotatedSafely(source, verify, makeText, options) {
     const opts = options || {};
     validate(source);
     const auth = davAuth(source), paths = rotationUrls(source), token = crypto.randomUUID();
@@ -281,23 +364,31 @@
       if (!first.ok) throw new Error('无法验证条件创建：' + davHttp('条件请求探测', first.status));
       probeOwned = true;
       const second = await davFetch(probeUrl, { method: 'PUT', headers, body: lockBody });
-      if (second.status !== 412) throw new Error('服务器未可靠执行条件创建（条件创建探测返回 HTTP ' + second.status + '，预期 412），已停止备份以避免并发覆盖');
+      if (second.status !== 412) { const message = '服务器未可靠执行条件创建（条件创建探测返回 HTTP ' + second.status + '，预期 412）'; if (second.ok) throw unsupportedCondition(message); throw new Error(message); }
       const check = await davGet(probeUrl, auth);
-      if (!check.exists || check.text !== lockBody || !check.etag || /^W\//i.test(check.etag)) throw new Error('无法验证条件创建和强 ETag，已停止备份');
+      if (!check.exists || check.text !== lockBody) throw new Error('无法验证条件创建，已停止备份');
+      if (!check.etag || /^W\//i.test(check.etag)) throw unsupportedCondition('服务器未提供条件操作所需的强 ETag');
       const wrong = '"pwdmg-invalid-' + token + '"';
       const wrongPut = await davFetch(probeUrl, { method: 'PUT', headers: { ...common, 'If-Match': wrong, 'Content-Type': 'application/json' }, body: lockBody });
-      if (wrongPut.status !== 412) throw new Error('服务器未可靠执行 If-Match（无效条件写入探测返回 HTTP ' + wrongPut.status + '，预期 412），已停止备份');
+      if (wrongPut.status !== 412) { const message = '服务器未可靠执行 If-Match（无效条件写入探测返回 HTTP ' + wrongPut.status + '，预期 412）'; if (wrongPut.ok) throw unsupportedCondition(message); throw new Error(message); }
       const wrongDelete = await davFetch(probeUrl, { method: 'DELETE', headers: { ...common, 'If-Match': wrong } });
-      if (wrongDelete.status !== 412) throw new Error('服务器不支持安全的条件删除（无效条件删除探测返回 HTTP ' + wrongDelete.status + '，预期 412），已停止备份');
+      if (wrongDelete.status !== 412) { const message = '服务器不支持安全的条件删除（无效条件删除探测返回 HTTP ' + wrongDelete.status + '，预期 412）'; if (wrongDelete.ok || wrongDelete.status === 404) throw unsupportedCondition(message); throw new Error(message); }
       const after = await davGet(probeUrl, auth);
       if (!after.exists || after.text !== lockBody || after.etag !== check.etag) throw new Error('条件写入校验失败，已停止备份');
       // Reject servers that reject every If-Match, not just incorrect ones.
       const correctPut = await davFetch(probeUrl, { method: 'PUT', headers: { ...common, 'If-Match': after.etag, 'Content-Type': 'application/json' }, body: lockBody });
-      if (!correctPut.ok) throw new Error('服务器不支持有效的 If-Match，已停止备份：' + davHttp('条件写入探测', correctPut.status));
+      if (!correctPut.ok) { const message = '服务器不支持有效的 If-Match：' + davHttp('条件写入探测', correctPut.status); if (correctPut.status === 412) throw unsupportedCondition(message); throw new Error(message); }
       const rewritten = await davGet(probeUrl, auth);
       if (!rewritten.exists || rewritten.text !== lockBody || !rewritten.etag || /^W\//i.test(rewritten.etag)) throw new Error('条件写入回读失败，已停止备份');
       const correctDelete = await davFetch(probeUrl, { method: 'DELETE', headers: { ...common, 'If-Match': rewritten.etag } });
-      if (!correctDelete.ok) throw new Error('服务器不支持有效的条件删除：' + davHttp('条件删除探测', correctDelete.status));
+      if (!correctDelete.ok) {
+        const message = '服务器不支持有效的条件删除：' + davHttp('条件删除探测', correctDelete.status);
+        // This is our isolated, freshly read probe, not a real shared object
+        // conflict. A rejected correct ETag proves the safety protocol cannot
+        // be used; ordinary 412 responses on real slots remain conflicts.
+        if (correctDelete.status === 412) throw unsupportedCondition(message);
+        throw new Error(message);
+      }
       if ((await davGet(probeUrl, auth)).exists) throw new Error('条件删除探测后文件仍存在，已停止备份');
       probeOwned = false;
     } finally {
@@ -342,20 +433,34 @@
         if (!legacy.exists) throw new Error('历史文件均无法验证，已停止备份；请检查密码或保留文件排查');
         try { await verify(legacy.text); } catch (_) { throw new Error('历史文件和旧备份均无法验证，已停止备份'); }
       }
-      // Unknown/corrupt slots are retained: they may contain a backup using another password.
+      // Never replace the newest verified version. A server may omit or
+      // weaken ETags for individual slots, so try another verified older slot
+      // instead of failing on the oldest one. Every replacement still uses
+      // If-Match; unknown/corrupt versions remain untouched.
+      const hasStrongEtag = row => typeof row.etag === 'string' && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(row.etag);
       let candidate = rows.find(x => !x.exists);
-      if (!candidate && valid.length >= 2) candidate = valid[valid.length - 1];
+      let blockedByEtag = false;
+      if (!candidate && valid.length >= 2) {
+        const older = valid.slice(1).reverse();
+        candidate = older.find(hasStrongEtag);
+        blockedByEtag = !candidate && older.length > 0;
+      }
       if (!candidate && source.mainSync && valid.length && opts.canReplace) {
         for (const row of rows) {
-          if (row.exists && !row.valid && row.text && await opts.canReplace(row, valid)) { candidate = row; break; }
+          if (row.exists && !row.valid && row.text && await opts.canReplace(row, valid)) {
+            if (hasStrongEtag(row)) { candidate = row; break; }
+            blockedByEtag = true;
+          }
         }
       }
+      if (!candidate && blockedByEtag) throw unsupportedCondition('可安全轮换的历史文件未返回有效的强 ETag，已保留全部文件并停止写入；请检查服务器 ETag 和 If-Match 支持');
       if (!candidate) throw new Error('没有可安全覆盖的历史槽位；损坏或无法解密的文件已保留');
-      if (candidate.exists && (!candidate.etag || /^W\//i.test(candidate.etag))) throw new Error('历史文件缺少强 ETag，无法安全轮换');
       const sequence = (valid[0] ? valid[0].sequence : 0) + 1;
       if (!Number.isSafeInteger(sequence)) throw new Error('备份序号已用尽');
       const body = await makeText(sequence, { rows, valid, candidate });
       if (typeof body !== 'string' || encoder.encode(body).length > (source.mainSync ? 32 * 1024 * 1024 : limit)) throw new Error('备份文件无效或超过 10 MB');
+      const prepared = await (opts.verifyNew || verify)(body);
+      if (!prepared || prepared.sequence !== sequence) throw new Error('新版本写入前校验失败，未更改历史文件');
       const stillLocked = await davGet(paths.lock, auth);
       if (!stillLocked.exists || stillLocked.text !== lockBody || stillLocked.etag !== lockEtag) throw new Error('备份锁已变化，已停止写入');
       const headers = { ...common, 'Content-Type': 'application/json' };
@@ -384,9 +489,13 @@
   async function transfer(source, action, body) {
     validate(source);
     if (!['test', 'backup', 'restore'].includes(action)) throw new Error('不支持的操作');
+    if (action === 'backup' && (typeof body !== 'string' || encoder.encode(body).length > limit)) throw new Error('备份内容无效或超过 10 MB，已停止上传');
     if (source.type === 'telegram') return telegram(source, action, body);
     const method = action === 'test' ? 'HEAD' : action === 'backup' ? 'PUT' : 'GET';
-    if (source.type === 's3' || source.type === 'r2') return s3(source, method, body);
+    if (source.type === 's3' || source.type === 'r2') {
+      if (action === 'backup') throw new Error('对象备份必须验证已有文件后写入');
+      return s3(source, method, body);
+    }
     const auth = btoa(String.fromCharCode(...encoder.encode((source.username || '') + ':' + (source.secret || ''))));
     const url = source.sharedSync ? backupUrl(source.url) : source.url;
     if (action === 'backup') throw new Error('WebDAV 备份必须使用安全历史轮换');
@@ -409,5 +518,5 @@
       },
     };
   }
-  return { validate, endpoint, transfer, backupUrl, createSyncClient, rotationUrls, readRotated, writeRotated, readSyncRows };
+  return { validate, endpoint, transfer, backupUrl, createSyncClient, rotationUrls, readRotated, writeRotated, readSyncRows, writeObjectBackup };
 });

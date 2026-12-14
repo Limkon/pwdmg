@@ -1362,9 +1362,11 @@
       // 立刻写值容易被页面自己的初始化覆盖掉
       pendingAutoFill = setTimeout(() => {
         pendingAutoFill = null;
-        if (state.dismissed) return;
+        if (state.dismissed || state.locked || !state.settings.autoFillSingle || state.entries.length !== 1) return;
         const target = reacquireForm(form);
-        if (!target) return;
+        // The user or site may have populated either field during the delay.
+        // Never replace those values with an automatically selected account.
+        if (!target || target.passEl.value || (target.userEl && target.userEl.value)) return;
         learnSite(target);
         fillForm(target, state.entries[0], false);
       }, AUTO_FILL_DELAY);
@@ -1400,7 +1402,7 @@
   }
 
   function handleCaptureResult(res, context) {
-    if (!res) return;
+    if (!res || state.locked) return;
     if (res.saved) {
       showToast({
         text:
@@ -1411,9 +1413,10 @@
         actionLabel: res.action === 'created' && res.entry && res.entry.id ? '撤销' : '',
         onAction:
           res.action === 'created' && res.entry && res.entry.id
-            ? () => {
-                sendMessage({ type: 'credential:delete', id: res.entry.id });
+            ? async () => {
                 hideToast();
+                const result = await sendMessage({ type: 'credential:delete', id: res.entry.id, expectedUpdatedAt: res.entry.updatedAt });
+                if (!result || !result.ok) showToast({ text: '撤销失败', sub: (result && result.error) || '请稍后重试' });
               }
             : null,
         timeout: 6000,
@@ -1424,15 +1427,22 @@
       maybeShowLockedHint(true);
       return;
     }
+    if (res.reason === 'insecure-existing') {
+      showToast({ text: '未更新已保存的 HTTPS 账号', sub: '当前页面使用 HTTP，不会覆盖安全站点的凭据。' });
+      return;
+    }
     if (res.reason === 'password-changed' && res.entry) {
       const host = res.entry.host || U.hostOf(location.href);
       const username = res.entry.username || '';
       const key = changeKeyFor(host, username, context.password);
-      if (!state.settings.confirmPasswordChange || isDeclinedChange(key)) return;
+      // The background has rechecked the current confirmation setting; this
+      // page's cached setting may be older than the request result.
+      if (isDeclinedChange(key)) return;
       showPasswordChangePrompt({
         host,
         username,
         password: context.password,
+        pendingToken: res.pendingToken,
         url: context.url || location.href,
         title: context.title || String(document.title || '').slice(0, 120),
       });
@@ -1466,8 +1476,6 @@
       password,
       title: String(document.title || '').slice(0, 120),
       reason: reason || '',
-      // 关闭“密码变化提示”时直接覆盖旧密码
-      force: !state.settings.confirmPasswordChange,
     };
 
     sendMessage(payload).then((res) => handleCaptureResult(res, { password, username, url: location.href }));
@@ -1491,7 +1499,6 @@
       title: String(document.title || '').slice(0, 120),
       reason: 'change-form',
       updateOnly: true,
-      force: !state.settings.confirmPasswordChange,
     }).then((res) => handleCaptureResult(res, { password, username, url: location.href }));
   }
 
@@ -1523,13 +1530,13 @@
     state.pendingUpdate = null;
   }
 
-  function declinePendingUpdate() {
+  async function declinePendingUpdate() {
     const pending = state.pendingUpdate;
-    if (pending) {
-      rememberDeclinedChange(changeKeyFor(pending.host, pending.username, pending.password));
-    }
+    if (!pending) return;
     hideAsk();
-    sendMessage({ type: 'credential:resolvePending', accept: false });
+    const result = await sendMessage({ type: 'credential:resolvePending', accept: false, pendingToken: pending.pendingToken });
+    if (result && result.ok) rememberDeclinedChange(changeKeyFor(pending.host, pending.username, pending.password));
+    else if (!state.locked) showToast({ text: '未能拒绝密码更新', sub: (result && result.error) || '请稍后重试' });
   }
 
   async function confirmPendingUpdate() {
@@ -1537,7 +1544,7 @@
     if (!pending) return;
     hideAsk();
     // 真正的新密码存在后台的会话里（页面跳转也不会丢）
-    const res = await sendMessage({ type: 'credential:resolvePending', accept: true });
+    const res = await sendMessage({ type: 'credential:resolvePending', accept: true, pendingToken: pending.pendingToken });
     if (res && res.ok && res.saved) {
       showToast({
         text: '已更新 ' + U.prettyHost(pending.host) + (pending.username ? ' · ' + pending.username : '') + ' 的密码',
@@ -1554,13 +1561,15 @@
    * 后台把新密码存在会话里，这里按当前站点问一次。
    */
   let pendingCheckedFor = '';
+  let pendingGeneration = 0;
 
   async function checkPendingChange() {
     const host = U.normalizeHost(location.hostname);
-    if (!host || pendingCheckedFor === host) return;
+    if (!host || !state.settings.confirmPasswordChange || pendingCheckedFor === host) return;
     pendingCheckedFor = host;
-    if (!state.settings.confirmPasswordChange) return;
+    const generation = ++pendingGeneration;
     const res = await sendMessage({ type: 'credential:pending', host });
+    if (generation !== pendingGeneration || state.locked || host !== U.normalizeHost(location.hostname)) return;
     const pending = res && res.pending;
     if (!pending || !pending.password) return;
     if (state.pendingUpdate) return;
@@ -1569,6 +1578,7 @@
       host: pending.host || host,
       username: pending.username || '',
       password: pending.password,
+      pendingToken: res.pendingToken,
       url: pending.url || location.href,
       title: pending.title || '',
       restored: true,
@@ -1579,6 +1589,7 @@
     document.addEventListener(
       'submit',
       (ev) => {
+        if (!ev.isTrusted) return;
         const target = ev.target;
         if (!(target instanceof HTMLFormElement)) return;
         const form =
@@ -1595,6 +1606,7 @@
     document.addEventListener(
       'click',
       (ev) => {
+        if (!ev.isTrusted) return;
         const target = ev.target instanceof Element ? ev.target : null;
         if (!target) return;
         const control = target.closest('button, input[type="submit"], input[type="image"], [role="button"], a');
@@ -1617,6 +1629,7 @@
     document.addEventListener(
       'keydown',
       (ev) => {
+        if (!ev.isTrusted) return;
         if (ev.key !== 'Enter') return;
         const el = ev.target;
         if (!(el instanceof HTMLInputElement)) return;
@@ -1743,6 +1756,8 @@
 
     syncButtons();
     if (state.locked) {
+      pendingGeneration++;
+      pendingCheckedFor = '';
       if (pendingAutoFill) clearTimeout(pendingAutoFill);
       pendingAutoFill = null;
       for (const timer of fillTimers) clearTimeout(timer);
@@ -1773,6 +1788,7 @@
     state.lockedHintShown = false;
     state.forms = [];
     pendingCheckedFor = '';
+    pendingGeneration++;
     hideAsk();
     if (state.panelOpen) closePanel();
     if (overlay) overlay.panelList.textContent = '';

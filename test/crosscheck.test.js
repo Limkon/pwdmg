@@ -37,11 +37,14 @@ function settingsFor(server, extra) {
   }, extra || {});
 }
 
-const capture = (fake, username, password, host) =>
-  fake.send(
-    { type: 'credential:capture', url: 'https://' + host + '/login', username, password, force: true },
-    { url: 'https://' + host + '/login' }
-  );
+const capture = async (fake, username, password, host) => {
+  const url = 'https://' + host + '/login';
+  const sender = { url };
+  const result = await fake.send({ type: 'credential:capture', url, username, password }, sender);
+  return result.reason === 'password-changed'
+    ? fake.send({ type: 'credential:resolvePending', accept: true, pendingToken: result.pendingToken }, sender)
+    : result;
+};
 
 const summary = (vault) =>
   vault.entries

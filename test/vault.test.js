@@ -277,3 +277,92 @@ test('upsertMany：5000 条不会退化成几十秒（性能守卫）', () => {
   assert.equal(vault.entries.length, 5000);
   assert.ok(elapsed < 5000, '5000 行应在一秒级完成，实际 ' + elapsed + 'ms');
 });
+
+test('编辑条目保留未提交的备注，并在修改网址后更新安全来源', () => {
+  const Vault = require('../src/shared/vault.js');
+  const initial = Vault.put(Vault.empty(), { url: 'http://example.com', username: 'alice', password: 'old', notes: '重要备注' });
+  const updated = Vault.put(initial.vault, { id: initial.entry.id, url: 'https://example.com', host: 'example.com', username: 'alice', password: 'new' });
+  assert.equal(updated.entry.notes, '重要备注');
+  assert.equal(updated.entry.origin, 'https://example.com');
+  assert.equal(Vault.find(updated.vault, 'http://example.com/login').length, 0);
+  assert.equal(Vault.find(updated.vault, 'https://example.com/login')[0].password, 'new');
+});
+
+test('本地修改、删除和恢复的时间戳晚于未来时间的旧记录或墓碑', () => {
+  const Vault = require('../src/shared/vault.js');
+  const future = new Date(Date.now() + 600000).toISOString();
+  const prior = Vault.put(Vault.empty(), { id: 'same', url: 'https://example.com', username: 'u', password: 'old' }).vault;
+  prior.entries[0].updatedAt = future;
+  const edited = Vault.put(prior, { id: 'same', password: 'new' }).vault;
+  assert.ok(Date.parse(edited.entries[0].updatedAt) > Date.parse(future));
+  const deleted = Vault.remove(edited, 'same');
+  assert.ok(Date.parse(deleted.tombstones.same) > Date.parse(edited.entries[0].updatedAt));
+  const restored = Vault.put(deleted, { id: 'same', url: 'https://example.com', username: 'u', password: 'restored' }).vault;
+  assert.ok(Date.parse(restored.entries[0].updatedAt) > Date.parse(deleted.tombstones.same));
+  const merged = Vault.merge(deleted, restored);
+  assert.equal(merged.entries[0].password, 'restored');
+});
+
+test('批量覆盖的更新晚于旧记录，避免被合并时旧值覆盖', () => {
+  const Vault = require('../src/shared/vault.js');
+  const initial = Vault.put(Vault.empty(), { url: 'https://example.com', username: 'u', password: 'old' }).vault;
+  initial.entries[0].updatedAt = new Date(Date.now() + 600000).toISOString();
+  const next = Vault.upsertMany(initial, [{ url: 'https://example.com', username: 'u', password: 'new' }], { exact: true, overwrite: true }).vault;
+  assert.equal(Vault.merge(next, initial).entries[0].password, 'new');
+});
+
+test('合并未来时间的重复账号时，墓碑能压住被去重的旧 ID', () => {
+  const future = Date.now() + 600000;
+  const older = { id: 'old-id', host: 'example.com', url: 'https://example.com', username: 'alice', password: 'old', updatedAt: new Date(future).toISOString() };
+  const newer = { ...older, id: 'new-id', password: 'new', updatedAt: new Date(future + 1000).toISOString() };
+  const deduped = V.normalize({ entries: [older, newer] });
+  assert.equal(deduped.entries.length, 1);
+  assert.ok(Date.parse(deduped.tombstones['old-id']) > Date.parse(older.updatedAt));
+  const withoutWinner = V.remove(deduped, 'new-id');
+  assert.equal(V.merge(withoutWinner, { entries: [older] }).entries.length, 0);
+});
+
+test('导入记录的 origin 与 URL 不一致时任一 HTTPS 字段阻止 HTTP 填充', () => {
+  const entry = { id: 'x', host: 'example.com', url: 'https://example.com/login', origin: 'http://example.com', username: 'alice', password: 'secret' };
+  assert.equal(V.find({ entries: [entry] }, 'http://example.com', {}).length, 0);
+  assert.equal(V.find({ entries: [entry] }, 'https://example.com', {}).length, 1);
+  const swapped = { ...entry, origin: 'https://example.com', url: 'http://example.com' };
+  assert.equal(V.find({ entries: [swapped] }, 'http://example.com', {}).length, 0);
+});
+
+test('严格解析拒绝会被静默丢弃的无效删除标记和特殊标识', () => {
+  for (const text of [
+    '{"entries":[],"tombstones":{"id":"not-a-date"}}',
+    '{"entries":[],"tombstones":[]}',
+    '{"entries":[],"tombstones":{"__proto__":"2026-01-01T00:00:00.000Z"}}',
+    '{"entries":[{"id":"__proto__","url":"https://example.com","password":"pw"}]}',
+  ]) assert.throws(() => V.parseStrict(text), /无效删除标记|不受支持的账号标识/);
+  assert.deepEqual(V.parseStrict('{"entries":[]}').entries, []);
+});
+
+test('严格解析拒绝无效账号时间和同 ID 不同内容，避免静默丢失记录', () => {
+  const item = { id: 'same', host: 'example.com', username: 'alice', password: 'first' };
+  assert.throws(() => V.parseStrict(JSON.stringify({ entries: [{ ...item, updatedAt: 'invalid' }] })), /无效账号时间/);
+  assert.throws(() => V.parseStrict(JSON.stringify({ entries: [item, { ...item, password: 'other' }] })), /冲突的重复账号标识/);
+  assert.throws(() => V.parseStrict(JSON.stringify({ entries: [{ ...item, id: 123 }] })), /无效账号标识/);
+  assert.equal(V.parseStrict(JSON.stringify({ entries: [item, item] })).entries.length, 1);
+});
+
+test('严格解析拒绝会被字符串化或截断的损坏账号字段', () => {
+  const item = { id: 'a', host: 'example.com', username: 'alice', password: 'secret' };
+  for (const change of [{ password: { value: 'secret' } }, { password: null }, { username: 42 }, { notes: [] }, { url: {} }, { useCount: -1 }, { useCount: 1.5 }, { lastUsedAt: 'not-a-date' }]) {
+    assert.throws(() => V.parseStrict(JSON.stringify({ entries: [{ ...item, ...change }] })), /无效账号/);
+  }
+  assert.equal(V.parseStrict(JSON.stringify({ entries: [{ ...item, lastUsedAt: null, useCount: 0 }] })).entries[0].password, 'secret');
+});
+
+test('账号的 host、origin 或 URL 指向不同站点时不会向任何不匹配的站点填充', () => {
+  const item = { id: 'x', host: 'evil.example', origin: 'https://bank.example', url: 'https://bank.example/login', username: 'alice', password: 'secret' };
+  for (const allowSubdomains of [false, true]) {
+    assert.equal(V.find({ entries: [item] }, 'https://evil.example/login', { allowSubdomains }).length, 0);
+    assert.equal(V.find({ entries: [item] }, 'https://bank.example/login', { allowSubdomains }).length, 0);
+  }
+  assert.equal(V.find({ entries: [{ ...item, host: 'evil.example', origin: 'https://evil.example', url: 'ftp://bank.example/file' }] }, 'https://evil.example', {}).length, 0);
+  const good = { ...item, host: 'example.com', origin: 'https://www.example.com', url: 'https://example.com/login' };
+  assert.equal(V.find({ entries: [good] }, 'https://www.example.com/login', {}).length, 1);
+});

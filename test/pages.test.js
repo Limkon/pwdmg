@@ -80,7 +80,7 @@ const VAULT = {
 };
 
 function makeChrome(overrides) {
-  const calls = { messages: [], tabMessages: [], permissions: [] };
+  const calls = { messages: [], tabMessages: [], permissions: [], runtimeListeners: [] };
   const chrome = {
     runtime: {
       id: 'pwdmg-test',
@@ -88,10 +88,18 @@ function makeChrome(overrides) {
       getManifest: () => ({ version: '1.0.0' }),
       sendMessage: async (message) => {
         calls.messages.push(message);
+        if (message.type === 'settings:saveBehavior') {
+          const map = overrides && overrides.storage || {};
+          const settings = Object.assign({}, map.settings || {}, message.patch || {});
+          if (settings.sharedMode) settings.rememberDevice = false;
+          map.settings = settings;
+          if (overrides && overrides.onSet) overrides.onSet({ settings });
+          return { ok: true, settings };
+        }
         if (overrides && overrides.sendMessage) return overrides.sendMessage(message);
         return { ok: true };
       },
-      onMessage: { addListener: () => undefined },
+      onMessage: { addListener: fn => calls.runtimeListeners.push(fn) },
       openOptionsPage: async () => undefined,
     },
     tabs: {
@@ -771,7 +779,8 @@ test('设置页：导入 Chrome 密码 CSV（预览统计 + 跳过已存在）',
   ].join('\r\n');
 
   const input = window.document.getElementById('file-import');
-  const file = { name: 'Chrome 密码.csv', text: async () => csv };
+  window.TextDecoder = TextDecoder;
+  const file = { name: 'Chrome 密码.csv', arrayBuffer: async () => new TextEncoder().encode(csv).buffer };
   Object.defineProperty(input, 'files', { value: [file], configurable: true });
   input.dispatchEvent(new window.Event('change'));
 
@@ -787,6 +796,12 @@ test('设置页：导入 Chrome 密码 CSV（预览统计 + 跳过已存在）',
     'github.com|alice|pw-new,mail.example.com|bob|pw-bob'
   );
   assert.match(window.document.getElementById('sync-status').textContent, /新增 2/);
+  const callsBefore = sent.filter(m => m.type === 'vault:importEntries').length;
+  const broken = new Uint8Array([0xff, 0xfe]);
+  Object.defineProperty(input, 'files', { value: [{ name: 'bad.csv', arrayBuffer: async () => broken.buffer }], configurable: true });
+  input.dispatchEvent(new window.Event('change'));
+  await until(() => /UTF-8/.test(window.document.getElementById('sync-status').textContent), '拒绝无效 UTF-8');
+  assert.equal(sent.filter(m => m.type === 'vault:importEntries').length, callsBefore);
 
   dom.window.close();
 });
@@ -1253,4 +1268,72 @@ test('同步与数据展示当前源名称，兼容原有源与未配置状态',
   w.dispatchEvent(new w.Event('pwdmg-sync-settings-changed'));
   await until(() => label.textContent === '当前同步源：未配置', '未配置');
   dom.window.close();
+});
+
+test('设置页：后台只返回部分设置时，更改行为不清除 WebDAV 多槽确认', { skip }, async () => {
+  const url = 'https://dav.example/vault.json';
+  const storage = { settings: { webdavUrl: url, webdavRotationConsent: url, autoPrompt: true } };
+  const dom = bootOptions({ storage, onSet: data => Object.assign(storage, data), sendMessage: async message => {
+    if (message.type === 'vault:list') return { ok: true, configured: true, encrypted: false, locked: false, settings: { autoPrompt: true, sharedMode: false }, vault: VAULT };
+    return { ok: true };
+  } });
+  const w = dom.window, d = w.document;
+  try {
+    await until(() => d.getElementById('opt-rotation-consent').checked, '多槽确认');
+    await until(() => d.getElementById('vault-meta').textContent.includes('账号'), '密码库加载');
+    const prompt = d.getElementById('opt-autoprompt'); prompt.checked = false; prompt.dispatchEvent(new w.Event('change'));
+    await until(() => storage.settings.autoPrompt === false, '行为设置保存');
+    assert.equal(storage.settings.webdavRotationConsent, url);
+  } finally { dom.window.close(); }
+});
+
+test('弹窗收到锁定通知立即清空密码及编辑框，旧加载响应不能恢复明文', { skip }, async () => {
+  let listCalls = 0, release, arrived;
+  const wait = new Promise(resolve => { arrived = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  const response = { ok: true, configured: true, encrypted: true, locked: false, vault: VAULT, settings: {} };
+  const { chrome, calls } = makeChrome({ sendMessage: async message => {
+    if (message.type === 'vault:list') { if (++listCalls === 2) { arrived(); await gate; } return response; }
+    if (message.type === 'vault:sync') return { ok: true, entries: 3 };
+    return { ok: true };
+  } });
+  const dom = new JSDOM(read('src/popup/popup.html'), { url: 'https://localhost/popup.html', pretendToBeVisual: true, runScripts: 'outside-only' });
+  const w = dom.window; w.chrome = chrome; w.eval(SHARED.api); w.eval(SHARED.util); w.eval(SHARED.vault); w.eval(read('src/popup/popup.js'));
+  await until(() => w.document.querySelectorAll('.entry').length === 2, '弹窗加载');
+  const row = w.document.querySelector('.entry');
+  [...row.querySelectorAll('button')].find(b => b.textContent === '编辑').click();
+  assert.ok(w.document.getElementById('f-password').value);
+  w.document.getElementById('sync-btn').click(); await wait;
+  calls.runtimeListeners.forEach(fn => fn({ type: 'vault:locked' }));
+  assert.equal(w.document.getElementById('f-password').value, '');
+  assert.equal(w.document.querySelectorAll('.entry').length, 0);
+  assert.equal(w.document.getElementById('lock-box').hidden, false);
+  release(); await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(w.document.querySelectorAll('.entry').length, 0);
+  assert.equal(w.document.getElementById('lock-box').hidden, false);
+  w.close();
+});
+
+test('设置页收到锁定通知清空显示和编辑中的密码，并拒绝过期的加载结果', { skip }, async () => {
+  let listCalls = 0, release, arrived;
+  const wait = new Promise(resolve => { arrived = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  const response = { ok: true, configured: true, encrypted: true, locked: false, vault: VAULT, settings: {} };
+  const { chrome, calls } = makeChrome({ sendMessage: async message => {
+    if (message.type === 'vault:list') { if (++listCalls === 2) { arrived(); await gate; } return response; }
+    if (message.type === 'vault:history') return { ok: true, items: [] };
+    return { ok: true };
+  } });
+  const dom = new JSDOM(read('src/options/options.html'), { url: 'https://localhost/options.html', pretendToBeVisual: true, runScripts: 'outside-only' });
+  const w = dom.window; w.chrome = chrome; w.eval(SHARED.api); w.eval(SHARED.util); w.eval(SHARED.vault); w.eval(SHARED.webdav); w.eval(SHARED.csv); w.eval(SHARED.store); w.eval(read('src/options/options.js'));
+  await until(() => w.document.querySelectorAll('#vault-list li').length === 3, '设置加载');
+  const row = w.document.querySelector('#vault-list li');
+  [...row.querySelectorAll('button')].find(b => b.textContent === '编辑').click();
+  assert.ok(row.querySelector('.editpanel input[type="text"]:last-child') || row.querySelector('.editpanel'));
+  w.dispatchEvent(new w.Event('pwdmg-backup-restored')); await wait;
+  let lockedEvent = false; w.addEventListener('pwdmg-master-state-changed', e => { if (e.detail.locked) lockedEvent = true; });
+  calls.runtimeListeners.forEach(fn => fn({ type: 'vault:locked' }));
+  assert.equal(w.document.querySelectorAll('#vault-list li').length, 0); assert.equal(lockedEvent, true);
+  release(); await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(w.document.querySelectorAll('#vault-list li').length, 0);
+  assert.equal(w.document.getElementById('enc-unlock').hidden, false);
+  w.close();
 });

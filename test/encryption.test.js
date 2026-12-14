@@ -267,13 +267,7 @@ test('密码变化：默认只提示，确认后才更新', async (t) => {
   assert.equal(list.vault.entries[0].password, 'old-pw', '确认前不应覆盖旧密码');
 
   const confirmed = await client.send(
-    {
-      type: 'credential:capture',
-      url: 'https://example.com/login',
-      username: 'alice',
-      password: 'new-pw',
-      force: true,
-    },
+    { type: 'credential:resolvePending', accept: true, pendingToken: detected.pendingToken },
     sender
   );
   assert.equal(confirmed.saved, true);

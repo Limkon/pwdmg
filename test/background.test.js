@@ -382,7 +382,7 @@ test('分步登录：只有密码框时沿用该站点唯一账号的用户名',
   assert.equal(second.reason, 'password-changed');
 
   const confirmed = await fake.send(
-    { type: 'credential:capture', url: 'https://example.com/login', username: '', password: 'new-pw', force: true },
+    { type: 'credential:resolvePending', accept: true, pendingToken: second.pendingToken },
     { url: 'https://example.com/login' }
   );
   assert.equal(confirmed.saved, true);

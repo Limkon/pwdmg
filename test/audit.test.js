@@ -172,18 +172,16 @@ test('默认不向子域或公共后缀的其他租户暴露账号，可明确�
   assert.equal(require('../src/shared/util.js').hostMatches('co.uk', 'attacker.co.uk'), false);
 });
 
-test('远端缺少 ETag 时停止安全同步，兼容模式也不能绕过', async t => {
+test('远端缺少 ETag 时降级同步并保留旧文件', async t => {
   const server = await startWebDavServer({ omitEtag: true }); t.after(() => server.close());
   const fake = loadBackground();
   await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://a.example', username: 'a', password: 'secret' } });
   server.seed('/vault.json', JSON.stringify({ entries: [] }));
   fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', webdavRotationConsent: server.baseUrl + '/vault.json', authType: 'none' });
   const result = await fake.send({ type: 'vault:sync' });
-  assert.equal(result.ok, false);
-  assert.match(result.error, /ETag/);
-  assert.equal(server.calls.filter(c => /-sync-history-\d+\.json$/.test(c.path) && c.method === 'PUT').length, 0);
-  fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', webdavRotationConsent: server.baseUrl + '/vault.json', authType: 'none', noIfMatch: true });
-  assert.equal((await fake.send({ type: 'vault:sync' })).ok, false);
+  assert.equal(result.ok, true, result.error);
+  assert.match((await fake.send({ type: 'vault:list' })).notice, /直接覆盖/);
+  assert.ok(server.calls.some(c => /-sync-history-\d+\.json$/.test(c.path) && c.method === 'PUT' && !c.ifMatch && !c.ifNoneMatch));
   assert.equal(server.files.get('/vault.json').content, JSON.stringify({ entries: [] }));
 });
 
@@ -326,4 +324,767 @@ test('强制写入回读不一致时保留待同步标志和覆盖前快照', as
     assert.ok(fake.store.get('vaultHistory').some(item => item.text === remote));
     assert.equal(server.files.get('/vault.json').content, remote);
   } finally { global.fetch = oldFetch; }
+});
+
+test('锁定进行期间拒绝新账号写入，解锁后已保存的数据不丢失', async () => {
+  const fake = loadBackground();
+  const saved = await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://one.example', username: 'one', password: 'secret' } });
+  assert.equal(saved.ok, true);
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
+  const oldSet = fake.api.storage.local.set;
+  let release, arrived;
+  const paused = new Promise(resolve => { arrived = resolve; });
+  const resume = new Promise(resolve => { release = resolve; });
+  fake.api.storage.local.set = async items => {
+    if (items.vaultCache) { arrived(); await resume; }
+    return oldSet(items);
+  };
+  const locking = fake.send({ type: 'vault:lock' });
+  await paused;
+  const attempt = await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://two.example', username: 'two', password: 'second' } });
+  assert.equal(attempt.ok, false); assert.equal(attempt.code, 'locked');
+  release(); assert.equal((await locking).ok, true);
+  fake.api.storage.local.set = oldSet;
+  assert.equal((await fake.send({ type: 'vault:unlock', password: 'master-password' })).ok, true);
+  const entries = (await fake.send({ type: 'vault:list' })).vault.entries;
+  assert.deepEqual(entries.map(e => e.username), ['one']);
+});
+
+test('删除等待快照期间锁定时，不在锁定后修改密码库', async () => {
+  const fake = loadBackground();
+  const saved = await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://one.example', username: 'one', password: 'secret' } });
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
+  const oldSet = fake.api.storage.local.set;
+  let release, arrived;
+  const paused = new Promise(resolve => { arrived = resolve; });
+  const resume = new Promise(resolve => { release = resolve; });
+  fake.api.storage.local.set = async items => {
+    if (items.vaultHistory) { arrived(); await resume; }
+    return oldSet(items);
+  };
+  const deleting = fake.send({ type: 'vault:deleteEntry', id: saved.entry.id });
+  await paused;
+  assert.equal((await fake.send({ type: 'vault:lock' })).ok, true);
+  release(); assert.equal((await deleting).ok, false);
+  fake.api.storage.local.set = oldSet;
+  assert.equal((await fake.send({ type: 'vault:unlock', password: 'master-password' })).ok, true);
+  assert.equal((await fake.send({ type: 'vault:list' })).vault.entries[0].password, 'secret');
+});
+
+test('HTTP 页面不能获取同主机保存为 HTTPS 的密码', async () => {
+  const fake = loadBackground();
+  const result = await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'alice', password: 'sensitive' } });
+  assert.equal(result.ok, true);
+  const http = await fake.send({ type: 'content:getState', url: 'https://example.com' }, { url: 'http://example.com/login' });
+  assert.deepEqual(http.entries, []);
+  assert.equal((await fake.send({ type: 'credential:used', id: result.entry.id }, { url: 'http://example.com/login' })).ok, false);
+  const https = await fake.send({ type: 'content:getState' }, { url: 'https://example.com/login' });
+  assert.equal(https.entries[0].password, 'sensitive');
+  const httpEntry = await fake.send({ type: 'vault:saveEntry', entry: { url: 'http://other.example', username: 'bob', password: 'other' } });
+  assert.equal(httpEntry.ok, true);
+  const upgrade = await fake.send({ type: 'content:getState' }, { url: 'https://other.example/login' });
+  assert.equal(upgrade.entries[0].password, 'other');
+});
+
+test('HTTP 页面无法读取或确认 HTTPS 站点的待确认密码', async () => {
+  const fake = loadBackground();
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'alice', password: 'old' } });
+  const sender = { url: 'https://example.com/login' };
+  const capture = await fake.send({ type: 'credential:capture', username: 'alice', password: 'new' }, sender);
+  assert.equal(capture.reason, 'password-changed');
+  const insecure = { url: 'http://example.com/login' };
+  assert.equal((await fake.send({ type: 'credential:pending' }, insecure)).pending, null);
+  assert.equal((await fake.send({ type: 'credential:resolvePending', accept: true }, insecure)).reason, 'wrong-host');
+  assert.equal((await fake.send({ type: 'credential:pending' }, sender)).pending.password, 'new');
+});
+
+test('失效会话密钥不会使后台初始化失败，可用正确密码重新解锁', async () => {
+  const first = loadBackground();
+  await first.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'alice', password: 'saved' } });
+  assert.equal((await first.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
+  const other = await Crypto.deriveKey('wrong-password', Crypto.createKdf(10000));
+  const raw = await Crypto.exportKey(other);
+  const restarted = loadBackground({ store: first.store, session: new Map([['vaultKey', raw]]) });
+  const status = await restarted.send({ type: 'vault:status' });
+  assert.equal(status.ok, true, status.error); assert.equal(status.locked, true);
+  assert.equal(restarted.session.has('vaultKey'), false);
+  const unlock = await restarted.send({ type: 'vault:unlock', password: 'master-password' });
+  assert.equal(unlock.ok, true, unlock.error);
+  assert.equal((await restarted.send({ type: 'vault:list' })).vault.entries[0].password, 'saved');
+});
+
+test('不能清除会话密钥时锁定必须报错，不能假称已锁定', async () => {
+  const fake = loadBackground();
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
+  fake.api.storage.session.remove = async () => { throw new Error('session unavailable'); };
+  const result = await fake.send({ type: 'vault:lock' });
+  assert.equal(result.ok, false); assert.match(result.error, /无法清除会话密钥/);
+  assert.equal((await fake.send({ type: 'vault:status' })).locked, false);
+});
+
+test('不能清除本机记住密钥时锁定必须报错', async () => {
+  const fake = loadBackground();
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
+  assert.equal((await fake.send({ type: 'vault:rememberDevice', remember: true, days: 1 })).ok, true);
+  const remove = fake.api.storage.local.remove;
+  fake.api.storage.local.remove = async keys => {
+    if (keys === 'rememberedKey') throw new Error('storage unavailable');
+    return remove(keys);
+  };
+  const result = await fake.send({ type: 'vault:lock' });
+  assert.equal(result.ok, false); assert.match(result.error, /无法清除本机记住/);
+  assert.ok(fake.store.get('rememberedKey').key);
+});
+
+test('读取备份配置期间锁定时，不得把清空的内存库上传为备份', async () => {
+  const fake = loadBackground();
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'alice', password: 'saved' } });
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
+  const session = await fake.send({ type: 'backup:session' });
+  assert.equal(session.ok, true, session.error);
+  const source = { id: 's', name: 'object', type: 's3', enabled: true, bucket: 'test-bucket', region: 'us-east-1', accessKeyId: 'access', secretAccessKey: 'secret' };
+  const saved = await fake.send({ type: 'backup:saveSources', sources: [source], key: session.key, kdf: session.kdf });
+  assert.equal(saved.ok, true, saved.error);
+  const get = fake.api.storage.local.get;
+  let release, arrived, gate = true;
+  const paused = new Promise(resolve => { arrived = resolve; });
+  const resume = new Promise(resolve => { release = resolve; });
+  fake.api.storage.local.get = async keys => {
+    if (gate && Array.isArray(keys) && keys.includes('backupAutoKey') && keys.includes('encryptedBackupSources')) {
+      gate = false; arrived(); await resume;
+    }
+    return get(keys);
+  };
+  const originalFetch = global.fetch; let requests = 0;
+  global.fetch = async () => { requests++; return new Response('', { status: 200 }); };
+  try {
+    const backingUp = fake.send({ type: 'backup:run', key: session.key });
+    await paused;
+    assert.equal((await fake.send({ type: 'vault:lock' })).ok, true);
+    release();
+    const result = await backingUp;
+    assert.equal(result.ok, false); assert.match(result.error, /已锁定/);
+    assert.equal(requests, 0);
+  } finally { release(); fake.api.storage.local.get = get; global.fetch = originalFetch; }
+});
+
+test('读取本地历史失败或历史格式损坏时，不覆盖旧快照或删除账号', async () => {
+  for (const kind of ['read-error', 'invalid-history']) {
+    const fake = loadBackground();
+    const saved = await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'alice', password: 'saved' } });
+    const history = kind === 'invalid-history' ? [{ broken: true }] : [{ at: 'old', text: 'original' }];
+    fake.store.set('vaultHistory', history);
+    const get = fake.api.storage.local.get;
+    if (kind === 'read-error') fake.api.storage.local.get = async keys => { if (keys === 'vaultHistory') throw new Error('unavailable'); return get(keys); };
+    const result = await fake.send({ type: 'vault:deleteEntry', id: saved.entry.id });
+    assert.equal(result.ok, false); assert.match(result.error, /历史快照/);
+    assert.deepEqual(fake.store.get('vaultHistory'), history);
+    assert.equal((await fake.send({ type: 'vault:list' })).vault.entries[0].password, 'saved');
+  }
+});
+
+test('密码库过大无法保存操作前快照时，删除和替换恢复不会破坏本地数据', async () => {
+  const fake = loadBackground();
+  const vault = Vault.put(Vault.empty(), { url: 'https://example.com', username: 'alice', password: 'saved', notes: 'x'.repeat(4 * 1024 * 1024) });
+  fake.store.set('vaultCache', { encrypted: false, vault: vault.vault });
+  const removed = await fake.send({ type: 'vault:deleteEntry', id: vault.entry.id });
+  assert.equal(removed.ok, false); assert.match(removed.error, /快照/);
+  const restored = await fake.send({ type: 'vault:restoreBackup', text: '{"entries":[]}' });
+  assert.equal(restored.ok, false); assert.match(restored.error, /快照/);
+  const list = await fake.send({ type: 'vault:list' });
+  assert.equal(list.vault.entries[0].password, 'saved');
+  assert.equal(list.vault.entries[0].notes.length, 4 * 1024 * 1024);
+});
+
+test('关闭加密清理密钥失败时保留加密状态及本地密文', async () => {
+  const fake = loadBackground();
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'alice', password: 'saved' } });
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
+  fake.api.storage.session.remove = async () => { throw new Error('unavailable'); };
+  const result = await fake.send({ type: 'vault:disableEncryption' });
+  assert.equal(result.ok, false); assert.match(result.error, /无法清除会话密钥/);
+  const list = await fake.send({ type: 'vault:list' });
+  assert.equal(list.encrypted, true); assert.equal(list.vault.entries[0].password, 'saved');
+  assert.equal(fake.store.get('vaultCache').encrypted, true);
+  assert.doesNotMatch(JSON.stringify(fake.store.get('vaultCache')), /saved/);
+});
+
+test('历史快照时间相同时按稳定 ID 恢复，旧快照歧义时停止', async () => {
+  const fake = loadBackground(), at = '2026-01-01T00:00:00.000Z';
+  const a = Vault.put(Vault.empty(), { url: 'https://a.example', username: 'a', password: 'aaa' }).vault;
+  const b = Vault.put(Vault.empty(), { url: 'https://b.example', username: 'b', password: 'bbb' }).vault;
+  fake.store.set('vaultHistory', [{ id: 'one', at, text: Vault.serialize(a) }, { id: 'two', at, text: Vault.serialize(b) }]);
+  const ambiguous = await fake.send({ type: 'vault:restoreHistory', at });
+  assert.equal(ambiguous.ok, false); assert.match(ambiguous.error, /不唯一/);
+  const selected = await fake.send({ type: 'vault:restoreHistory', id: 'two', at });
+  assert.equal(selected.ok, true, selected.error);
+  assert.equal((await fake.send({ type: 'vault:list' })).vault.entries[0].password, 'bbb');
+});
+
+test('删除等待快照期间账号改到其他站点时，原站点不能继续删除', async () => {
+  const fake = loadBackground();
+  const saved = await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://one.example', username: 'alice', password: 'pw' } });
+  let release, arrived;
+  const paused = new Promise(resolve => { arrived = resolve; }), resume = new Promise(resolve => { release = resolve; });
+  const set = fake.api.storage.local.set;
+  fake.api.storage.local.set = async items => { if (items.vaultHistory) { arrived(); await resume; } return set(items); };
+  const deleting = fake.send({ type: 'credential:delete', id: saved.entry.id }, { url: 'https://one.example' });
+  await paused;
+  const edit = await fake.send({ type: 'vault:saveEntry', entry: { id: saved.entry.id, url: 'https://two.example', host: 'two.example', username: 'alice', password: 'pw' } });
+  assert.equal(edit.ok, true);
+  release();
+  const result = await deleting;
+  assert.equal(result.ok, false); assert.match(result.error, /不匹配/);
+  assert.equal((await fake.send({ type: 'vault:list' })).vault.entries[0].host, 'two.example');
+});
+
+test('行为设置通过后台队列合并，不能修改同步凭据或确认旧同步源', async () => {
+  const fake = loadBackground();
+  const url = 'https://dav.example/vault.json';
+  fake.store.set('settings', { webdavUrl: url, webdavRotationConsent: url, username: 'original' });
+  const results = await Promise.all([
+    fake.send({ type: 'settings:saveBehavior', patch: { autoPrompt: false, username: 'attacker' } }),
+    fake.send({ type: 'settings:saveBehavior', patch: { autoFillSingle: false } }),
+  ]);
+  assert.ok(results.every(r => r.ok));
+  assert.equal(fake.store.get('settings').username, 'original');
+  assert.equal(fake.store.get('settings').autoPrompt, false);
+  assert.equal(fake.store.get('settings').autoFillSingle, false);
+  assert.equal(fake.store.get('settings').webdavRotationConsent, url);
+  const stale = await fake.send({ type: 'settings:saveBehavior', patch: { webdavRotationConsent: 'https://other.example/vault.json' } });
+  assert.equal(stale.ok, false); assert.match(stale.error, /同步源已变更/);
+  assert.equal(fake.store.get('settings').webdavRotationConsent, url);
+});
+
+test('共享模式无法清除本机记住密钥时拒绝假报开启', async () => {
+  const fake = loadBackground();
+  fake.store.set('settings', { sharedMode: false, rememberDevice: true });
+  fake.store.set('rememberedKey', { key: 'secret' });
+  const remove = fake.api.storage.local.remove;
+  fake.api.storage.local.remove = async key => { if (key === 'rememberedKey') throw new Error('denied'); return remove(key); };
+  const result = await fake.send({ type: 'settings:saveBehavior', patch: { sharedMode: true } });
+  assert.equal(result.ok, false); assert.match(result.error, /无法清除本机记住/);
+  assert.equal(fake.store.get('settings').sharedMode, false);
+  assert.equal(fake.store.get('rememberedKey').key, 'secret');
+});
+
+test('读取待确认密码期间锁定不会向页面返回密码', async () => {
+  const fake = loadBackground();
+  const sender = { url: 'https://example.com/login' };
+  await fake.send({ type: 'vault:saveEntry', entry: { url: sender.url, username: 'alice', password: 'old' } });
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
+  assert.equal((await fake.send({ type: 'credential:capture', username: 'alice', password: 'new' }, sender)).reason, 'password-changed');
+  const get = fake.api.storage.local.get;
+  let resume, arrived;
+  const paused = new Promise(resolve => { arrived = resolve; });
+  const gate = new Promise(resolve => { resume = resolve; });
+  let intercepted = false;
+  fake.api.storage.local.get = async keys => { if (keys === 'settings' && !intercepted) { intercepted = true; arrived(); await gate; } return get(keys); };
+  try {
+    const reading = fake.send({ type: 'credential:pending' }, sender);
+    await paused;
+    assert.equal((await fake.send({ type: 'vault:lock' })).ok, true);
+    resume();
+    assert.equal((await reading).pending, null);
+    assert.equal((await fake.send({ type: 'credential:pending' }, sender)).pending, null);
+  } finally { resume(); fake.api.storage.local.get = get; }
+});
+
+test('待确认密码写入期间锁定不会在锁定后留下新密码', async () => {
+  const fake = loadBackground();
+  const sender = { url: 'https://example.com/login' };
+  await fake.send({ type: 'vault:saveEntry', entry: { url: sender.url, username: 'alice', password: 'old' } });
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
+  const set = fake.api.storage.session.set;
+  let resume, arrived;
+  const paused = new Promise(resolve => { arrived = resolve; });
+  const gate = new Promise(resolve => { resume = resolve; });
+  fake.api.storage.session.set = async items => { if (items.pendingChange) { arrived(); await gate; } return set(items); };
+  try {
+    const capture = fake.send({ type: 'credential:capture', username: 'alice', password: 'new' }, sender);
+    await paused;
+    assert.equal((await fake.send({ type: 'vault:lock' })).ok, true);
+    resume();
+    assert.equal((await capture).reason, 'locked');
+    assert.equal(fake.session.has('pendingChange'), false);
+  } finally { resume(); fake.api.storage.session.set = set; }
+});
+
+test('清除待确认密码失败不会静默报告锁定成功', async () => {
+  const fake = loadBackground();
+  const sender = { url: 'https://example.com/login' };
+  await fake.send({ type: 'vault:saveEntry', entry: { url: sender.url, username: 'alice', password: 'old' } });
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
+  assert.equal((await fake.send({ type: 'credential:capture', username: 'alice', password: 'new' }, sender)).reason, 'password-changed');
+  const remove = fake.api.storage.session.remove;
+  fake.api.storage.session.remove = async key => { if (key === 'pendingChange') throw new Error('denied'); return remove(key); };
+  try {
+    const result = await fake.send({ type: 'vault:lock' });
+    assert.equal(result.ok, false); assert.match(result.error, /无法清除待确认密码/);
+    assert.equal((await fake.send({ type: 'credential:pending' }, sender)).pending, null);
+  } finally { fake.api.storage.session.remove = remove; }
+});
+
+test('自动保存后的撤销不会删除已经编辑过的账号', async () => {
+  const fake = loadBackground();
+  const sender = { url: 'https://example.com/login' };
+  const saved = await fake.send({ type: 'credential:capture', username: 'alice', password: 'first' }, sender);
+  assert.equal(saved.action, 'created'); assert.ok(saved.entry.updatedAt);
+  const edited = await fake.send({ type: 'vault:saveEntry', entry: { id: saved.entry.id, password: 'changed' } });
+  assert.equal(edited.ok, true);
+  const undo = await fake.send({ type: 'credential:delete', id: saved.entry.id, expectedUpdatedAt: saved.entry.updatedAt }, sender);
+  assert.equal(undo.ok, false); assert.match(undo.error, /账号已发生变化/);
+  assert.equal((await fake.send({ type: 'vault:list' })).vault.entries[0].password, 'changed');
+});
+
+test('撤销保存等待快照期间账号被编辑不会删除新版本', async () => {
+  const fake = loadBackground();
+  const sender = { url: 'https://example.com/login' };
+  const saved = await fake.send({ type: 'credential:capture', username: 'alice', password: 'first' }, sender);
+  let release, arrived;
+  const paused = new Promise(resolve => { arrived = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  const set = fake.api.storage.local.set;
+  fake.api.storage.local.set = async items => { if (items.vaultHistory) { arrived(); await gate; } return set(items); };
+  try {
+    const undo = fake.send({ type: 'credential:delete', id: saved.entry.id, expectedUpdatedAt: saved.entry.updatedAt }, sender);
+    await paused;
+    assert.equal((await fake.send({ type: 'vault:saveEntry', entry: { id: saved.entry.id, password: 'changed' } })).ok, true);
+    release();
+    assert.equal((await undo).ok, false);
+    assert.equal((await fake.send({ type: 'vault:list' })).vault.entries[0].password, 'changed');
+  } finally { release(); fake.api.storage.local.set = set; }
+});
+
+test('其他页面更换待确认密码后，旧确认不能更新或拒绝新密码', async () => {
+  const fake = loadBackground(), sender = { url: 'https://example.com/login' };
+  await fake.send({ type: 'vault:saveEntry', entry: { url: sender.url, username: 'alice', password: 'old' } });
+  const first = await fake.send({ type: 'credential:capture', username: 'alice', password: 'first' }, sender);
+  const second = await fake.send({ type: 'credential:capture', username: 'alice', password: 'second' }, sender);
+  assert.ok(first.pendingToken); assert.notEqual(first.pendingToken, second.pendingToken);
+  for (const accept of [false, true]) {
+    const stale = await fake.send({ type: 'credential:resolvePending', accept, pendingToken: first.pendingToken }, sender);
+    assert.equal(stale.ok, false); assert.equal(stale.reason, 'pending-changed');
+  }
+  assert.equal((await fake.send({ type: 'credential:pending' }, sender)).pending.password, 'second');
+  assert.equal((await fake.send({ type: 'vault:list' })).vault.entries[0].password, 'old');
+  assert.equal((await fake.send({ type: 'credential:resolvePending', accept: true, pendingToken: second.pendingToken }, sender)).saved, true);
+  assert.equal((await fake.send({ type: 'vault:list' })).vault.entries[0].password, 'second');
+});
+
+test('旧的编辑或删除请求不能覆盖其他页面的新账号内容', async () => {
+  const fake = loadBackground();
+  const saved = await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'alice', password: 'old' } });
+  const edited = await fake.send({ type: 'vault:saveEntry', entry: { id: saved.entry.id, password: 'new' }, expectedUpdatedAt: saved.entry.updatedAt });
+  assert.equal(edited.ok, true);
+  const stale = await fake.send({ type: 'vault:saveEntry', entry: { ...saved.entry, username: 'stale' }, expectedUpdatedAt: saved.entry.updatedAt });
+  assert.equal(stale.ok, false); assert.match(stale.error, /其他页面或设备更改/);
+  const removed = await fake.send({ type: 'vault:deleteEntry', id: saved.entry.id, expectedUpdatedAt: saved.entry.updatedAt });
+  assert.equal(removed.ok, false); assert.match(removed.error, /其他页面或设备更改/);
+  const entry = (await fake.send({ type: 'vault:list' })).vault.entries[0];
+  assert.equal(entry.password, 'new'); assert.equal(entry.username, 'alice');
+});
+
+test('空备份、空导入和空历史不能替换或改变密码库', async () => {
+  const fake = loadBackground();
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'alice', password: 'saved' } });
+  const emptyRestore = await fake.send({ type: 'vault:restoreBackup', text: '  ' });
+  assert.equal(emptyRestore.ok, false); assert.match(emptyRestore.error, /为空/);
+  const emptyImport = await fake.send({ type: 'vault:import', text: '' });
+  assert.equal(emptyImport.ok, false); assert.match(emptyImport.error, /为空/);
+  fake.store.set('vaultHistory', [{ id: 'empty', at: new Date().toISOString(), text: '' }]);
+  const history = await fake.send({ type: 'vault:restoreHistory', id: 'empty' });
+  assert.equal(history.ok, false); assert.match(history.error, /为空/);
+  assert.equal((await fake.send({ type: 'vault:list' })).vault.entries[0].password, 'saved');
+});
+
+test('损坏账号或未知新版本的备份不能静默丢行后覆盖本地密码库', async () => {
+  const fake = loadBackground();
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'alice', password: 'saved' } });
+  for (const text of ['{"entries":[{"username":"broken","password":"pw"}]}', '{"version":2,"entries":[]}']) {
+    const restore = await fake.send({ type: 'vault:restoreBackup', text });
+    assert.equal(restore.ok, false); assert.match(restore.error, /无效账号|版本不受支持/);
+    assert.equal((await fake.send({ type: 'vault:list' })).vault.entries[0].password, 'saved');
+  }
+});
+
+test('开启共享模式与本机记住密钥并发时不会留下本机密钥', async () => {
+  const fake = loadBackground();
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
+  const set = fake.api.storage.local.set;
+  let release, arrived;
+  const paused = new Promise(resolve => { arrived = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  fake.api.storage.local.set = async items => { if (items.rememberedKey) { arrived(); await gate; } return set(items); };
+  try {
+    const remember = fake.send({ type: 'vault:rememberDevice', remember: true, days: 7 });
+    await paused;
+    const shared = fake.send({ type: 'settings:saveBehavior', patch: { sharedMode: true } });
+    release();
+    assert.equal((await remember).ok, true);
+    assert.equal((await shared).ok, true);
+    assert.equal(fake.store.has('rememberedKey'), false);
+    assert.equal(fake.store.get('settings').sharedMode, true);
+    assert.equal(fake.store.get('settings').rememberDevice, false);
+  } finally { release(); fake.api.storage.local.set = set; }
+});
+
+test('来源确认无效时不会提前清除本机记住密钥', async () => {
+  const fake = loadBackground();
+  fake.store.set('settings', { sharedMode: false, webdavUrl: 'https://new.example/vault.json', rememberDevice: true });
+  fake.store.set('rememberedKey', { key: 'remembered-secret' });
+  const result = await fake.send({ type: 'settings:saveBehavior', patch: { sharedMode: true, webdavRotationConsent: 'https://old.example/vault.json' } });
+  assert.equal(result.ok, false); assert.match(result.error, /同步源已变更/);
+  assert.equal(fake.store.get('rememberedKey').key, 'remembered-secret');
+  assert.equal(fake.store.get('settings').sharedMode, false);
+});
+
+test('自动备份准备阶段发生临时存储错误仍会排队重试', async () => {
+  const fake = loadBackground();
+  fake.store.set('backupAutoKey', 'present');
+  const get = fake.api.storage.local.get;
+  let failed = false;
+  fake.api.storage.local.get = async keys => {
+    if (Array.isArray(keys) && keys.includes('encryptedBackupSources') && !failed) { failed = true; throw new Error('temporary storage error'); }
+    return get(keys);
+  };
+  try {
+    for (const handler of fake.listeners.alarm) handler({ name: 'pwdmg-backup' });
+    await waitFor(() => fake.alarms.has('pwdmg-backup'));
+    assert.equal(fake.alarms.get('pwdmg-backup').delayInMinutes, 5);
+    assert.match(fake.store.get('backupLastStatus').text, /temporary storage error/);
+  } finally { fake.api.storage.local.get = get; }
+});
+
+test('本地改密已提交但历史迁移失败时提示新密码已生效', async () => {
+  const fake = loadBackground();
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'a', password: 'secret' } });
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'old-password' })).ok, true);
+  const get = fake.api.storage.local.get;
+  fake.api.storage.local.get = async key => { if (key === 'vaultHistory') throw new Error('temporary history failure'); return get(key); };
+  let result;
+  try { result = await fake.send({ type: 'vault:changeMasterPassword', oldPassword: 'old-password', newPassword: 'new-password' }); }
+  finally { fake.api.storage.local.get = get; }
+  assert.equal(result.ok, false); assert.match(result.error, /本地主密码已修改为新密码/);
+  assert.match(result.error, /保留新旧主密码/);
+  assert.equal((await fake.send({ type: 'vault:lock' })).ok, true);
+  assert.equal((await fake.send({ type: 'vault:unlock', password: 'new-password' })).ok, true);
+  assert.equal((await fake.send({ type: 'vault:list' })).vault.entries[0].password, 'secret');
+});
+
+test('远端改密已写入后本地快照迁移失败时明确警告保留新旧主密码', async t => {
+  const server = await startWebDavServer(); t.after(() => server.close());
+  const fake = loadBackground();
+  fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', webdavRotationConsent: server.baseUrl + '/vault.json', authType: 'none' });
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'a', password: 'secret' } });
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'old-password' })).ok, true);
+  await fake.send({ type: 'vault:sync' });
+  const originalSalt = fake.store.get('vaultCache').kdf.salt, set = fake.api.storage.local.set;
+  let failed = false;
+  fake.api.storage.local.set = async data => {
+    if (!failed && data.vaultHistory && data.vaultHistory.some(item => { const env = Crypto.parseEnvelope(item.text); return env && env.kdf.salt !== originalSalt; })) { failed = true; throw new Error('history write failed'); }
+    return set(data);
+  };
+  let result;
+  try { result = await fake.send({ type: 'vault:changeMasterPassword', oldPassword: 'old-password', newPassword: 'new-password' }); }
+  finally { fake.api.storage.local.set = set; }
+  assert.equal(failed, true); assert.equal(result.ok, false);
+  assert.match(result.error, /远端已使用新主密码/); assert.match(result.error, /保留新旧主密码/);
+  assert.equal((await fake.send({ type: 'vault:list' })).vault.entries[0].password, 'secret');
+});
+
+test('修改主密码前同步源发生变化时不再向旧同步源改密', async t => {
+  const server = await startWebDavServer(); t.after(() => server.close());
+  const fake = loadBackground();
+  const originalSettings = { webdavUrl: server.baseUrl + '/old.json', webdavRotationConsent: server.baseUrl + '/old.json', authType: 'none' };
+  fake.store.set('settings', originalSettings);
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'a', password: 'secret' } });
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'old-password' })).ok, true);
+  await fake.send({ type: 'vault:sync' });
+  const get = fake.api.storage.local.get; let settingsReads = 0, changed = false;
+  fake.api.storage.local.get = async keys => {
+    const value = await get(keys);
+    if (keys === 'settings' && ++settingsReads === 2) {
+      fake.store.set('settings', { ...originalSettings, webdavUrl: server.baseUrl + '/new.json', webdavRotationConsent: server.baseUrl + '/new.json' });
+      changed = true;
+    }
+    return value;
+  };
+  let result;
+  try { result = await fake.send({ type: 'vault:changeMasterPassword', oldPassword: 'old-password', newPassword: 'new-password' }); }
+  finally { fake.api.storage.local.get = get; }
+  assert.equal(changed, true); assert.equal(result.ok, false); assert.match(result.error, /同步源或连接设置已变化/);
+  assert.equal((await fake.send({ type: 'vault:list' })).vault.entries[0].password, 'secret');
+});
+
+test('没有同步源时关闭加密是本地成功而不是上传失败', async () => {
+  const fake = loadBackground();
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'a', password: 'secret' } });
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
+  const result = await fake.send({ type: 'vault:disableEncryption' });
+  assert.equal(result.ok, true, result.error); assert.equal(result.localOnly, true);
+  const state = await fake.send({ type: 'vault:list' });
+  assert.equal(state.encrypted, false); assert.equal(state.vault.entries[0].password, 'secret');
+  assert.ok(fake.store.get('vaultCache').vault);
+});
+
+test('关闭加密过程中本地设置写入失败时提示状态不确定并保留原密文', async () => {
+  const fake = loadBackground();
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'a', password: 'secret' } });
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
+  const before = JSON.stringify(fake.store.get('vaultCache'));
+  const set = fake.api.storage.local.set;
+  fake.api.storage.local.set = async data => { if (data.settings) throw new Error('settings unavailable'); return set(data); };
+  let result;
+  try { result = await fake.send({ type: 'vault:disableEncryption' }); }
+  finally { fake.api.storage.local.set = set; }
+  assert.equal(result.ok, false); assert.match(result.error, /结果未确认/); assert.match(result.error, /保留该密码/);
+  assert.equal(JSON.stringify(fake.store.get('vaultCache')), before);
+  const restarted = loadBackground({ store: fake.store });
+  assert.equal((await restarted.send({ type: 'vault:unlock', password: 'master-password' })).ok, true);
+  assert.equal((await restarted.send({ type: 'vault:list' })).vault.entries[0].password, 'secret');
+});
+
+test('本地改密前新增同步源时停止而不造成远端与本机密码不一致', async () => {
+  const fake = loadBackground();
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'a', password: 'secret' } });
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'old-password' })).ok, true);
+  const get = fake.api.storage.local.get; let reads = 0, changed = false;
+  fake.api.storage.local.get = async keys => {
+    const value = await get(keys);
+    if (keys === 'settings' && ++reads === 1) {
+      fake.store.set('settings', { ...value.settings, webdavUrl: 'https://example.com/vault.json' });
+      changed = true;
+    }
+    return value;
+  };
+  let result;
+  try { result = await fake.send({ type: 'vault:changeMasterPassword', oldPassword: 'old-password', newPassword: 'new-password' }); }
+  finally { fake.api.storage.local.get = get; }
+  assert.equal(changed, true); assert.equal(result.ok, false); assert.match(result.error, /同步源或连接设置已变化/);
+  assert.equal((await fake.send({ type: 'vault:lock' })).ok, true);
+  assert.equal((await fake.send({ type: 'vault:unlock', password: 'old-password' })).ok, true);
+});
+
+test('启用加密时历史读取失败明确提示本地可能仍有明文', async () => {
+  const fake = loadBackground();
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'a', password: 'secret' } });
+  const get = fake.api.storage.local.get;
+  fake.api.storage.local.get = async keys => { if (keys === 'vaultHistory') throw new Error('history unavailable'); return get(keys); };
+  let result;
+  try { result = await fake.send({ type: 'vault:enableEncryption', password: 'master-password' }); }
+  finally { fake.api.storage.local.get = get; }
+  assert.equal(result.ok, false); assert.match(result.error, /加密结果未确认/); assert.match(result.error, /仍有明文/);
+  assert.equal(fake.store.get('vaultCache').vault.entries[0].password, 'secret');
+});
+
+test('拉取加密远端迁移历史期间的新账号不能被远端覆盖', async t => {
+  const server = await startWebDavServer(); t.after(() => server.close());
+  const fake = loadBackground();
+  fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', webdavRotationConsent: server.baseUrl + '/vault.json', authType: 'none' });
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://one.example', username: 'one', password: 'p1' } });
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
+  await fake.send({ type: 'vault:sync' });
+  const get = fake.api.storage.local.get; let reads = 0, release, arrived;
+  const blocked = new Promise(resolve => { arrived = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  fake.api.storage.local.get = async keys => {
+    if (keys === 'vaultHistory' && ++reads === 2) { arrived(); await gate; }
+    return get(keys);
+  };
+  const pulling = fake.send({ type: 'vault:pull' });
+  try {
+    await Promise.race([blocked, new Promise((_, reject) => setTimeout(() => reject(new Error('历史迁移未开始')), 5000))]);
+    const saved = await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://two.example', username: 'two', password: 'p2' } });
+    assert.equal(saved.ok, true);
+  } finally { release(); }
+  const result = await pulling;
+  fake.api.storage.local.get = get;
+  assert.equal(result.ok, false); assert.match(result.error, /本地数据已变化/);
+  assert.deepEqual((await fake.send({ type: 'vault:list' })).vault.entries.map(e => e.username).sort(), ['one', 'two']);
+});
+
+test('本地明文有未同步账号时遇到加密远端，不丢本地记录并可解锁合并', async t => {
+  const server = await startWebDavServer(); t.after(() => server.close());
+  const settings = { webdavUrl: server.baseUrl + '/vault.json', webdavRotationConsent: server.baseUrl + '/vault.json', authType: 'none' };
+  const remote = loadBackground(); remote.store.set('settings', settings);
+  await remote.send({ type: 'vault:saveEntry', entry: { url: 'https://remote.example', username: 'remote', password: 'remote-secret' } });
+  assert.equal((await remote.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
+  const local = loadBackground();
+  await local.send({ type: 'vault:saveEntry', entry: { url: 'https://local.example', username: 'local', password: 'local-secret' } });
+  local.store.set('settings', settings);
+  const sync = await local.send({ type: 'vault:sync' });
+  assert.equal(sync.ok, false); assert.equal(sync.locked, true, JSON.stringify(sync));
+  assert.equal(local.store.get('vaultCache').vault.entries[0].password, 'local-secret');
+  const unlock = await local.send({ type: 'vault:unlock', password: 'master-password' });
+  assert.equal(unlock.ok, true, unlock.error);
+  assert.deepEqual((await local.send({ type: 'vault:list' })).vault.entries.map(e => e.username).sort(), ['local', 'remote']);
+});
+
+test('缺少或不可信的框架地址不能被视为扩展页面执行特权操作', async () => {
+  const fake = loadBackground();
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://bank.example', username: 'alice', password: 'secret' } });
+  for (const sender of [
+    { tab: { id: 1, url: 'https://bank.example' } },
+    { url: 'about:blank', tab: { id: 1, url: 'https://bank.example' } },
+    { url: 'blob:https://bank.example/abc', tab: { id: 1, url: 'https://bank.example' } },
+    { url: 'chrome-extension://other-extension/options.html', tab: { id: 1 } },
+  ]) {
+    assert.equal((await fake.send({ type: 'vault:export' }, sender)).ok, false);
+    assert.equal((await fake.send({ type: 'credential:delete', id: 'missing' }, sender)).ok, false);
+  }
+  const trusted = await fake.send({ type: 'vault:export' }, { url: 'chrome-extension://pwdmg-test-extension/src/options/options.html', tab: { id: 2 } });
+  assert.equal(trusted.ok, true); assert.match(trusted.text, /secret/);
+});
+
+test('WebDAV 流读取及无流回退均拒绝无效 UTF-8，避免静默更改凭据', async () => {
+  const original = global.fetch;
+  const bytes = Uint8Array.from([123, 34, 112, 34, 58, 34, 0xff, 34, 125]);
+  try {
+    global.fetch = async () => new Response(bytes);
+    await assert.rejects(Webdav.createClient({ url: 'https://example.com/vault.json' }).read(), /有效 UTF-8/);
+    global.fetch = async () => ({ ok: true, status: 200, body: null, headers: new Headers(), arrayBuffer: async () => bytes.buffer });
+    await assert.rejects(Webdav.createClient({ url: 'https://example.com/vault.json' }).read(), /有效 UTF-8/);
+  } finally { global.fetch = original; }
+});
+
+test('HTTP 页面自动记录不能降级覆盖已有 HTTPS 账号，即使请求强制更新', async () => {
+  const fake = loadBackground();
+  const saved = await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com/login', username: 'alice', password: 'https-secret' } });
+  assert.equal(saved.ok, true);
+  const capture = await fake.send({ type: 'credential:capture', username: 'alice', password: 'http-password', force: true }, { url: 'http://example.com/login', tab: { id: 1 } });
+  assert.equal(capture.saved, false); assert.equal(capture.reason, 'insecure-existing');
+  const list = await fake.send({ type: 'vault:list' });
+  assert.equal(list.vault.entries.length, 1); assert.equal(list.vault.entries[0].password, 'https-secret');
+  assert.equal((await fake.send({ type: 'content:getState' }, { url: 'http://example.com/login', tab: { id: 1 } })).entries.length, 0);
+});
+
+test('旧页面的强制更新标志不能绕过后台当前的密码变更确认设置', async () => {
+  const fake = loadBackground();
+  const sender = { url: 'https://example.com/login', tab: { id: 1 } };
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'alice', password: 'old' } });
+  const result = await fake.send({ type: 'credential:capture', username: 'alice', password: 'new', force: true }, sender);
+  assert.equal(result.saved, false); assert.equal(result.reason, 'password-changed');
+  assert.equal((await fake.send({ type: 'vault:list' })).vault.entries[0].password, 'old');
+  const confirmed = await fake.send({ type: 'credential:resolvePending', accept: true, pendingToken: result.pendingToken }, sender);
+  assert.equal(confirmed.saved, true); assert.equal((await fake.send({ type: 'vault:list' })).vault.entries[0].password, 'new');
+  fake.store.set('settings', { confirmPasswordChange: false });
+  const automatic = await fake.send({ type: 'credential:capture', username: 'alice', password: 'newer' }, sender);
+  assert.equal(automatic.saved, true); assert.equal((await fake.send({ type: 'vault:list' })).vault.entries[0].password, 'newer');
+});
+
+test('自动记录等待期间开启密码变更确认后不得直接覆盖', async () => {
+  const fake = loadBackground(); const sender = { url: 'https://example.com/login', tab: { id: 1 } };
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'alice', password: 'old' } });
+  fake.store.set('settings', { confirmPasswordChange: false });
+  const get = fake.api.storage.session.get; let arrived, release;
+  const blocked = new Promise(resolve => { arrived = resolve; }); const gate = new Promise(resolve => { release = resolve; });
+  fake.api.storage.session.get = async keys => { if (keys === 'pendingChange') { arrived(); await gate; } return get(keys); };
+  const capture = fake.send({ type: 'credential:capture', username: 'alice', password: 'new', force: true }, sender);
+  try { await blocked; fake.store.set('settings', { confirmPasswordChange: true }); }
+  finally { release(); }
+  const result = await capture; fake.api.storage.session.get = get;
+  assert.equal(result.reason, 'password-changed'); assert.equal((await fake.send({ type: 'vault:list' })).vault.entries[0].password, 'old');
+});
+
+test('待确认密码会话写入失败不会假称成功或将旧提示当作新密码', async () => {
+  const fake = loadBackground();
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'alice', password: 'old' } });
+  const sender = { url: 'https://example.com/login', tab: { id: 1 } };
+  const first = await fake.send({ type: 'credential:capture', username: 'alice', password: 'one' }, sender);
+  assert.equal(first.reason, 'password-changed');
+  const set = fake.api.storage.session.set;
+  fake.api.storage.session.set = async data => { if (data.pendingChange) throw new Error('session unavailable'); return set(data); };
+  let failed;
+  try { failed = await fake.send({ type: 'credential:capture', username: 'alice', password: 'two' }, sender); }
+  finally { fake.api.storage.session.set = set; }
+  assert.equal(failed.ok, false); assert.match(failed.error, /无法保存待确认密码/);
+  const current = await fake.send({ type: 'credential:pending' }, sender);
+  assert.equal(current.pending.password, 'one'); assert.equal(current.pendingToken, first.pendingToken);
+});
+
+test('启用加密会话密钥写入失败不会报告成功并提示状态不确定', async () => {
+  const fake = loadBackground();
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'alice', password: 'saved' } });
+  const set = fake.api.storage.session.set;
+  fake.api.storage.session.set = async data => { if (data.vaultKey) throw new Error('session unavailable'); return set(data); };
+  let result;
+  try { result = await fake.send({ type: 'vault:enableEncryption', password: 'master-password' }); }
+  finally { fake.api.storage.session.set = set; }
+  assert.equal(result.ok, false); assert.match(result.error, /无法保存会话密钥/);
+  assert.match(result.error, /加密结果未确认/);
+  assert.equal(fake.store.get('vaultCache').vault.entries[0].password, 'saved');
+});
+
+test('并发学习不同站点的识别线索不会互相覆盖，读取失败不会清空旧记录', async () => {
+  const fake = loadBackground();
+  const get = fake.api.storage.local.get; let arrived, release, blockedOnce = false;
+  const blocked = new Promise(resolve => { arrived = resolve; }); const gate = new Promise(resolve => { release = resolve; });
+  fake.api.storage.local.get = async keys => {
+    const data = await get(keys);
+    if (keys === 'siteMemory' && !blockedOnce) { blockedOnce = true; arrived(); await gate; }
+    return data;
+  };
+  const first = fake.send({ type: 'site:learn', memory: { user: '#first' } }, { url: 'https://one.example' });
+  await blocked;
+  const second = fake.send({ type: 'site:learn', memory: { user: '#second' } }, { url: 'https://two.example' });
+  release();
+  assert.equal((await first).ok, true); assert.equal((await second).ok, true);
+  fake.api.storage.local.get = get;
+  const before = JSON.stringify(fake.store.get('siteMemory'));
+  assert.equal(fake.store.get('siteMemory')['one.example'].user, '#first');
+  assert.equal(fake.store.get('siteMemory')['two.example'].user, '#second');
+  fake.api.storage.local.get = async keys => { if (keys === 'siteMemory') throw new Error('unavailable'); return get(keys); };
+  let result;
+  try { result = await fake.send({ type: 'site:learn', memory: { user: '#new' } }, { url: 'https://three.example' }); }
+  finally { fake.api.storage.local.get = get; }
+  assert.equal(result.ok, false); assert.match(result.error, /无法读取站点识别记录/);
+  assert.equal(JSON.stringify(fake.store.get('siteMemory')), before);
+});
+
+test('同步准备阶段存储读取失败时返回失败并由后台重试闹钟兜底', async () => {
+  const fake = loadBackground();
+  fake.store.set('settings', { webdavUrl: 'https://example.com/vault.json', authType: 'none' });
+  const get = fake.api.storage.local.get;
+  fake.api.storage.local.get = async keys => { if (keys === 'settings') throw new Error('settings unavailable'); return get(keys); };
+  try {
+    const manual = await fake.send({ type: 'vault:sync' });
+    assert.equal(manual.ok, false); assert.equal(manual.configured, true); assert.match(manual.error, /settings unavailable/);
+    fake.listeners.alarm.forEach(fn => fn({ name: 'pwdmg-sync' }));
+    await waitFor(() => fake.alarms.has('pwdmg-retry'));
+  } finally { fake.api.storage.local.get = get; }
+});
+
+test('自动备份排程时本机设置读取暂时失败，账号更改仍安排稍后检查', async () => {
+  const fake = loadBackground();
+  fake.store.set('backupAutoKey', 'enabled');
+  const get = fake.api.storage.local.get;
+  fake.api.storage.local.get = async keys => { if (keys === 'backupAutoKey') throw new Error('temporary failure'); return get(keys); };
+  try {
+    assert.equal((await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'alice', password: 'pw' } })).ok, true);
+    await waitFor(() => fake.alarms.has('pwdmg-backup'));
+    assert.equal(fake.alarms.get('pwdmg-backup').delayInMinutes, 5);
+  } finally { fake.api.storage.local.get = get; }
+});
+
+test('关闭自动备份后的过期闹钟不初始化备份配置也不上传', async () => {
+  const fake = loadBackground();
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
+  fake.listeners.alarm.forEach(fn => fn({ name: 'pwdmg-backup' }));
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(fake.store.has('encryptedBackupSources'), false);
+  assert.equal(fake.store.has('backupMasterWrap'), false);
+  assert.equal(fake.store.has('backupLastStatus'), false);
+});
+
+test('锁定后即使待确认密码清理失败也通知已打开的扩展页面清空密码', async () => {
+  const fake = loadBackground();
+  await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'alice', password: 'saved' } });
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
+  const events = [], remove = fake.api.storage.session.remove;
+  fake.api.runtime.sendMessage = async message => { events.push(message); };
+  fake.api.storage.session.remove = async key => { if (key === 'pendingChange') throw new Error('unavailable'); return remove(key); };
+  const result = await fake.send({ type: 'vault:lock' });
+  assert.equal(result.ok, false); assert.match(result.error, /待确认密码/);
+  assert.ok(events.some(event => event.type === 'vault:locked'));
+  await waitFor(() => fake.tabsSent.some(event => event.type === 'content:rescan'));
+  assert.equal((await fake.send({ type: 'vault:list' })).locked, true);
 });

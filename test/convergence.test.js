@@ -81,16 +81,16 @@ test('三台设备随机操作后完全收敛，且不丢数据', { timeout: 180
     if (action < 0.55) {
       // 保存 / 更新密码（模拟真实时间顺序，避免同一毫秒的时间戳打平）
       const password = 'pw-' + step;
-      const res = await device.send(
+      let res = await device.send(
         {
           type: 'credential:capture',
           url: 'https://' + host + '/login',
           username: user,
           password,
-          force: true, // 直接覆盖，不走“是否更新”确认
         },
         { url: 'https://' + host + '/login' }
       );
+      if (res.reason === 'password-changed') res = await device.send({ type: 'credential:resolvePending', accept: true, pendingToken: res.pendingToken }, { url: 'https://' + host + '/login' });
       assert.equal(res.saved, true, 'capture 应成功：' + JSON.stringify(res));
       model.set(modelKey, { password, savedAt: stamp(), deletedAt: current ? current.deletedAt : 0 });
     } else if (action < 0.75 && current && !current.deletedAt) {

@@ -83,15 +83,24 @@
   }
 
   function decodeText(bytes) {
-    return new TextDecoder().decode(bytes);
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   }
 
   function normalizeKdf(kdf) {
     const input = kdf || {};
     const salt = typeof input.salt === 'string' ? input.salt : '';
     if (!salt) throw new CryptoError('缺少加密参数（salt）', 'invalid-envelope');
+    // Reject ambiguous/noncanonical base64 rather than relying on browser
+    // atob versus Node's more permissive Buffer decoder. Bound remote input
+    // before decoding to avoid large allocations during key derivation.
+    if (salt.length > 172 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(salt)) throw new CryptoError('加密参数（salt）不合法', 'invalid-envelope');
+    let saltBytes;
+    try { saltBytes = base64ToBytes(salt); } catch (_) { throw new CryptoError('加密参数（salt）不合法', 'invalid-envelope'); }
+    if (!saltBytes.length || saltBytes.length > 128 || bytesToBase64(saltBytes) !== salt) throw new CryptoError('加密参数（salt）不合法', 'invalid-envelope');
+    if (input.name !== undefined && input.name !== 'PBKDF2') throw new CryptoError('不支持的密钥派生算法', 'invalid-envelope');
+    if (input.hash !== undefined && !['SHA-1', 'SHA-256'].includes(input.hash)) throw new CryptoError('不支持的密钥派生哈希算法', 'invalid-envelope');
     const iterations = Number(input.iterations);
-    if (!Number.isFinite(iterations) || iterations < MIN_ITERATIONS) {
+    if (!Number.isSafeInteger(iterations) || iterations < MIN_ITERATIONS) {
       throw new CryptoError('加密参数（iterations）不合法', 'invalid-envelope');
     }
     if (iterations > MAX_ITERATIONS) {

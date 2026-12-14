@@ -4,7 +4,7 @@
   const { api, sendMessage } = window.PwdmgApi;
   const C = window.PwdmgCrypto, P = window.PwdmgBackupProviders, V = window.PwdmgVault;
   const $ = id => document.getElementById(id);
-  let sources = null, editing = -1, configKdf = null, configKey = '', openEpoch = 0;
+  let sources = null, editing = -1, configKdf = null, configKey = '', configRevision = null, openEpoch = 0, autoRequest = 0, editorEpoch = 0, editingSource = null, editingRevision = null;
   const status = text => { $('backup-status').textContent = text; };
   function requestOldPassword(message) {
     return new Promise(resolve => {
@@ -33,16 +33,26 @@
   }
   async function saveSources() {
     requireUnlocked();
-    const result = await sendMessage({ type: 'backup:saveSources', sources, key: configKey, kdf: configKdf });
-    if (!result || !result.ok) throw new Error((result && result.error) || '保存失败');
-    sources = result.sources;
+    const epoch = openEpoch;
+    const result = await sendMessage({ type: 'backup:saveSources', sources, key: configKey, kdf: configKdf, revision: configRevision });
+    if (epoch !== openEpoch) throw new Error('存储源已关闭，请重新解锁');
+    if (!result || !result.ok) {
+      const error = (result && result.error) || '保存失败';
+      // Discard failed local edits instead of accidentally replaying them on a
+      // later action. If refresh also fails, close the sensitive editor.
+      try { await reloadSources(); } catch (_) { if (epoch === openEpoch) closeSources(); }
+      throw new Error(error);
+    }
+    sources = result.sources; configRevision = result.revision || null;
     render();
     window.dispatchEvent(new Event('pwdmg-sync-settings-changed'));
   }
   async function reloadSources() {
+    const epoch = openEpoch;
     const result = await sendMessage({ type: 'backup:session' });
+    if (epoch !== openEpoch) throw new Error('存储源已关闭，请重新解锁');
     if (!result || !result.ok) throw new Error((result && result.error) || '无法解锁存储源');
-    configKey = result.key; configKdf = result.kdf; sources = result.sources;
+    configKey = result.key; configKdf = result.kdf; configRevision = result.revision || null; sources = result.sources;
     render();
   }
   function render() {
@@ -109,8 +119,10 @@
     ['secret', 'access-secret', 'bot'].forEach(id => { $('backup-' + id).value = ''; });
   }
   function edit(i) {
-    requireUnlocked(); editing = i;
+    requireUnlocked(); editing = i; editorEpoch++;
     const source = sources[i] || {};
+    editingSource = i >= 0 ? { ...source } : null;
+    editingRevision = configRevision;
     $('backup-type').value = source.type || 'webdav';
     $('backup-type').disabled = i >= 0;
     $('backup-shared').checked = i < 0 ? true : !!source.sharedSync;
@@ -164,14 +176,16 @@
     }
     if (epoch !== openEpoch) return;
     if (!result || !result.ok) throw new Error((result && result.error) || '请先启用并解锁主密码');
-    configKdf = result.kdf; configKey = result.key;
+    configKdf = result.kdf; configKey = result.key; configRevision = result.revision || null;
     sources = result.sources.map(item => ({ ...item, id: item.id || crypto.randomUUID(), type: item.type || 'webdav' }));
+    const autoVersion = autoRequest;
     const data = await api.storage.local.get(['backupAutoKey', 'backupLastStatus']);
-    $('backup-auto').checked = !!data.backupAutoKey;
+    if (epoch !== openEpoch) return;
+    if (autoVersion === autoRequest) $('backup-auto').checked = !!data.backupAutoKey;
     render(); status('存储源设置已通过主密码解锁' + (data.backupLastStatus ? '；上次备份：' + data.backupLastStatus.at + ' ' + data.backupLastStatus.text : ''));
   }
   $('backup-unlock').onclick = () => run(() => openSources(true));
-  function closeSources() { openEpoch++; sources = null; configKey = ''; configKdf = null; clearSecrets(); $('backup-editor').hidden = true; render(); }
+  function closeSources() { openEpoch++; editorEpoch++; editingSource = null; sources = null; configKey = ''; configKdf = null; configRevision = null; clearSecrets(); $('backup-editor').hidden = true; render(); }
   $('backup-lock').onclick = () => { closeSources(); status('存储源设置已关闭；自动备份开关不受影响'); };
   window.addEventListener('pwdmg-master-state-changed', event => {
     if (!event.detail.encrypted || event.detail.locked) { closeSources(); return; }
@@ -179,11 +193,12 @@
   });
   $('backup-add').onclick = () => run(async () => edit(-1));
   $('backup-type').onchange = updateType;
-  $('backup-cancel').onclick = () => { clearSecrets(); $('backup-editor').hidden = true; };
+  $('backup-cancel').onclick = () => { editorEpoch++; editingSource = null; clearSecrets(); $('backup-editor').hidden = true; };
   $('backup-save-source').onclick = () => run(async () => {
     requireUnlocked();
-    const previous = sources[editing] || {};
-    const source = { id: previous.id || crypto.randomUUID(), backupGeneration: previous.backupGeneration || 'master', type: $('backup-type').value, enabled: editing < 0 ? true : previous.enabled, sharedSync: $('backup-type').value !== 'telegram' && $('backup-shared').checked };
+    const epoch = openEpoch, editVersion = editorEpoch, startingRevision = editingRevision;
+    const previous = editingSource || {};
+    const source = { id: previous.id || crypto.randomUUID(), backupGeneration: previous.backupGeneration || 'master', type: $('backup-type').value, enabled: editingSource ? previous.enabled : true, sharedSync: $('backup-type').value !== 'telegram' && $('backup-shared').checked };
     for (const [field, key] of Object.entries(fields)) source[key] = $('backup-' + field).value.trim();
     if (source.type === 'r2' && !source.region) source.region = 'auto';
     const fileId = $('backup-file-id').value.trim();
@@ -210,24 +225,50 @@
         if (mainUrl === window.PwdmgWebdav.normalizeUrl(source.sharedSync ? P.backupUrl(source.url) : source.url)) throw new Error('备份地址不能与主密码库地址相同');
       }
     }
-    if (editing < 0) sources.push(source); else sources[editing] = source;
-    await saveSources(); clearSecrets(); $('backup-editor').hidden = true; status('存储源已加密保存' + (source.sharedSync ? '；点击「设为同步源」启用同步。' : ''));
+    if (epoch !== openEpoch || editVersion !== editorEpoch || !sources) throw new Error('编辑已关闭或切换，请重新操作');
+    if (startingRevision !== configRevision) throw new Error('存储源已变化，请重新打开编辑');
+    if (editingSource) {
+      const index = sources.findIndex(item => item.id === editingSource.id);
+      if (index < 0) throw new Error('存储源已被删除，请重新打开设置');
+      sources[index] = source;
+    } else sources.push(source);
+    await saveSources();
+    if (editVersion !== editorEpoch || epoch !== openEpoch) return;
+    editingSource = null; editorEpoch++; clearSecrets(); $('backup-editor').hidden = true; status('存储源已加密保存' + (source.sharedSync ? '；点击「设为同步源」启用同步。' : ''));
   });
   $('backup-auto').onchange = () => run(async () => {
-    if (!$('backup-auto').checked) { await api.storage.local.remove('backupAutoKey'); status('自动备份已关闭，本机派生密钥已清除'); return; }
-    try {
-      requireUnlocked();
+    const enabled = $('backup-auto').checked, request = ++autoRequest;
+    if (enabled) {
+      try { requireUnlocked(); }
+      catch (err) { $('backup-auto').checked = false; throw err; }
       if (!confirm('启用后会在本机保存可解密备份和存储源凭据的派生密钥。继续？')) { $('backup-auto').checked = false; return; }
-      await saveSources(); await api.storage.local.set({ backupAutoKey: configKey });
-      status('自动备份已开启；账号变化后会自动上传');
-    } catch (err) { $('backup-auto').checked = false; throw err; }
+    }
+    const result = await sendMessage({ type: 'backup:setAuto', enabled, key: enabled ? configKey : '' });
+    // A later toggle owns the visible state; responses may arrive out of order.
+    if (request !== autoRequest) return;
+    if (!result || !result.ok) {
+      const current = await api.storage.local.get('backupAutoKey');
+      if (request === autoRequest) $('backup-auto').checked = !!current.backupAutoKey;
+      throw new Error((result && result.error) || '无法更改自动备份');
+    }
+    status(enabled ? '自动备份已开启；账号变化后会自动上传' : '自动备份已关闭，本机派生密钥已清除');
   });
   $('backup-upload').onclick = () => run(async () => {
     requireUnlocked(); const result = await sendMessage({ type: 'backup:run', key: configKey });
     if (!result || !result.ok) throw new Error((result && (result.report || result.error)) || '备份失败：后台没有返回具体原因');
     await reloadSources(); status(result.report);
   });
-  $('backup-restore').onclick = () => run(async () => { requireUnlocked(); const index = $('backup-source').value; if (index === '' || !sources[Number(index)]) throw new Error('请选择存储源'); await reloadSources(); const result = await readBackup(sources[Number(index)]); await restore(result.text, result.fallback); });
+  $('backup-restore').onclick = () => run(async () => {
+    requireUnlocked();
+    const index = $('backup-source').value, selected = index === '' ? null : sources[Number(index)];
+    if (!selected || !selected.id) throw new Error('请选择存储源');
+    const id = selected.id;
+    await reloadSources();
+    const source = sources.find(item => item.id === id);
+    if (!source) throw new Error('所选存储源已被删除，请重新选择');
+    const result = await readBackup(source);
+    await restore(result.text, result.fallback);
+  });
   $('backup-merge').onclick = () => run(async () => {
     requireUnlocked(); await reloadSources();
     const scanSources = sources; if (!scanSources.length) throw new Error('没有存储源');
@@ -248,6 +289,6 @@
     status('已合并来源数据；' + reports.join('；') + (result.sync && result.sync.ok ? '；同步源 已同步' : '；同步源 未同步'));
   });
   $('backup-download').onclick = () => run(async () => { const text = await backupText(); const url = URL.createObjectURL(new Blob([text], { type: 'application/json' })); const a = document.createElement('a'); a.href = url; a.download = 'pwdmg-backup-' + new Date().toISOString().slice(0, 10) + '.json'; a.click(); setTimeout(() => URL.revokeObjectURL(url), 5000); status('加密备份已下载'); });
-  $('backup-file').onchange = e => run(async () => { const file = e.target.files[0]; e.target.value = ''; if (!file) return; if (file.size > 10 * 1024 * 1024) throw new Error('备份文件过大'); await restore(await file.text()); });
-  api.storage.local.get('backupAutoKey').then(data => { $('backup-auto').checked = !!data.backupAutoKey; }).catch(() => undefined);
+  $('backup-file').onchange = e => run(async () => { const file = e.target.files[0]; e.target.value = ''; if (!file) return; if (file.size > 10 * 1024 * 1024) throw new Error('备份文件过大'); const bytes = await file.arrayBuffer(); if (bytes.byteLength > 10 * 1024 * 1024) throw new Error('备份文件过大'); let text; try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch (_) { throw new Error('备份文件不是有效 UTF-8'); } await restore(text); });
+  api.storage.local.get('backupAutoKey').then(data => { if (autoRequest === 0) $('backup-auto').checked = !!data.backupAutoKey; }).catch(() => undefined);
 })();

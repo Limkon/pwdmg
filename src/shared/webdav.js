@@ -345,9 +345,11 @@
     });
     const read = async () => {
       if (!res.body || typeof res.body.getReader !== 'function') {
-        const text = await res.text();
-        if (new TextEncoder().encode(text).length > limit) throw new WebDavError('远端响应过大', { code: 'size' });
-        return text;
+        if (typeof res.arrayBuffer !== 'function') throw new WebDavError('无法安全读取远端字节', { code: 'read' });
+        const bytes = await res.arrayBuffer();
+        if (bytes.byteLength > limit) throw new WebDavError('远端响应过大', { code: 'size' });
+        try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+        catch (_) { throw new WebDavError('远端文件不是有效 UTF-8', { code: 'invalid-utf8' }); }
       }
       reader = res.body.getReader();
       const chunks = [];
@@ -365,7 +367,8 @@
       const bytes = new Uint8Array(size);
       let offset = 0;
       for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
-      return new TextDecoder().decode(bytes);
+      try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
+      catch (_) { throw new WebDavError('远端文件不是有效 UTF-8', { code: 'invalid-utf8' }); }
     };
     try { return await Promise.race([read(), timeout]); }
     finally { clearTimeout(timer); }

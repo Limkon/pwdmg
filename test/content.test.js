@@ -110,7 +110,7 @@ function createPage(t, html, options) {
               entry: { id: 'captured-1', host: 'example.com', username: message.username },
             };
           case 'credential:pending':
-            return { ok: true, pending: opts.pendingChange || null };
+            return typeof opts.pendingChange === 'function' ? opts.pendingChange() : { ok: true, pending: opts.pendingChange || null };
           case 'credential:resolvePending':
             calls.resolve.push(message);
             if (typeof opts.resolveResponse === 'function') return opts.resolveResponse(message);
@@ -381,7 +381,7 @@ function toastOf(window) {
   return root ? root.querySelector('.toast') : null;
 }
 
-test('密码变化时提示更新，确认后才带上 force 保存', { skip }, async (t) => {
+test('密码变化时提示更新，确认后由后台处理', { skip }, async (t) => {
   const page = createPage(
     t,
     '<form id="login"><input name="username" type="text"><input name="password" type="password"><button type="submit">登录</button></form>',
@@ -415,7 +415,7 @@ test('密码变化时提示更新，确认后才带上 force 保存', { skip }, 
   window.document.getElementById('login').dispatchEvent(new window.Event('submit', { bubbles: true }));
 
   await until(() => calls.capture.length === 1, '首次捕获');
-  assert.equal(calls.capture[0].force, false, '默认先询问，不直接覆盖');
+  assert.equal(calls.capture[0].force, undefined, '由后台根据当前设置决定是否询问');
 
   await until(() => askOf(window) && askOf(window).hidden === false, '弹出更新确认');
   assert.match(askOf(window).textContent, /更新/);
@@ -485,7 +485,7 @@ test('修改密码表单：以 updateOnly 提交新密码', { skip }, async (t) 
   await until(() => calls.capture.length === 1, '捕获改密提交');
   assert.equal(calls.capture[0].updateOnly, true, '不应新建随机条目');
   assert.equal(calls.capture[0].password, 'fresh-password');
-  assert.equal(calls.capture[0].force, false);
+  assert.equal(calls.capture[0].force, undefined);
   // 没有已存账号 -> 不提示更新
   assert.ok(!askOf(window) || askOf(window).hidden);
   page.dom.window.close();
@@ -1003,4 +1003,78 @@ test('共享电脑模式下可以自动展开面板，锁定状态不暴露账�
   assert.equal(locked.window.document.querySelector('input[name="username"]').value, '');
   assert.equal(locked.window.document.querySelector('input[name="password"]').value, '');
   assert.ok(!panelOf(locked.window) || panelOf(locked.window).hidden);
+});
+
+test('自动填充延迟期间用户输入的账号和密码不会被覆盖', { skip }, async (t) => {
+  for (const field of ['username', 'password']) {
+    const page = createPage(t, '<form><input name="username"><input name="password" type="password"></form>', {
+      getState: stateResponse({ settings: { ...DEFAULT_SETTINGS, autoFillSingle: true } }),
+    });
+    await until(() => keyButtonOf(page.window), '等待自动填充准备');
+    const input = page.window.document.querySelector('input[name="' + field + '"]');
+    input.value = 'typed';
+    await wait(250);
+    assert.equal(input.value, 'typed');
+    const other = page.window.document.querySelector('input[name="' + (field === 'username' ? 'password' : 'username') + '"]');
+    assert.equal(other.value, '');
+    page.dom.window.close();
+  }
+});
+
+test('页面合成提交、点击或回车不能触发自动保存', { skip }, async (t) => {
+  const page = createPage(t, '<form><input name="username"><input name="password" type="password"><button type="submit">Sign in</button></form>', { realTrust: true, getState: stateResponse({ entries: [] }) });
+  const { window, calls } = page;
+  await until(() => calls.state > 0, '加载状态');
+  window.document.querySelector('[name=username]').value = 'alice';
+  window.document.querySelector('[name=password]').value = 'attacker-value';
+  window.document.querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true }));
+  window.document.querySelector('button').addEventListener('click', event => event.preventDefault());
+  window.document.querySelector('button').dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+  window.document.querySelector('[name=password]').dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  await wait(150);
+  assert.equal(calls.capture.length, 0);
+});
+
+test('待确认密码响应晚于锁定时不会重新显示确认卡片', { skip }, async (t) => {
+  let locked = false, release, started;
+  const paused = new Promise(resolve => { started = resolve; });
+  const pending = new Promise(resolve => { release = resolve; });
+  const page = createPage(t, '<form><input name="username"><input name="password" type="password"></form>', {
+    getState: () => stateResponse({ locked, entries: locked ? [] : stateResponse().entries }),
+    pendingChange: () => { started(); return pending; },
+  });
+  await paused;
+  locked = true;
+  await page.deliver({ type: 'content:rescan' });
+  release({ ok: true, pending: { host: 'example.com', username: 'alice', password: 'new', url: 'https://example.com/' } });
+  await wait(100);
+  assert.ok(!askOf(page.window) || askOf(page.window).hidden);
+});
+
+test('稍后启用密码变化确认时会检查尚未处理的变更', { skip }, async (t) => {
+  let enabled = false, checks = 0;
+  const page = createPage(t, '<form><input name="username"><input name="password" type="password"></form>', {
+    getState: () => stateResponse({ settings: { ...DEFAULT_SETTINGS, confirmPasswordChange: enabled } }),
+    pendingChange: () => { checks++; return { ok: true, pending: { host: 'example.com', username: 'alice', password: 'new', url: 'https://example.com/' }, pendingToken: 'token' }; },
+  });
+  await until(() => page.calls.state > 0, '加载设置');
+  await wait(30); assert.equal(checks, 0);
+  enabled = true;
+  await page.deliver({ type: 'content:rescan' });
+  await until(() => askOf(page.window) && !askOf(page.window).hidden, '显示待确认的变更');
+  assert.equal(checks, 1);
+});
+
+test('后台要求确认时即使页面缓存是关闭状态也展示确认', { skip }, async t => {
+  const page = createPage(t, '<form id="login"><input name="username"><input type="password" name="password"><button type="submit">登录</button></form>', {
+    getState: stateResponse({ entries: [], settings: { ...DEFAULT_SETTINGS, confirmPasswordChange: false } }),
+    captureResponse: { ok: true, saved: false, reason: 'password-changed', pendingToken: 'token', entry: { id: 'e1', host: 'example.com', username: 'alice' } },
+  });
+  const { window, calls } = page;
+  await until(() => calls.state >= 1, '初始状态加载');
+  window.document.querySelector('input[name="username"]').value = 'alice';
+  window.document.querySelector('input[name="password"]').value = 'new-password';
+  window.document.getElementById('login').dispatchEvent(new window.Event('submit', { bubbles: true }));
+  await until(() => askOf(window) && !askOf(window).hidden, '后台要求确认');
+  page.dom.window.close();
 });

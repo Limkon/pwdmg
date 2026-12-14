@@ -33,6 +33,18 @@
     return { version: VERSION, updatedAt: U.nowIso(), entries: [], tombstones: {} };
   }
 
+  // A local write must sort after the record or tombstone it replaces even
+  // when both operations happen in one millisecond or clocks have drifted.
+  function nextTimestamp(...previous) {
+    let time = Date.now();
+    for (const value of previous) {
+      const ms = U.toMs(value);
+      if (ms >= time) time = ms + 1;
+    }
+    if (!Number.isFinite(time) || time > 8640000000000000) throw new Error('记录时间超出范围，请检查设备时钟及密码库数据');
+    return new Date(time).toISOString();
+  }
+
   function sanitizeEntry(raw) {
     if (!raw || typeof raw !== 'object') return null;
     const url = String(raw.url == null ? '' : raw.url);
@@ -125,7 +137,7 @@
       const keep = U.toMs(entry.updatedAt) >= U.toMs(prev.updatedAt) ? entry : prev;
       const drop = keep === entry ? prev : entry;
       keep.useCount = Math.max(keep.useCount, drop.useCount);
-      tombstones[drop.id] = U.nowIso();
+      tombstones[drop.id] = nextTimestamp(drop.updatedAt, tombstones[drop.id]);
       deduped.set(key, keep);
     }
 
@@ -139,7 +151,7 @@
   }
 
   /** 解析远端 / 导入的 JSON 文本，失败时抛出带中文说明的错误 */
-  function parse(text) {
+  function parse(text, strict) {
     const raw = String(text == null ? '' : text).trim();
     if (!raw) return empty();
     let data;
@@ -151,7 +163,46 @@
     if (Array.isArray(data)) data = { entries: data };
     if (!data || typeof data !== 'object') throw new Error('密码库格式不正确（不是对象）');
     if (!Array.isArray(data.entries)) throw new Error('密码库格式不正确（缺少 entries 数组）');
+    if (strict) {
+      if (data.version !== undefined && (!Number.isSafeInteger(data.version) || data.version > VERSION || data.version < 1)) throw new Error('密码库版本不受支持，已停止操作');
+      if (data.entries.some(entry => !entry || typeof entry !== 'object' || Array.isArray(entry) || !sanitizeEntry(entry))) {
+        throw new Error('密码库包含无效账号，已停止操作以避免丢失数据');
+      }
+      if (data.tombstones !== undefined) {
+        if (!data.tombstones || typeof data.tombstones !== 'object' || Array.isArray(data.tombstones) ||
+            Object.entries(data.tombstones).some(([id, value]) => !id || id === '__proto__' || !U.toMs(value) || Math.abs(U.toMs(value)) > 8640000000000000)) {
+          throw new Error('密码库包含无效删除标记，已停止操作以避免丢失数据');
+        }
+      }
+      if (data.entries.some(entry => entry.id === '__proto__')) throw new Error('密码库包含不受支持的账号标识，已停止操作');
+      const ids = new Map();
+      for (const entry of data.entries) {
+        // Do not stringify damaged objects, numbers or null into a different
+        // credential while importing or accepting a remote snapshot.
+        for (const field of ['host', 'origin', 'url', 'username', 'password', 'title', 'notes']) {
+          if (entry[field] !== undefined && typeof entry[field] !== 'string') throw new Error('密码库包含无效账号字段，已停止操作以避免丢失数据');
+        }
+        if (entry.useCount !== undefined && (!Number.isSafeInteger(entry.useCount) || entry.useCount < 0)) throw new Error('密码库包含无效账号使用次数，已停止操作');
+        if (entry.lastUsedAt !== undefined && entry.lastUsedAt !== null && (!U.toMs(entry.lastUsedAt) || Math.abs(U.toMs(entry.lastUsedAt)) > 8640000000000000)) throw new Error('密码库包含无效账号时间，已停止操作');
+        if (entry.id !== undefined && (typeof entry.id !== 'string' || !entry.id)) throw new Error('密码库包含无效账号标识，已停止操作');
+        for (const field of ['createdAt', 'updatedAt']) {
+          if (entry[field] !== undefined && (!U.toMs(entry[field]) || Math.abs(U.toMs(entry[field])) > 8640000000000000)) throw new Error('密码库包含无效账号时间，已停止操作');
+        }
+        if (entry.id) {
+          const representation = JSON.stringify(entry);
+          if (ids.has(entry.id) && ids.get(entry.id) !== representation) throw new Error('密码库包含冲突的重复账号标识，已停止操作');
+          ids.set(entry.id, representation);
+        }
+      }
+    }
     return normalize(data);
+  }
+
+  // Empty content is useful as an in-memory default, but is never a valid
+  // persisted vault or backup. Reject it at all external data boundaries.
+  function parseStrict(text) {
+    if (typeof text !== 'string' || !text.trim()) throw new Error('密码库内容为空，已停止操作');
+    return parse(text, true);
   }
 
   /** 序列化为稳定的 JSON 文本（便于比较差异） */
@@ -212,20 +263,19 @@
     const username = String((input && input.username) || '').trim();
     const password = String((input && input.password) || '');
     if (!password) throw new Error('密码为空');
-    const now = U.nowIso();
-
     const opts = options || {};
     const existing = opts.exact
       ? findExact(base, host, username)
       : lookup(base, { url, host, username }, opts);
 
     const entries = base.entries.slice();
+    const now = nextTimestamp(existing && existing.updatedAt);
     if (existing) {
       const idx = entries.findIndex((e) => e.id === existing.id);
       if (existing.password === password) {
         return { vault: base, entry: existing, action: 'unchanged' };
       }
-      const notes = String((input && input.notes) || '').trim();
+      const notes = String(input && input.notes != null ? input.notes : '');
       const updated = Object.assign({}, existing, {
         host,
         origin: U.originOf(url) || existing.origin,
@@ -251,7 +301,7 @@
       username,
       password,
       title: (input && input.title) || U.prettyHost(host),
-      notes: String((input && input.notes) || '').trim(),
+      notes: String(input && input.notes != null ? input.notes : ''),
       createdAt: now,
       updatedAt: now,
     });
@@ -341,14 +391,14 @@
           stats.conflicts += 1;
           continue;
         }
-        const notes = String((input && input.notes) || '').trim();
+        const notes = String(input && input.notes != null ? input.notes : '');
         const updatedEntry = Object.assign({}, existing, {
           host,
           origin: U.originOf(url) || existing.origin,
           url: url || existing.url,
           password,
           notes: existing.notes || notes,
-          updatedAt: stamp(),
+          updatedAt: nextTimestamp(existing.updatedAt, stamp()),
         });
         entries[idx] = updatedEntry;
         index.delete(key);
@@ -366,7 +416,7 @@
         username,
         password,
         title: (input && input.title) || U.prettyHost(host),
-        notes: String((input && input.notes) || '').trim(),
+        notes: String(input && input.notes != null ? input.notes : ''),
         createdAt: now,
         updatedAt: now,
       });
@@ -392,10 +442,15 @@
   /** 保存来自设置页 / 弹窗的完整条目（含编辑），不修改入参 */
   function put(vault, raw) {
     const base = normalize(vault);
-    const clean = sanitizeEntry(raw);
-    if (!clean) throw new Error('条目缺少网站地址');
-    const now = U.nowIso();
     const entries = base.entries.slice();
+    const existing = raw && typeof raw.id === 'string' ? entries.find(e => e.id === raw.id) : null;
+    const input = Object.assign({}, existing || {}, raw || {});
+    // An edited URL must update its security origin; preserving the old origin
+    // could make an HTTPS credential eligible for a cleartext HTTP page.
+    if (existing && input.url !== existing.url) input.origin = U.originOf(input.url) || input.origin;
+    const clean = sanitizeEntry(input);
+    if (!clean) throw new Error('条目缺少网站地址');
+    const now = nextTimestamp(existing && existing.updatedAt, base.tombstones[clean.id]);
     const idx = entries.findIndex((e) => e.id === clean.id);
     const tombstones = Object.assign({}, base.tombstones);
     delete tombstones[clean.id];
@@ -420,7 +475,8 @@
   /** 删除条目（写入墓碑，避免被其他设备同步回来） */
   function remove(vault, id) {
     const base = normalize(vault);
-    const now = U.nowIso();
+    const existing = base.entries.find(e => e.id === id);
+    const now = nextTimestamp(existing && existing.updatedAt, base.tombstones[id]);
     const entries = base.entries.filter((e) => e.id !== id);
     const tombstones = Object.assign({}, base.tombstones, { [id]: now });
     return { version: VERSION, updatedAt: now, entries, tombstones };
@@ -444,8 +500,28 @@
     const host = U.hostOf(url);
     if (!host) return [];
     const base = normalize(vault);
+    const page = U.tryParseUrl(url);
+    if (!page || (page.protocol !== 'http:' && page.protocol !== 'https:')) return [];
     return base.entries
-      .filter((e) => U.hostMatches(e.host, host, options && options.allowSubdomains))
+      .filter((e) => {
+        if (!U.hostMatches(e.host, host, options && options.allowSubdomains)) return false;
+        // Never disclose an HTTPS credential to a cleartext page with the same
+        // hostname. HTTP credentials may still be used on upgraded HTTPS sites.
+        // Imported or damaged records may contain inconsistent origin and URL
+        // fields. Either HTTPS value must prevent disclosure on HTTP.
+        const origin = U.tryParseUrl(e.origin);
+        const url = U.tryParseUrl(e.url);
+        if ((e.origin && (!origin || !['http:', 'https:'].includes(origin.protocol))) ||
+            (e.url && (!url || !['http:', 'https:'].includes(url.protocol)))) return false;
+        // Treat all saved host-bearing fields as authorization constraints.
+        // A damaged or inconsistent host must not redirect another site's
+        // credential to a page merely because one field matches it.
+        for (const saved of [origin, url]) {
+          if (saved && (saved.protocol === 'http:' || saved.protocol === 'https:') &&
+              !U.hostMatches(saved.hostname, host, options && options.allowSubdomains)) return false;
+        }
+        return page.protocol !== 'http:' || ![origin, url].some(saved => saved && saved.protocol === 'https:');
+      })
       .sort((a, b) => {
         const aExact = U.stripWww(a.host) === U.stripWww(host) ? 1 : 0;
         const bExact = U.stripWww(b.host) === U.stripWww(host) ? 1 : 0;
@@ -512,6 +588,7 @@
     empty,
     normalize,
     parse,
+    parseStrict,
     serialize,
     upsert,
     upsertMany,

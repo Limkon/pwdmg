@@ -409,3 +409,41 @@ test('远端改密且本地有未同步内容时保留本地密文，仍可用�
   const exported = await fresh.send({ type: 'vault:export' }); assert.equal(exported.ok, true); assert.match(exported.text, /alice/);
   assert.equal(fresh.store.get('vaultCache').dirty, true);
 });
+
+test('主同步优先轮换具有强 ETag 的较旧槽位，不覆盖最新有效版本', async () => {
+  const old = global.fetch, dav = server();
+  const source = { name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' };
+  const paths = P.rotationUrls(source), sync = M.create(source, P, C, V);
+  const plain = V.serialize(V.empty());
+  for (let i = 0; i < 3; i++) dav.seed(paths.slots[i], await C.encodeSyncSlot(plain, i + 1, { encrypted: false }));
+  global.fetch = async (url, options) => {
+    const response = await dav.fetch(url, options);
+    if (options.method === 'GET' && url === paths.slots[0]) {
+      const headers = new Headers(response.headers); headers.set('etag', 'W/"weak"');
+      return new Response(await response.text(), { status: response.status, headers });
+    }
+    return response;
+  };
+  try {
+    const before = await sync.read();
+    await sync.write(before.text, plain, { encrypted: false }, null);
+    assert.equal((await C.decodeSyncSlot(dav.files.get(paths.slots[0]).text)).sequence, 1);
+    assert.equal((await C.decodeSyncSlot(dav.files.get(paths.slots[1]).text)).sequence, 4);
+    assert.equal((await C.decodeSyncSlot(dav.files.get(paths.slots[2]).text)).sequence, 3);
+  } finally { global.fetch = old; }
+});
+
+test('认证成功但密码库正文为空的历史槽不作为有效版本', async () => {
+  const old = global.fetch, dav = server(); global.fetch = dav.fetch;
+  const source = { name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' };
+  const paths = P.rotationUrls(source), sync = M.create(source, P, C, V);
+  const valid = V.serialize(V.put(V.empty(), { url: 'https://example.com', username: 'a', password: 'safe' }).vault);
+  dav.seed(paths.slots[0], await C.encodeSyncSlot(valid, 1, { encrypted: false }));
+  dav.seed(paths.slots[1], await C.encodeSyncSlot('', 2, { encrypted: false }));
+  try {
+    const result = await sync.read();
+    assert.equal(result.vault.entries[0].password, 'safe');
+    assert.equal(result.fallback, true);
+    await assert.rejects(sync.write(result.text, valid, { encrypted: false }, null), /无法验证/);
+  } finally { global.fetch = old; }
+});

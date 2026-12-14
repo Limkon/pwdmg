@@ -10,7 +10,7 @@
   function create(source, providers, crypto, vault) {
     const verify = key => async text => {
       const result = await crypto.decodeSyncSlot(text, key);
-      vault.parse(result.vault);
+      vault.parseStrict(result.vault);
       return result;
     };
     function newerUnknown(rows, valid) {
@@ -57,7 +57,7 @@
         }
         const envelope = top.hint.encrypted ? top.hint.envelope : null;
         if (top.locked) return { exists: true, text: top.row.text, etag: top.row.text, encrypted: true, envelope, locked: true, vault: null, fallback: invalid.length > 0 };
-        return { exists: true, text: top.row.text, etag: top.row.text, encrypted: top.decoded.encrypted, envelope, locked: false, vault: vault.parse(top.decoded.vault), key: top.key, fallback: invalid.length > 0 };
+        return { exists: true, text: top.row.text, etag: top.row.text, encrypted: top.decoded.encrypted, envelope, locked: false, vault: vault.parseStrict(top.decoded.vault), key: top.key, fallback: invalid.length > 0 };
       }
       if (scan.rows.some(x => x.exists)) {
         const err = new Error('同步历史无法验证，可能密码错误或文件损坏；已保留所有文件'); err.code = 'bad-key'; throw err;
@@ -70,9 +70,9 @@
       if (envelope) {
         const candidateKey = password ? await crypto.deriveKey(password, envelope.kdf) : key;
         if (!candidateKey) return { exists: true, text, etag: text, encrypted: true, envelope, locked: true, vault: null, legacy: true };
-        return { exists: true, text, etag: text, encrypted: true, envelope, locked: false, vault: vault.parse(await crypto.decryptText(envelope, candidateKey)), key: candidateKey, legacy: true };
+        return { exists: true, text, etag: text, encrypted: true, envelope, locked: false, vault: vault.parseStrict(await crypto.decryptText(envelope, candidateKey)), key: candidateKey, legacy: true };
       }
-      return { exists: true, text, etag: text, encrypted: false, envelope: null, locked: false, vault: vault.parse(text), legacy: true };
+      return { exists: true, text, etag: text, encrypted: false, envelope: null, locked: false, vault: vault.parseStrict(text), legacy: true };
     }
     async function readForForce(key) {
       const scan = await providers.readSyncRows(source);
@@ -96,6 +96,7 @@
         return crypto.encodeSyncSlot(vaultText, seq, mode, retired);
       }, {
         expectedText: expectedText || null,
+        allowUnsafeFallback: true,
         verifyNew: verify(mode.encrypted ? mode.key : null),
         checkRows: newerUnknown,
         async canReplace(row, valid) {

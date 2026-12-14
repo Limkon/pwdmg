@@ -25,6 +25,7 @@ function createFakeBrowserApi() {
   const api = {
     runtime: {
       id: 'pwdmg-test-extension',
+      getURL: path => 'chrome-extension://pwdmg-test-extension/' + path,
       lastError: null,
       getManifest: () => ({ version: '1.0.0' }),
       onMessage: { addListener: (fn) => listeners.message.push(fn) },

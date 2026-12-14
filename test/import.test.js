@@ -178,7 +178,7 @@ test('密码变化：待确认状态存在会话里，确认后才真正更新',
   const other = await fake.send({ type: 'credential:pending', host: 'other.example' });
   assert.equal(other.pending, null);
 
-  const resolved = await fake.send({ type: 'credential:resolvePending', accept: true });
+  const resolved = await fake.send({ type: 'credential:resolvePending', accept: true, pendingToken: pending.pendingToken });
   assert.equal(resolved.ok, true);
   assert.equal(resolved.accepted, true);
   assert.equal(resolved.saved, true);
@@ -193,9 +193,9 @@ test('密码变化：待确认状态存在会话里，确认后才真正更新',
 test('密码变化：拒绝后清空待确认，且不会改动密码', async (t) => {
   const { fake } = await setup(t);
   await capture(fake, 'alice', 'old-pw');
-  await capture(fake, 'alice', 'other-pw');
+  const change = await capture(fake, 'alice', 'other-pw');
 
-  const res = await fake.send({ type: 'credential:resolvePending', accept: false });
+  const res = await fake.send({ type: 'credential:resolvePending', accept: false, pendingToken: change.pendingToken });
   assert.equal(res.ok, true);
   assert.equal(res.accepted, false);
 

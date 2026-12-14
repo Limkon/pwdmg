@@ -4,9 +4,7 @@
  *
  * 用法：
  *   npm run release                      用当前版本号打包（不改文件、不碰 git）
- *   npm run release -- 1.2.0             改版本号 → 校验 → 测试 → 打包
- *   npm run release -- --bump patch      按语义化版本递增（patch / minor / major）
- *   npm run release -- 1.2.0 --tag       同上，并提交 + 打 git tag（推送后触发 GitHub Actions 发版）
+ *   npm run release -- --tag             校验测试后提交版本文件并打现有版本 tag（tag 不得已存在）
  *   npm run release -- --pack-only       只打包（CI 用：不改版本、不碰 git）
  *   npm run release -- --skip-test       跳过测试（不推荐）
  *   npm run release -- --allow-dirty     允许工作区有未提交的改动
@@ -23,7 +21,7 @@ import { execFileSync } from 'node:child_process';
 import {
   ROOT,
   assertConsistent,
-  bumpVersion,
+  FIXED_VERSION,
   isValidVersion,
   readVersions,
   writeVersions,
@@ -136,13 +134,13 @@ function main() {
   const current = readVersions();
   let target = current.package;
 
-  if (options.version && options.bump) throw new Error('版本号和 --bump 只能二选一');
+  if (options.bump) throw new Error('版本固定为 ' + FIXED_VERSION + '，不允许递增');
   if (options.version) {
-    if (!isValidVersion(options.version)) throw new Error(`版本号格式不对：${options.version}（应形如 1.2.0）`);
-    target = options.version.trim();
-  } else if (options.bump) {
-    target = bumpVersion(current.package, options.bump);
+    if (!isValidVersion(options.version) || options.version.trim() !== FIXED_VERSION) throw new Error('版本固定为 ' + FIXED_VERSION + '，不允许改为其他版本');
+    target = FIXED_VERSION;
   }
+  if (options.packOnly && options.tag) throw new Error('--pack-only 不能与 --tag 一起使用');
+  if (options.tag && options.skipTest) throw new Error('打 tag 不允许跳过测试');
 
   if (options.packOnly) {
     if (options.version || options.bump) throw new Error('--pack-only 不能和版本号参数一起用');
@@ -159,6 +157,9 @@ function main() {
   // Never include unrelated staged changes in a release commit, even with --allow-dirty.
   if (options.tag && git(['diff', '--cached', '--name-only']).trim()) {
     throw new Error('暂存区不是空的，请先处理已暂存的改动再打 tag');
+  }
+  if (options.tag && git(['status', '--porcelain', '--', 'package.json', 'package-lock.json', 'manifests/manifest.chrome.json', 'manifests/manifest.firefox.json']).trim()) {
+    throw new Error('版本文件含未提交改动，无法保证只提交版本号；请先处理后再打 tag');
   }
   if (options.tag && git(['tag', '--list', 'v' + target]).trim()) {
     throw new Error('tag v' + target + ' 已存在，不会自动删除或替换');

@@ -20,6 +20,7 @@
     encrypted: false,
     locked: false,
     editingId: null,
+    editingUpdatedAt: null,
     lastStatus: '',
     statusTimer: null,
   };
@@ -88,8 +89,12 @@
 
   /* ------------------------------ 数据加载 ------------------------------ */
 
+  let loadEpoch = 0;
   async function load() {
-    state.tab = await getActiveTab();
+    const epoch = ++loadEpoch;
+    const tab = await getActiveTab();
+    if (epoch !== loadEpoch) return;
+    state.tab = tab;
     state.url = (state.tab && state.tab.url) || '';
     state.host = U.hostOf(state.url);
     const isWeb = U.isWebUrl(state.url);
@@ -98,6 +103,7 @@
     el('site-sub').textContent = isWeb ? (state.tab && state.tab.title ? state.tab.title : '') : '浏览器内置页面无法自动填充';
 
     const res = await sendMessage({ type: 'vault:list' });
+    if (epoch !== loadEpoch) return;
     if (!res || !res.ok) {
       setPersistentStatus('后台未响应，请重新加载扩展', true);
       return;
@@ -316,13 +322,13 @@
     }
     btn.dataset.confirm = '';
     btn.textContent = '删除';
-    deleteEntry(entry.id);
+    deleteEntry(entry);
   }
 
   /* ------------------------------ 操作 ------------------------------ */
 
-  async function deleteEntry(id) {
-    const res = await sendMessage({ type: 'vault:deleteEntry', id });
+  async function deleteEntry(entry) {
+    const res = await sendMessage({ type: 'vault:deleteEntry', id: entry.id, expectedUpdatedAt: entry.updatedAt });
     if (res && res.ok) {
       await load();
       setStatus('已删除', { transient: true });
@@ -380,6 +386,7 @@
 
   function resetForm() {
     state.editingId = null;
+    state.editingUpdatedAt = null;
     el('f-url').value = U.isWebUrl(state.url) ? state.url.replace(/[?#].*$/, '') : '';
     el('f-username').value = '';
     el('f-password').value = '';
@@ -396,6 +403,7 @@
 
   function openEdit(entry) {
     state.editingId = entry.id;
+    state.editingUpdatedAt = entry.updatedAt;
     el('f-url').value = entry.url || 'https://' + entry.host;
     el('f-username').value = entry.username || '';
     el('f-password').value = entry.password || '';
@@ -410,6 +418,7 @@
     el('add-form').hidden = true;
     el('add-toggle').hidden = false;
     state.editingId = null;
+    state.editingUpdatedAt = null;
   }
 
   async function saveForm(ev) {
@@ -441,7 +450,7 @@
       password,
       title: U.prettyHost(host),
     };
-    const res = await sendMessage({ type: 'vault:saveEntry', entry });
+    const res = await sendMessage({ type: 'vault:saveEntry', entry, expectedUpdatedAt: state.editingUpdatedAt });
     if (!res || !res.ok) {
       errorEl.textContent = (res && res.error) || '保存失败';
       errorEl.hidden = false;
@@ -537,6 +546,24 @@
   el('add-toggle').addEventListener('click', openAdd);
   el('add-cancel').addEventListener('click', closeForm);
   el('add-form').addEventListener('submit', saveForm);
+
+  if (api.runtime.onMessage && typeof api.runtime.onMessage.addListener === 'function') {
+    api.runtime.onMessage.addListener(message => {
+      if (!message || message.type !== 'vault:locked') return;
+      ++loadEpoch;
+      state.locked = true;
+      state.encrypted = true;
+      state.entries = [];
+      state.editingId = null;
+      state.editingUpdatedAt = null;
+      el('f-password').value = '';
+      el('unlock-password').value = '';
+      el('add-form').hidden = true;
+      renderEncryption({ encrypted: true, locked: true });
+      renderEntries();
+      setPersistentStatus('已加密 · 未解锁', false);
+    });
+  }
 
   load().catch((err) => {
     setPersistentStatus('加载失败：' + (err && err.message ? err.message : err), true);

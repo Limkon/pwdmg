@@ -130,14 +130,28 @@
     };
   }
 
-  const saveBehavior = async () => {
-    const patch = collectBehavior();
+  const saveBehavior = async (event) => {
+    const all = collectBehavior();
+    const keys = {
+      'opt-autosave': 'autoSave', 'opt-autoprompt': 'autoPrompt', 'opt-autoopen': 'autoOpenPanel',
+      'opt-autofill': 'autoFillSingle', 'opt-confirm-change': 'confirmPasswordChange',
+      'opt-subdomains': 'allowSubdomains', 'opt-interval': 'syncIntervalMin', 'opt-noifmatch': 'noIfMatch',
+      'opt-rotation-consent': 'webdavRotationConsent', 'opt-shared': 'sharedMode', 'opt-autolock': 'autoLockMinutes',
+    };
+    const key = event && event.target && keys[event.target.id];
+    const patch = key ? { [key]: all[key] } : all;
     // 实时更新本地 UI 的禁用态，手感更直观
     updateSharedUi(Object.assign({}, state.settings || {}, patch));
-    state.settings = await Store.saveSettings(patch);
+    const saved = await sendMessage({ type: 'settings:saveBehavior', patch });
+    if (!saved || !saved.ok || !saved.settings) {
+      setResult(el('behavior-hint'), (saved && saved.error) || '设置保存失败', 'error');
+      state.settings = await Store.getSettings();
+      fillBehavior(state.settings);
+      return;
+    }
+    state.settings = saved.settings;
     // 显示保存后的设置与互斥状态
     fillBehavior(state.settings);
-    await sendMessage({ type: 'settings:changed' });
     const hint = el('behavior-hint');
     hint.textContent = '已保存 · ' + new Date().toLocaleTimeString();
     // 刷新“本机记住”一行的真实状态（共享模式下已强制关闭）
@@ -387,9 +401,11 @@
     }
     let text;
     try {
-      text = await file.text();
+      const bytes = await file.arrayBuffer();
+      if (bytes.byteLength > 32 * 1024 * 1024) throw new Error('文件超过 32 MB');
+      text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     } catch (err) {
-      setResult(el('sync-status'), '读取文件失败', 'error');
+      setResult(el('sync-status'), '读取文件失败：请确认文件未损坏且为 UTF-8 编码', 'error');
       return;
     }
     if (looksLikeCsv(file, text)) return importCsv(text, file.name);
@@ -540,7 +556,7 @@
     );
     if (!ok) return;
     setResult(el('sync-status'), '正在恢复快照…');
-    const res = await sendMessage({ type: 'vault:restoreHistory', at: item.at });
+    const res = await sendMessage({ type: 'vault:restoreHistory', id: item.id || '', at: item.at });
     if (res && res.ok) {
       const syncNote = res.sync ? (res.sync.ok ? ' · 已同步' : ' · 待同步') : '';
       setResult(el('sync-status'), '已恢复到 ' + res.entries + ' 个账号' + syncNote, 'ok');
@@ -666,11 +682,11 @@
       }, 3000);
       return;
     }
-    deleteEntry(entry.id);
+    deleteEntry(entry);
   }
 
-  async function deleteEntry(id) {
-    const res = await sendMessage({ type: 'vault:deleteEntry', id });
+  async function deleteEntry(entry) {
+    const res = await sendMessage({ type: 'vault:deleteEntry', id: entry.id, expectedUpdatedAt: entry.updatedAt });
     if (res && res.ok) {
       setResult(el('sync-status'), '已删除', 'ok');
       await refreshVault({ keepStatus: true });
@@ -732,7 +748,7 @@
         username: userInput.value.trim(),
         password: passInput.value,
       });
-      const res = await sendMessage({ type: 'vault:saveEntry', entry: payload });
+      const res = await sendMessage({ type: 'vault:saveEntry', entry: payload, expectedUpdatedAt: entry.updatedAt });
       if (res && res.ok) {
         setResult(el('sync-status'), '已保存修改', 'ok');
         await refreshVault({ keepStatus: true });
@@ -749,15 +765,20 @@
 
   /* ------------------------------ 加载 ------------------------------ */
 
+  let vaultEpoch = 0;
   async function refreshVault(options) {
+    const epoch = ++vaultEpoch;
     const res = await sendMessage({ type: 'vault:list' });
+    if (epoch !== vaultEpoch) return;
     if (!res || !res.ok) {
       setResult(el('sync-status'), '后台未响应，请重新加载扩展', 'error');
       return;
     }
     // 后台返回的 settings 包含最新的共享电脑模式状态，同步到本地以驱动 UI 禁用态
     if (res.settings) {
-      state.settings = res.settings;
+      // vault:list intentionally returns only non-sensitive settings. Keep the
+      // full settings loaded by this page (notably the WebDAV consent URL).
+      state.settings = Object.assign({}, state.settings || {}, res.settings);
       updateSharedUi(state.settings);
       // 同时校正“本机记住”勾选框的禁用态
       const rChk = el('enc-remember-chk');
@@ -768,6 +789,7 @@
       }
     } else if (res.sharedMode !== undefined) {
       if (!state.settings) state.settings = await Store.getSettings();
+      if (epoch !== vaultEpoch) return;
       state.settings.sharedMode = !!res.sharedMode;
       if (res.autoLockMinutes) state.settings.autoLockMinutes = res.autoLockMinutes;
       updateSharedUi(state.settings);
@@ -938,6 +960,21 @@
   }, 120);
   el('search').addEventListener('input', onSearch);
 
+  const runtime = window.PwdmgApi.api && window.PwdmgApi.api.runtime;
+  if (runtime && runtime.onMessage && typeof runtime.onMessage.addListener === 'function') {
+    runtime.onMessage.addListener(message => {
+      if (!message || message.type !== 'vault:locked') return;
+      ++vaultEpoch;
+      state.vault = Vault.empty();
+      state.encryption = { encrypted: true, locked: true };
+      document.querySelectorAll('input[type="password"]').forEach(input => { input.value = ''; });
+      renderEncryption(state.encryption);
+      renderVault();
+      el('vault-meta').textContent = '密码库已锁定';
+      setResult(el('sync-status'), '密码库已锁定', 'error');
+      window.dispatchEvent(new CustomEvent('pwdmg-master-state-changed', { detail: { encrypted: true, locked: true } }));
+    });
+  }
   window.addEventListener('pwdmg-backup-restored', () => refreshAll().catch(() => undefined));
 
   init().catch((err) => {

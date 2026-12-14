@@ -129,3 +129,47 @@ function readZip(buffer) {
 
   return entries;
 }
+
+test('发布参数不允许递增固定版本或在打 tag 时跳过测试', () => {
+  const { spawnSync } = require('node:child_process');
+  const versionFiles = ['package.json', 'package-lock.json', 'manifests/manifest.chrome.json', 'manifests/manifest.firefox.json'];
+  const before = versionFiles.map(file => fs.readFileSync(path.join(ROOT, file), 'utf8'));
+  for (const args of [['--bump', 'patch'], ['1.9.1'], ['--pack-only', '--tag'], ['--tag', '--skip-test']]) {
+    const result = spawnSync(process.execPath, ['scripts/release.mjs', ...args], { cwd: ROOT, encoding: 'utf8' });
+    assert.notEqual(result.status, 0, args.join(' '));
+    assert.match(result.stderr, /版本固定|不能与|不允许跳过/);
+  }
+  assert.deepEqual(versionFiles.map(file => fs.readFileSync(path.join(ROOT, file), 'utf8')), before);
+});
+
+test('版本检查包含锁文件根版本并拒绝不同于固定版本', () => {
+  const { spawnSync } = require('node:child_process');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pwdmg-version-'));
+  try {
+    for (const dir of ['scripts/lib', 'manifests']) fs.mkdirSync(path.join(tmp, dir), { recursive: true });
+    for (const file of ['scripts/check-version.mjs', 'scripts/lib/version.mjs', 'package.json', 'package-lock.json', 'manifests/manifest.chrome.json', 'manifests/manifest.firefox.json']) fs.copyFileSync(path.join(ROOT, file), path.join(tmp, file));
+    const check = () => spawnSync(process.execPath, ['scripts/check-version.mjs'], { cwd: tmp, encoding: 'utf8' });
+    assert.equal(check().status, 0);
+    const lockPath = path.join(tmp, 'package-lock.json'), lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+    lock.packages[''].version = '1.9.1'; fs.writeFileSync(lockPath, JSON.stringify(lock));
+    assert.notEqual(check().status, 0); assert.match(check().stderr, /锁|lock/);
+    for (const file of ['package.json', 'manifests/manifest.chrome.json', 'manifests/manifest.firefox.json']) {
+      const full = path.join(tmp, file), json = JSON.parse(fs.readFileSync(full, 'utf8')); json.version = '2.0.0'; fs.writeFileSync(full, JSON.stringify(json));
+    }
+    lock.version = '2.0.0'; lock.packages[''].version = '2.0.0'; fs.writeFileSync(lockPath, JSON.stringify(lock));
+    assert.notEqual(check().status, 0); assert.match(check().stderr, /固定/);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
+test('打包时拒绝符号链接，避免将目录外文件打入发布包', async t => {
+  const { zipDirectory } = await import(path.join(ROOT, 'scripts/lib/zip.mjs'));
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pwdmg-link-'));
+  try {
+    const src = path.join(tmp, 'src'), secret = path.join(tmp, 'secret');
+    fs.mkdirSync(src); fs.writeFileSync(secret, 'private');
+    try { fs.symlinkSync(secret, path.join(src, 'external')); }
+    catch (error) { if (['EPERM', 'EACCES'].includes(error.code)) return t.skip('无创建符号链接权限'); throw error; }
+    assert.throws(() => zipDirectory(src, path.join(tmp, 'out.zip')), /符号链接/);
+    assert.equal(fs.existsSync(path.join(tmp, 'out.zip')), false);
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});

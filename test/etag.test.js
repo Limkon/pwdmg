@@ -33,11 +33,14 @@ function settingsFor(server, extra) {
   );
 }
 
-const capture = (fake, username, password, host) =>
-  fake.send(
-    { type: 'credential:capture', url: 'https://' + deviceHost(host) + '/login', username, password, force: true },
-    { url: 'https://' + deviceHost(host) + '/login' }
-  );
+const capture = async (fake, username, password, host) => {
+  const url = 'https://' + deviceHost(host) + '/login';
+  const sender = { url };
+  const result = await fake.send({ type: 'credential:capture', url, username, password }, sender);
+  return result.reason === 'password-changed'
+    ? fake.send({ type: 'credential:resolvePending', accept: true, pendingToken: result.pendingToken }, sender)
+    : result;
+};
 
 function deviceHost(host) {
   return host || 'example.com';
@@ -89,14 +92,14 @@ test('write：弱 ETag 用强形式发送，能写入', async (t) => {
  * 同步层
  * ------------------------------------------------------------------ */
 
-test('服务器返回弱 ETag 时停止写入并保留本地数据', async t => {
+test('服务器返回弱 ETag 时降级写入并提示风险', async t => {
   const server = await startWebDavServer({ weakEtag: true }); t.after(() => server.close());
   const fake = loadBackground(); fake.store.set('settings', settingsFor(server));
   await capture(fake, 'alice', 'pw-1');
   const sync = await fake.send({ type: 'vault:sync' });
-  assert.equal(sync.ok, false); assert.match(sync.error, /ETag/);
-  assert.equal(server.latestSlot(), null);
-  assert.equal((await fake.send({ type: 'vault:list' })).dirty, true);
+  assert.equal(sync.ok, true, sync.error);
+  assert.ok(server.latestSlot());
+  assert.match((await fake.send({ type: 'vault:list' })).notice, /并发可能丢失/);
 });
 
 test('ETag 不稳定时兼容模式也不能绕过安全保护', async t => {
@@ -108,14 +111,14 @@ test('ETag 不稳定时兼容模式也不能绕过安全保护', async t => {
   assert.equal((await fake.send({ type: 'vault:list' })).dirty, true);
 });
 
-test('服务器拒绝有效 If-Match 时不写入密码库槽', async t => {
+test('独立探测确认服务器拒绝有效 If-Match 时降级写入', async t => {
   const server = await startWebDavServer({ rejectIfMatch: true }); t.after(() => server.close());
   const fake = loadBackground(); fake.store.set('settings', settingsFor(server));
   await capture(fake, 'alice', 'pw-1');
   const result = await fake.send({ type: 'vault:sync' });
-  assert.equal(result.ok, false); assert.match(result.error, /If-Match/);
-  assert.equal(server.latestSlot(), null);
-  assert.equal(server.calls.filter(c => /-sync-history-\d+\.json$/.test(c.path) && c.method === 'PUT').length, 0);
+  assert.equal(result.ok, true, result.error);
+  assert.ok(server.latestSlot());
+  assert.match((await fake.send({ type: 'vault:list' })).notice, /直接覆盖/);
 });
 
 test('勾选兼容模式仍要探测并使用条件请求', async t => {
@@ -129,25 +132,25 @@ test('勾选兼容模式仍要探测并使用条件请求', async t => {
   assert.equal(entriesOf(server).length, 1);
 });
 
-test('不安全服务器上强制推送也不能覆盖旧文件', async t => {
+test('条件操作不可用时强制推送不覆盖旧文件', async t => {
   const server = await startWebDavServer({ rejectIfMatch: true }); t.after(() => server.close());
   const original = JSON.stringify({ version: 1, entries: [], tombstones: {} });
   server.seed('/pwdmg/vault.json', original);
   const fake = loadBackground(); fake.store.set('settings', settingsFor(server, { noIfMatch: true }));
   await capture(fake, 'alice', 'pw-1');
   const result = await fake.send({ type: 'vault:push' });
-  assert.equal(result.ok, false); assert.equal(server.files.get('/pwdmg/vault.json').content, original);
-  assert.equal(server.latestSlot(), null);
+  assert.equal(result.ok, true, result.error); assert.equal(server.files.get('/pwdmg/vault.json').content, original);
+  assert.ok(server.latestSlot());
 });
 
-test('弱 ETag 的设备可拉取旧文件但不能上传', async t => {
+test('弱 ETag 的设备可拉取旧文件并降级上传', async t => {
   const server = await startWebDavServer({ weakEtag: true }); t.after(() => server.close());
   const original = JSON.stringify({ version: 1, entries: [], tombstones: {} }); server.seed('/pwdmg/vault.json', original);
   const fake = loadBackground(); fake.store.set('settings', settingsFor(server, { noIfMatch: true }));
   assert.equal((await fake.send({ type: 'vault:pull' })).ok, true);
   await capture(fake, 'alice', 'pw-1');
-  assert.equal((await fake.send({ type: 'vault:sync' })).ok, false);
-  assert.equal(server.files.get('/pwdmg/vault.json').content, original); assert.equal(server.latestSlot(), null);
+  assert.equal((await fake.send({ type: 'vault:sync' })).ok, true);
+  assert.equal(server.files.get('/pwdmg/vault.json').content, original); assert.ok(server.latestSlot());
 });
 
 test('可靠条件服务器上加密最新槽不包含明文且可由另一设备解锁', async t => {

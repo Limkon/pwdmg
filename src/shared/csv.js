@@ -27,11 +27,12 @@
   /**
    * 解析 CSV 文本为二维数组（RFC 4180：引号内的逗号、换行、"" 转义）。
    */
-  function parseRows(text) {
+  function parseRows(text, strict) {
     const rows = [];
     let row = [];
     let field = '';
     let inQuotes = false;
+    let justClosed = false;
     const src = String(text == null ? '' : text).replace(/^\uFEFF/, '');
 
     for (let i = 0; i < src.length; i++) {
@@ -43,32 +44,42 @@
             i++;
           } else {
             inQuotes = false;
+            justClosed = true;
           }
         } else {
           field += ch;
         }
         continue;
       }
+      if (strict && justClosed && ch !== ',' && ch !== '\r' && ch !== '\n') {
+        throw new Error('CSV 引号后的字符无效，已停止导入');
+      }
       if (ch === '"') {
+        if (strict && (field !== '' || justClosed)) throw new Error('CSV 引号位置无效，已停止导入');
         inQuotes = true;
+        justClosed = false;
       } else if (ch === ',') {
         row.push(field);
         field = '';
+        justClosed = false;
       } else if (ch === '\r') {
         if (src[i + 1] === '\n') i++;
         row.push(field);
         rows.push(row);
         row = [];
         field = '';
+        justClosed = false;
       } else if (ch === '\n') {
         row.push(field);
         rows.push(row);
         row = [];
         field = '';
+        justClosed = false;
       } else {
         field += ch;
       }
     }
+    if (strict && inQuotes) throw new Error('CSV 引号未闭合，文件可能被截断');
     row.push(field);
     rows.push(row);
 
@@ -148,7 +159,9 @@
    * @returns {{ ok: boolean, entries: Array<object>, stats: object, format: string }}
    */
   function parse(text) {
-    const rows = parseRows(text);
+    let rows;
+    try { rows = parseRows(text, true); }
+    catch (err) { return { ok: false, entries: [], stats: {}, format: 'unknown', error: err.message }; }
     const stats = {
       rows: 0,
       usable: 0,
@@ -166,6 +179,18 @@
     const hasHeader = looksLikeHeader(rows[0]);
     const index = hasHeader ? buildMapping(rows[0]) : positionalMapping();
     const body = hasHeader ? rows.slice(1) : rows;
+    if (hasHeader) {
+      const keys = rows[0].map(normalizeKey);
+      for (const name of ['url', 'password']) {
+        if (keys.filter(key => COLUMNS[name].includes(key)).length > 1) {
+          return { ok: false, entries, stats, format: 'unknown', error: 'CSV 含多个 ' + name + ' 列，无法确定应导入哪一列' };
+        }
+      }
+    }
+    const maxColumns = hasHeader ? rows[0].length : CHROME_ORDER.length;
+    if (body.some(cells => cells.length > maxColumns)) {
+      return { ok: false, entries, stats, format: 'unknown', error: 'CSV 行的列数超过表头，可能存在未加引号的逗号；已停止导入' };
+    }
 
     if (index.url === undefined || index.password === undefined) {
       return {
@@ -187,7 +212,7 @@
       const password = pick('password');
       const username = pick('username').trim();
       const title = pick('title').trim();
-      const notes = pick('notes').trim();
+      const notes = pick('notes');
 
       if (/^android:\/\//i.test(rawUrl)) {
         stats.skippedAndroid += 1;
