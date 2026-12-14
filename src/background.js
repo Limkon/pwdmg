@@ -1693,11 +1693,6 @@
       const data = await api.storage.local.get(['encryptedBackupSources', 'backupAutoKey', 'backupMasterWrap']);
       const config = data.encryptedBackupSources;
       const rawKey = keyText || data.backupAutoKey;
-      const backupSettings = await S.getSettings();
-      if (!keyText && backupSettings.sharedMode) {
-        await api.storage.local.remove('backupAutoKey');
-        throw new Error('共享电脑模式下自动备份已关闭');
-      }
       if (!config || !rawKey) throw new Error('请先解锁并保存存储源设置');
       const key = await Crypto.importKey(rawKey);
       const sources = JSON.parse(await Crypto.decryptText(config, key));
@@ -2490,8 +2485,7 @@
     api.storage.onChanged.addListener((changes, area) => {
       if (area === 'local' && changes.settings) {
         if (changes.settings.newValue && changes.settings.newValue.sharedMode) {
-          api.storage.local.remove('backupAutoKey').catch(() => undefined);
-          api.alarms.clear(BACKUP_ALARM).catch(() => undefined);
+          S.clearRememberedKey().catch(() => undefined);
         }
         setupAlarm().catch(() => undefined);
         refreshBadge().catch(() => undefined);
@@ -2502,7 +2496,7 @@
 
   setupAlarm()
     .then(() => S.getSettings())
-    .then(settings => settings.sharedMode ? api.storage.local.remove('backupAutoKey') : undefined)
+    .then(settings => settings.sharedMode ? S.clearRememberedKey() : undefined)
     .then(() => getCache())
     .then(c => encryptPlainHistory(c))
     .then(() => refreshBadge())

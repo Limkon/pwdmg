@@ -982,3 +982,25 @@ test('弹窗填充只能使用后台当前匹配的账号，锁定后拒绝', { 
   assert.equal(rejected.ok, false);
   assert.equal(page.window.document.getElementById('p').value, '');
 });
+
+test('共享电脑模式下解锁后仍按设置自动提示、展开和填充', { skip }, async (t) => {
+  const opts = { settings: { ...DEFAULT_SETTINGS, sharedMode: true, autoPrompt: true, autoOpenPanel: true, autoFillSingle: true } };
+  const page = createPage(t, '<form><input name="username"><input name="password" type="password"></form>', { getState: stateResponse(opts) });
+  const { window } = page;
+  await until(() => window.document.querySelector('input[name="username"]').value === 'alice', '共享模式自动填充');
+  assert.equal(window.document.querySelector('input[name="password"]').value, 'pw-alice');
+  assert.ok(keyButtonOf(window), '共享模式显示自动提示按钮');
+});
+
+test('共享电脑模式下可以自动展开面板，锁定状态不暴露账号', { skip }, async (t) => {
+  const settings = { ...DEFAULT_SETTINGS, sharedMode: true, autoPrompt: true, autoOpenPanel: true, autoFillSingle: false };
+  const page = createPage(t, '<form><input name="username"><input name="password" type="password"></form>', { getState: stateResponse({ settings }) });
+  await until(() => panelOf(page.window) && !panelOf(page.window).hidden, '共享模式自动展开面板');
+  assert.match(panelOf(page.window).textContent, /alice/);
+  const locked = createPage(t, '<form><input name="username"><input name="password" type="password"></form>', { getState: stateResponse({ settings, locked: true }) });
+  await until(() => locked.calls.state > 0, '锁定状态已加载');
+  await wait(150);
+  assert.equal(locked.window.document.querySelector('input[name="username"]').value, '');
+  assert.equal(locked.window.document.querySelector('input[name="password"]').value, '');
+  assert.ok(!panelOf(locked.window) || panelOf(locked.window).hidden);
+});

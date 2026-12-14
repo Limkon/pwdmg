@@ -214,7 +214,6 @@
     if (!$('backup-auto').checked) { await api.storage.local.remove('backupAutoKey'); status('自动备份已关闭，本机派生密钥已清除'); return; }
     try {
       requireUnlocked();
-      if ((await window.PwdmgStore.getSettings()).sharedMode) throw new Error('共享电脑模式下不能开启自动备份');
       if (!confirm('启用后会在本机保存可解密备份和存储源凭据的派生密钥。继续？')) { $('backup-auto').checked = false; return; }
       await saveSources(); await api.storage.local.set({ backupAutoKey: configKey });
       status('自动备份已开启；账号变化后会自动上传');

@@ -70,14 +70,6 @@
       inputLock.value = String(minutes);
       inputLock.disabled = !shared;
     }
-    // 共享模式下强制关闭的几项：禁用并置为未勾选，手感上“关掉了”
-    const depIds = ['opt-autoprompt', 'opt-autoopen', 'opt-autofill'];
-    depIds.forEach((id) => {
-      const node = el(id);
-      if (!node) return;
-      node.disabled = shared;
-      if (shared) node.checked = false;
-    });
     // 本机记住也强制关闭
     const rChk = el('enc-remember-chk');
     const rDays = el('enc-remember-days');
@@ -91,7 +83,7 @@
     }
     if (hint) {
       if (shared) {
-        hint.textContent = '已开启：自动提示/展开/填充与本机记住已关闭，闲置 ' + minutes + ' 分钟后自动锁定（仅加密已启用时生效）。';
+        hint.textContent = '已开启：本机记住已关闭，闲置 ' + minutes + ' 分钟后自动锁定（仅加密已启用时生效）。';
         hint.dataset.state = 'ok';
       } else {
         hint.textContent = '';
@@ -124,9 +116,9 @@
     const rawLock = Number(el('opt-autolock') && el('opt-autolock').value);
     return {
       autoSave: el('opt-autosave').checked,
-      autoPrompt: shared ? false : el('opt-autoprompt').checked,
-      autoOpenPanel: shared ? false : el('opt-autoopen').checked,
-      autoFillSingle: shared ? false : el('opt-autofill').checked,
+      autoPrompt: el('opt-autoprompt').checked,
+      autoOpenPanel: el('opt-autoopen').checked,
+      autoFillSingle: el('opt-autofill').checked,
       confirmPasswordChange: el('opt-confirm-change').checked,
       allowSubdomains: el('opt-subdomains').checked,
       syncIntervalMin: Number(el('opt-interval').value) || 15,
@@ -142,7 +134,7 @@
     // 实时更新本地 UI 的禁用态，手感更直观
     updateSharedUi(Object.assign({}, state.settings || {}, patch));
     state.settings = await Store.saveSettings(patch);
-    // 共享模式开启后，后台已强制关闭的字段要同步回本地展示
+    // 显示保存后的设置与互斥状态
     fillBehavior(state.settings);
     await sendMessage({ type: 'settings:changed' });
     const hint = el('behavior-hint');
