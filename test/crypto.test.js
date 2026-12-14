@@ -100,3 +100,42 @@ test('密码提示', () => {
   assert.equal(C.passwordHint('12345678'), '建议 12 位以上');
   assert.equal(C.passwordHint('123456789012'), '强度不错');
 });
+
+test('主同步槽版本序号经过加密认证，明文校验可发现截断与误改', async () => {
+  const kdf = C.createKdf(10000);
+  const key = await C.deriveKey('sync-password', kdf);
+  const other = await C.deriveKey('wrong-password', kdf);
+  const body = await C.encodeSyncSlot('{"entries":[]}', 42, { encrypted: true, key, kdf });
+  assert.equal(C.inspectSyncSlot(body).envelope.kdf.salt, kdf.salt);
+  assert.equal((await C.decodeSyncSlot(body, key)).sequence, 42);
+  await assert.rejects(C.decodeSyncSlot(body, other), /主密码不正确/);
+  await assert.rejects(C.decodeSyncSlot(body, null), /解锁/);
+  const tampered = JSON.parse(body); tampered.sequence = 43;
+  await assert.rejects(C.decodeSyncSlot(JSON.stringify(tampered), key), /序号/);
+  const plain = await C.encodeSyncSlot('{"entries":[]}', 1, {});
+  assert.equal((await C.decodeSyncSlot(plain)).vault, '{"entries":[]}');
+  const damaged = JSON.parse(plain); damaged.payload += ' ';
+  await assert.rejects(C.decodeSyncSlot(JSON.stringify(damaged)), /校验/);
+  await assert.rejects(C.decodeSyncSlot(plain.slice(0, -2)), /格式/);
+});
+
+test('认证成功但明文含无效 UTF-8 时不静默替换密码字符', async () => {
+  const kdf = C.createKdf(10000), key = await C.deriveKey('master-password', kdf);
+  const iv = C.randomBytes(12);
+  const bytes = new Uint8Array([123, 34, 112, 97, 115, 115, 34, 58, 34, 0xff, 34, 125]);
+  const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, tagLength: 128 }, key, bytes);
+  const envelope = { encrypted: true, cipher: { iv: C.bytesToBase64(iv) }, data: C.bytesToBase64(new Uint8Array(ciphertext)) };
+  await assert.rejects(C.decryptText(envelope, key), /文件已损坏/);
+});
+
+test('不明确或畸形的 KDF 参数不会被静默当作 SHA-256 或截断处理', async () => {
+  const kdf = C.createKdf(10000);
+  for (const change of [
+    { name: 'scrypt' }, { hash: 'SHA-512' }, { iterations: 10000.5 },
+    { salt: 'AAAA!' }, { salt: 'AB==' }, { salt: 'A'.repeat(176) },
+  ]) await assert.rejects(C.deriveKey('password', { ...kdf, ...change }), /加密参数|不支持/);
+  const sha1 = { ...kdf, hash: 'SHA-1' };
+  const key = await C.deriveKey('password', sha1);
+  const envelope = await C.encryptText('ok', key, sha1);
+  assert.equal(await C.decryptText(envelope, key), 'ok');
+});

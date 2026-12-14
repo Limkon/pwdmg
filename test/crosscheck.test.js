@@ -18,10 +18,12 @@ const { startWebDavServer } = require('./helpers/webdav-server.js');
 const { loadBackground } = require('./helpers/background-harness.js');
 const U = require(ROOT + '/src/shared/util.js');
 const V = require(ROOT + '/src/shared/vault.js');
+const C = require(ROOT + '/src/shared/crypto.js');
 
-function settingsFor(server) {
-  return {
+function settingsFor(server, extra) {
+  return Object.assign({
     webdavUrl: server.baseUrl + '/pwdmg/vault.json',
+    webdavRotationConsent: server.baseUrl + '/pwdmg/vault.json',
     authType: 'basic',
     username: 'me',
     password: 'secret',
@@ -32,14 +34,17 @@ function settingsFor(server) {
     autoFillSingle: true,
     confirmPasswordChange: true,
     syncIntervalMin: 15,
-  };
+  }, extra || {});
 }
 
-const capture = (fake, username, password, host) =>
-  fake.send(
-    { type: 'credential:capture', url: 'https://' + host + '/login', username, password, force: true },
-    { url: 'https://' + host + '/login' }
-  );
+const capture = async (fake, username, password, host) => {
+  const url = 'https://' + host + '/login';
+  const sender = { url };
+  const result = await fake.send({ type: 'credential:capture', url, username, password }, sender);
+  return result.reason === 'password-changed'
+    ? fake.send({ type: 'credential:resolvePending', accept: true, pendingToken: result.pendingToken }, sender)
+    : result;
+};
 
 const summary = (vault) =>
   vault.entries
@@ -113,6 +118,7 @@ test('导出的 JSON 再导入回来，数据完全一致且幂等', async (t) =
   const other = loadBackground();
   other.store.set('settings', settings);
   server.files.delete('/pwdmg/vault.json');
+  for (let n = 1; n <= 3; n++) server.files.delete('/pwdmg/vault-sync-history-' + n + '.json');
 
   const imported = await other.send({ type: 'vault:import', text: exported.text });
   assert.equal(imported.ok, true, imported.error);
@@ -151,15 +157,16 @@ test('两个方向的强制覆盖都能让两边重新一致', async (t) => {
   fake.store.set('settings', settingsFor(server));
   const pushed = await fake.send({ type: 'vault:push' });
   assert.equal(pushed.ok, true, pushed.error);
-  assert.equal(summary(JSON.parse(server.files.get('/pwdmg/vault.json').content)), localSummary);
+  assert.equal(summary(JSON.parse(server.latestPlain().content)), localSummary);
 
   // 远端被别的程序改写 → 以远端覆盖本地，本地应与远端一致
-  server.seed('/pwdmg/vault.json', JSON.stringify({
+  const nextSequence = JSON.parse(server.latestSlot().content).sequence + 1;
+  server.seed('/pwdmg/vault-sync-history-3.json', await C.encodeSyncSlot(JSON.stringify({
     version: 1,
     updatedAt: new Date().toISOString(),
     entries: [{ id: 'x1', host: 'c.org', url: 'https://c.org/', username: 'carol', password: 'pw-3' }],
     tombstones: {},
-  }));
+  }), nextSequence, {}));
   const pulled = await fake.send({ type: 'vault:pull' });
   assert.equal(pulled.ok, true, pulled.error);
   const after = summary((await fake.send({ type: 'vault:list' })).vault);
@@ -221,7 +228,8 @@ test('find（列表）与 lookup（写入前的匹配）规则一致', () => {
   }
 
   // 子域双向匹配、www 归一、大小写不敏感
-  assert.equal(U.hostMatches('login.example.com', 'example.com'), true);
+  assert.equal(U.hostMatches('login.example.com', 'example.com'), false);
+  assert.equal(U.hostMatches('login.example.com', 'example.com', true), true);
   assert.equal(U.hostMatches('www.example.com', 'example.com'), true);
   assert.equal(U.hostMatches('example.com', 'evil-example.com'), false);
   assert.equal(U.hostMatches('example.com', 'example.com.evil.net'), false);

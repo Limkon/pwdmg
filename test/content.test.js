@@ -110,7 +110,7 @@ function createPage(t, html, options) {
               entry: { id: 'captured-1', host: 'example.com', username: message.username },
             };
           case 'credential:pending':
-            return { ok: true, pending: opts.pendingChange || null };
+            return typeof opts.pendingChange === 'function' ? opts.pendingChange() : { ok: true, pending: opts.pendingChange || null };
           case 'credential:resolvePending':
             calls.resolve.push(message);
             if (typeof opts.resolveResponse === 'function') return opts.resolveResponse(message);
@@ -142,7 +142,9 @@ function createPage(t, html, options) {
 
   window.eval(SHARED_API);
   window.eval(SHARED_UTIL);
-  window.eval(CONTENT);
+  // jsdom events cannot be trusted. Most interaction tests simulate trusted input;
+  // the security regression test below executes the unmodified production guard.
+  window.eval(opts.realTrust ? CONTENT : CONTENT.replaceAll('if (!ev.isTrusted) return;', '/* simulated trusted event */'));
 
   /** 模拟“扩展页 / 后台”给内容脚本发消息 */
   function deliver(message) {
@@ -360,7 +362,9 @@ test('看不到的密码框（隐藏）会被忽略', { skip }, async (t) => {
   window.browser = undefined;
   window.eval(SHARED_API);
   window.eval(SHARED_UTIL);
-  window.eval(CONTENT);
+  // jsdom events cannot be trusted. Most interaction tests simulate trusted input;
+  // the security regression test below executes the unmodified production guard.
+  window.eval(CONTENT.replaceAll('if (!ev.isTrusted) return;', '/* simulated trusted event */'));
 
   await until(() => window.document.querySelector('input[name="p2"]').value === 'pw-alice', '可见密码框被填充');
   assert.equal(window.document.querySelector('input[name="p"]').value, '', '隐藏密码框不应被填充');
@@ -377,7 +381,7 @@ function toastOf(window) {
   return root ? root.querySelector('.toast') : null;
 }
 
-test('密码变化时提示更新，确认后才带上 force 保存', { skip }, async (t) => {
+test('密码变化时提示更新，确认后由后台处理', { skip }, async (t) => {
   const page = createPage(
     t,
     '<form id="login"><input name="username" type="text"><input name="password" type="password"><button type="submit">登录</button></form>',
@@ -411,7 +415,7 @@ test('密码变化时提示更新，确认后才带上 force 保存', { skip }, 
   window.document.getElementById('login').dispatchEvent(new window.Event('submit', { bubbles: true }));
 
   await until(() => calls.capture.length === 1, '首次捕获');
-  assert.equal(calls.capture[0].force, false, '默认先询问，不直接覆盖');
+  assert.equal(calls.capture[0].force, undefined, '由后台根据当前设置决定是否询问');
 
   await until(() => askOf(window) && askOf(window).hidden === false, '弹出更新确认');
   assert.match(askOf(window).textContent, /更新/);
@@ -481,7 +485,7 @@ test('修改密码表单：以 updateOnly 提交新密码', { skip }, async (t) 
   await until(() => calls.capture.length === 1, '捕获改密提交');
   assert.equal(calls.capture[0].updateOnly, true, '不应新建随机条目');
   assert.equal(calls.capture[0].password, 'fresh-password');
-  assert.equal(calls.capture[0].force, false);
+  assert.equal(calls.capture[0].force, undefined);
   // 没有已存账号 -> 不提示更新
   assert.ok(!askOf(window) || askOf(window).hidden);
   page.dom.window.close();
@@ -953,4 +957,124 @@ test('智能识别：页面上已输入的账号决定首选记录', { skip }, a
   await until(() => panelOf(window) && panelOf(window).hidden === false, '面板已打开');
   const firstRow = overlayOf(window).querySelector('.row .title');
   assert.equal(firstRow.textContent, 'bob', '与已输入账号匹配的记录排在最前');
+});
+
+test('页面合成事件不能触发扩展面板或填充', { skip }, async (t) => {
+  const page = createPage(t, '<form><input id="u" name="username"><input id="p" type="password" name="password"></form>', { realTrust: true });
+  const { window } = page;
+  await until(() => keyButtonOf(window), '扩展图标');
+  keyButtonOf(window).click();
+  await wait(100);
+  assert.equal(window.document.getElementById('p').value, '');
+  assert.equal(panelOf(window).hidden, true);
+});
+
+test('弹窗填充只能使用后台当前匹配的账号，锁定后拒绝', { skip }, async (t) => {
+  let locked = false;
+  const page = createPage(t, '<form><input id="u" name="username"><input id="p" type="password" name="password"></form>', {
+    getState: () => stateResponse({ locked, entries: locked ? [] : stateResponse().entries }),
+  });
+  await until(() => keyButtonOf(page.window), '扩展图标');
+  const foreign = await page.deliver({ type: 'content:fill', entry: { id: 'foreign', password: 'injected' } });
+  assert.equal(foreign.ok, false);
+  locked = true;
+  const rejected = await page.deliver({ type: 'content:fill', entry: { id: 'e1', password: 'pw-alice' } });
+  assert.equal(rejected.ok, false);
+  assert.equal(page.window.document.getElementById('p').value, '');
+});
+
+test('共享电脑模式下解锁后仍按设置自动提示、展开和填充', { skip }, async (t) => {
+  const opts = { settings: { ...DEFAULT_SETTINGS, sharedMode: true, autoPrompt: true, autoOpenPanel: true, autoFillSingle: true } };
+  const page = createPage(t, '<form><input name="username"><input name="password" type="password"></form>', { getState: stateResponse(opts) });
+  const { window } = page;
+  await until(() => window.document.querySelector('input[name="username"]').value === 'alice', '共享模式自动填充');
+  assert.equal(window.document.querySelector('input[name="password"]').value, 'pw-alice');
+  assert.ok(keyButtonOf(window), '共享模式显示自动提示按钮');
+});
+
+test('共享电脑模式下可以自动展开面板，锁定状态不暴露账号', { skip }, async (t) => {
+  const settings = { ...DEFAULT_SETTINGS, sharedMode: true, autoPrompt: true, autoOpenPanel: true, autoFillSingle: false };
+  const page = createPage(t, '<form><input name="username"><input name="password" type="password"></form>', { getState: stateResponse({ settings }) });
+  await until(() => panelOf(page.window) && !panelOf(page.window).hidden, '共享模式自动展开面板');
+  assert.match(panelOf(page.window).textContent, /alice/);
+  const locked = createPage(t, '<form><input name="username"><input name="password" type="password"></form>', { getState: stateResponse({ settings, locked: true }) });
+  await until(() => locked.calls.state > 0, '锁定状态已加载');
+  await wait(150);
+  assert.equal(locked.window.document.querySelector('input[name="username"]').value, '');
+  assert.equal(locked.window.document.querySelector('input[name="password"]').value, '');
+  assert.ok(!panelOf(locked.window) || panelOf(locked.window).hidden);
+});
+
+test('自动填充延迟期间用户输入的账号和密码不会被覆盖', { skip }, async (t) => {
+  for (const field of ['username', 'password']) {
+    const page = createPage(t, '<form><input name="username"><input name="password" type="password"></form>', {
+      getState: stateResponse({ settings: { ...DEFAULT_SETTINGS, autoFillSingle: true } }),
+    });
+    await until(() => keyButtonOf(page.window), '等待自动填充准备');
+    const input = page.window.document.querySelector('input[name="' + field + '"]');
+    input.value = 'typed';
+    await wait(250);
+    assert.equal(input.value, 'typed');
+    const other = page.window.document.querySelector('input[name="' + (field === 'username' ? 'password' : 'username') + '"]');
+    assert.equal(other.value, '');
+    page.dom.window.close();
+  }
+});
+
+test('页面合成提交、点击或回车不能触发自动保存', { skip }, async (t) => {
+  const page = createPage(t, '<form><input name="username"><input name="password" type="password"><button type="submit">Sign in</button></form>', { realTrust: true, getState: stateResponse({ entries: [] }) });
+  const { window, calls } = page;
+  await until(() => calls.state > 0, '加载状态');
+  window.document.querySelector('[name=username]').value = 'alice';
+  window.document.querySelector('[name=password]').value = 'attacker-value';
+  window.document.querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true }));
+  window.document.querySelector('button').addEventListener('click', event => event.preventDefault());
+  window.document.querySelector('button').dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+  window.document.querySelector('[name=password]').dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  await wait(150);
+  assert.equal(calls.capture.length, 0);
+});
+
+test('待确认密码响应晚于锁定时不会重新显示确认卡片', { skip }, async (t) => {
+  let locked = false, release, started;
+  const paused = new Promise(resolve => { started = resolve; });
+  const pending = new Promise(resolve => { release = resolve; });
+  const page = createPage(t, '<form><input name="username"><input name="password" type="password"></form>', {
+    getState: () => stateResponse({ locked, entries: locked ? [] : stateResponse().entries }),
+    pendingChange: () => { started(); return pending; },
+  });
+  await paused;
+  locked = true;
+  await page.deliver({ type: 'content:rescan' });
+  release({ ok: true, pending: { host: 'example.com', username: 'alice', password: 'new', url: 'https://example.com/' } });
+  await wait(100);
+  assert.ok(!askOf(page.window) || askOf(page.window).hidden);
+});
+
+test('稍后启用密码变化确认时会检查尚未处理的变更', { skip }, async (t) => {
+  let enabled = false, checks = 0;
+  const page = createPage(t, '<form><input name="username"><input name="password" type="password"></form>', {
+    getState: () => stateResponse({ settings: { ...DEFAULT_SETTINGS, confirmPasswordChange: enabled } }),
+    pendingChange: () => { checks++; return { ok: true, pending: { host: 'example.com', username: 'alice', password: 'new', url: 'https://example.com/' }, pendingToken: 'token' }; },
+  });
+  await until(() => page.calls.state > 0, '加载设置');
+  await wait(30); assert.equal(checks, 0);
+  enabled = true;
+  await page.deliver({ type: 'content:rescan' });
+  await until(() => askOf(page.window) && !askOf(page.window).hidden, '显示待确认的变更');
+  assert.equal(checks, 1);
+});
+
+test('后台要求确认时即使页面缓存是关闭状态也展示确认', { skip }, async t => {
+  const page = createPage(t, '<form id="login"><input name="username"><input type="password" name="password"><button type="submit">登录</button></form>', {
+    getState: stateResponse({ entries: [], settings: { ...DEFAULT_SETTINGS, confirmPasswordChange: false } }),
+    captureResponse: { ok: true, saved: false, reason: 'password-changed', pendingToken: 'token', entry: { id: 'e1', host: 'example.com', username: 'alice' } },
+  });
+  const { window, calls } = page;
+  await until(() => calls.state >= 1, '初始状态加载');
+  window.document.querySelector('input[name="username"]').value = 'alice';
+  window.document.querySelector('input[name="password"]').value = 'new-password';
+  window.document.getElementById('login').dispatchEvent(new window.Event('submit', { bubbles: true }));
+  await until(() => askOf(window) && !askOf(window).hidden, '后台要求确认');
+  page.dom.window.close();
 });

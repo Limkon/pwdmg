@@ -17,82 +17,30 @@
         </svg>
         <span>秦二密码管理</span>
       </div>
-      <p class="tagline">自动记录网站账号密码，同步到你自己的 WebDAV，下次访问自动提示并填写。</p>
+      <p class="tagline">自动记录网站账号密码，同步到你配置的存储源，下次访问自动提示并填写。</p>
     </header>
 
     <main>
       <section class="card">
-        <h2>1 · WebDAV 连接</h2>
+        <h2>1 · 主密码加密（AES-GCM）</h2>
         <p class="hint">
-          填写指向一个 JSON 文件的完整地址，插件会在该位置读写密码库。例如 Nextcloud：
-          <code>https://cloud.example.com/remote.php/dav/files/用户名/pwdmg/vault.json</code>；
-          坚果云：<code>https://dav.jianguoyun.com/dav/pwdmg/vault.json</code>。
-        </p>
-
-        <div class="grid">
-          <label class="span2">
-            <span>文件地址</span>
-            <input id="wd-url" type="url" spellcheck="false" placeholder="https://dav.example.com/dav/pwdmg/vault.json" />
-          </label>
-
-          <label>
-            <span>认证方式</span>
-            <select id="wd-auth">
-              <option value="basic">用户名 + 密码（Basic）</option>
-              <option value="bearer">访问令牌（Bearer）</option>
-              <option value="none">无认证</option>
-            </select>
-          </label>
-
-          <label class="span2" data-auth="basic">
-            <span>用户名</span>
-            <input id="wd-user" type="text" spellcheck="false" autocomplete="username" />
-          </label>
-
-          <label class="span2" data-auth="basic">
-            <span>密码 / 应用专用密码</span>
-            <input id="wd-pass" type="password" autocomplete="current-password" />
-          </label>
-
-          <label class="span2" data-auth="bearer">
-            <span>访问令牌（Authorization: Bearer）</span>
-            <input id="wd-token" type="password" autocomplete="off" />
-          </label>
-
-          <label class="check span2">
-            <input id="wd-createdirs" type="checkbox" />
-            <span>自动创建缺失的目录（发送 MKCOL 请求）</span>
-          </label>
-        </div>
-
-        <div class="row">
-          <button id="save-conn" class="btn primary" type="button">保存并测试连接</button>
-          <span id="conn-result" class="result"></span>
-        </div>
-
-        <p class="hint warn">
-          ⚠️ 密码库以<b>明文 JSON</b> 保存，任何能访问该文件的人都能看到全部密码。请务必使用 HTTPS，
-          并尽量使用「应用专用密码」或访问令牌，不要使用主账号密码。
-        </p>
-      </section>
-
-      <section class="card">
-        <h2>2 · 主密码加密（AES-GCM）</h2>
-        <p class="hint">
-          启用后，WebDAV 上的密码库文件和浏览器本地缓存都会用主密码派生的 AES-GCM 密钥加密。
+          启用后，同步存储源上的密码库文件和浏览器本地缓存都会用主密码派生的 AES-GCM 密钥加密。
           主密码不会上传、也不会被保存，<b>忘记后无法找回</b>（只能靠导出的明文备份）。
         </p>
         <p id="enc-status" class="result">检查中…</p>
 
         <div id="enc-remember" hidden>
-          <label class="check">
-            <input id="enc-remember-chk" type="checkbox" />
-            <span><b>在本机记住</b>：浏览器重启后免输入主密码</span>
-          </label>
-          <label class="remember-days">
-            <span>有效期（天）</span>
-            <input id="enc-remember-days" type="number" min="0" max="365" step="1" value="7" />
-          </label>
+          <div class="remember-row">
+            <label class="check">
+              <input id="enc-remember-chk" type="checkbox" />
+              <span><b>在本机记住</b>：浏览器重启后免输入主密码</span>
+            </label>
+            <label class="remember-days">
+              <span>有效期</span>
+              <input id="enc-remember-days" type="number" min="0" max="365" step="1" value="7" />
+              <span>（天）</span>
+            </label>
+          </div>
           <p class="hint">默认 7 天，每次解锁刷新有效期；<b>0 表示永久</b>（直到手动锁定或关闭开关）。仅保存从主密码派生的 AES 密钥，主密码永不存储。</p>
           <p id="enc-remember-status" class="result">检查中…</p>
           <span id="enc-remember-msg" class="result"></span>
@@ -153,15 +101,75 @@
         </div>
       </section>
 
+      <section class="card" id="storage-section">
+        <h2>2 · 备份与恢复</h2>
+        <p id="sync-source-status" class="hint" role="status"></p>
+        <p class="hint">备份和主密码库共用主密码。请先在第 1 项启用并解锁主密码；存储源配置使用加密密钥保存在本机，同步凭据另存于本机扩展设置。旧备份仍保留，恢复时可能需要当时的密码。</p>
+        <div class="row wrap"><button id="backup-unlock" class="btn" type="button">使用已解锁的主密码打开存储源</button><button id="backup-lock" class="btn ghost" type="button">关闭存储源设置</button></div>
+        <h3>存储源</h3>
+        <p class="hint">新增 WebDAV、S3、R2 共享源后点击「设为同步源」。WebDAV 备份使用三个独立历史槽位，旧备份文件保留；服务器条件操作不可靠时会直接覆盖最新有效版本；多设备并发可能丢失数据，中断可能损坏该版本。Telegram 仅支持备份。</p>
+        <div class="storage-table-wrap">
+          <table class="storage-table">
+            <thead><tr><th scope="col">名称</th><th scope="col">类型</th><th scope="col">备份状态</th><th scope="col">操作</th></tr></thead>
+            <tbody id="backup-sources"><tr><td colspan="4" class="storage-empty">解锁后查看存储源</td></tr></tbody>
+          </table>
+        </div>
+        <div id="backup-editor" hidden>
+          <div class="grid">
+            <label><span>名称</span><input id="backup-name" maxlength="100" /></label>
+            <label><span>类型</span><select id="backup-type"><option value="webdav">WebDAV</option><option value="s3">S3</option><option value="r2">Cloudflare R2</option><option value="telegram">Telegram Bot</option></select></label>
+            <label data-backup-type="webdav"><span>WebDAV 文件 HTTPS 地址（共享源填写同步文件地址）</span><input id="backup-url" type="url" placeholder="https://example.com/backup.json" /></label>
+            <label data-backup-type="webdav"><span>用户名</span><input id="backup-user" autocomplete="off" /></label>
+            <label data-backup-type="webdav"><span>密码 / 应用专用密码</span><input id="backup-secret" type="password" autocomplete="new-password" /></label>
+            <label data-backup-type="s3"><span>S3 Endpoint（可选，HTTPS）</span><input id="backup-endpoint" placeholder="留空使用 AWS" /></label>
+            <label data-backup-type="r2"><span>Cloudflare Account ID</span><input id="backup-account" /></label>
+            <label data-backup-type="s3 r2"><span>Bucket</span><input id="backup-bucket" /></label>
+            <label data-backup-type="s3 r2"><span>Region（R2 填 auto）</span><input id="backup-region" placeholder="auto" /></label>
+            <label data-backup-type="s3 r2"><span>对象前缀（可选）</span><input id="backup-prefix" /></label>
+            <label data-backup-type="s3 r2"><span>Access Key ID</span><input id="backup-access" autocomplete="off" /></label>
+            <label data-backup-type="s3 r2"><span>Secret Access Key</span><input id="backup-access-secret" type="password" autocomplete="new-password" /></label>
+            <label data-backup-type="telegram"><span>Bot Token</span><input id="backup-bot" type="password" autocomplete="new-password" /></label>
+            <label data-backup-type="telegram"><span>Chat ID</span><input id="backup-chat" /></label>
+            <label data-backup-type="telegram"><span>已有 Telegram 文件 ID（可选，换设备恢复用）</span><input id="backup-file-id" /></label>
+          </div>
+          <label id="backup-shared-row" class="check"><input id="backup-shared" type="checkbox" /><span>共享同步与备份：备份使用独立的 -bak 文件；旧备份源请保留以便恢复</span></label>
+          <div class="row wrap"><button id="backup-save-source" class="btn" type="button">保存存储源</button><button id="backup-cancel" class="btn ghost" type="button">取消</button></div>
+        </div>
+        <div class="row wrap"><button id="backup-add" class="btn ghost" type="button">+ 添加存储源</button></div>
+        <label><span>恢复来源</span><select id="backup-source"><option value="">请选择存储源</option></select></label>
+        <label class="check"><input id="backup-auto" type="checkbox" /><span>账号变化时自动备份到所有启用的存储源</span></label>
+        <p class="hint">开启后将在本机保存可解密备份和存储源凭据的派生密钥，以便浏览器重启后自动备份；有权读取扩展本地存储的人可使用该密钥。关闭开关可清除密钥。密码库锁定时不会备份。共享电脑模式下开启自动备份同样会在本机保存备份密钥。</p>
+        <div class="backup-actions">
+          <button id="backup-upload" class="btn primary" type="button">加密并备份到所有启用的存储源</button>
+          <button id="backup-restore" class="btn ghost" type="button">从所选存储源恢复（替换）</button>
+          <button id="backup-merge" class="btn ghost" type="button">扫描全部来源并准备智能合并</button>
+          <button id="backup-download" class="btn ghost" type="button">下载加密备份文件</button>
+          <label class="btn ghost file">从本地加密文件恢复<input id="backup-file" type="file" accept=".json,application/json" hidden /></label>
+        </div>
+        <p id="backup-status" class="result" role="status"></p>
+        <h3>本地快照</h3>
+        <div class="row wrap">
+          <button id="btn-push" class="btn ghost" type="button">以本地覆盖远端</button>
+          <button id="btn-history" class="btn ghost" type="button">刷新快照</button>
+          <button id="btn-clear-history" class="btn ghost" type="button">清空快照</button>
+        </div>
+        <p class="hint">
+          每次覆盖远端前都会把上一份文件留在本地；加密库存的是密文信封。最多保留 5 份，远端文件损坏或误导入时可从这里恢复。
+        </p>
+        <ul id="history-list" class="history"></ul>
+        <p id="history-empty" class="hint">还没有快照：发生第一次上传后才会生成。</p>
+        <p id="export-hint" class="hint"></p>
+      </section>
+
       <section class="card">
         <h2>3 · 记录与填充</h2>
-        <!-- 共享电脑模式：一个总开关，勾上就自动关掉会“暴露密码”的几项 -->
+        <!-- 闲置锁定与本机记住互斥 -->
         <div class="shared-box" style="border:1px solid var(--line);background:var(--primary-weak);border-radius:10px;padding:12px 12px 10px;margin-bottom:12px">
           <label class="check" style="padding:0 0 4px">
             <input id="opt-shared" type="checkbox" />
             <span><b>共享电脑模式</b>：这台电脑别人也会用（勾选开启）</span>
           </label>
-          <p class="hint" style="margin:0 0 8px 23px">开启后会<b>自动关闭</b>「自动提示 / 自动展开面板 / 自动填充」和「本机记住」，别人打开登录页不会直接看到账号列表或被自动填入；需在下方设置闲置多久后自动锁定（仅在已启用主密码加密时生效）。</p>
+          <p class="hint" style="margin:0 0 8px 23px">开启后会关闭「本机记住」，并在闲置指定时间后自动锁定（仅在已启用主密码加密时生效）。其他设置由你自行选择；锁定前自动提示和填充可能向使用这台电脑的人显示账号。</p>
           <label class="remember-days" style="margin-left:23px">
             <span>闲置自动锁定（分钟）</span>
             <input id="opt-autolock" type="number" min="1" max="60" step="1" value="5" />
@@ -185,6 +193,10 @@
           <span><b>自动填充</b>：只有 1 个匹配账号且密码框为空时直接填入</span>
         </label>
         <label class="check">
+          <input id="opt-subdomains" type="checkbox" />
+          <span><b>允许父域与子域共用账号（不安全）</b>：仅在完全信任所有相关子域时启用；共享托管域名和公共后缀可能导致凭据泄露。</span>
+        </label>
+        <label class="check">
           <input id="opt-confirm-change" type="checkbox" />
           <span><b>密码变化时先确认</b>：同一站点同一账号检测到新密码时先询问再更新</span>
         </label>
@@ -200,6 +212,11 @@
 
       <section class="card">
         <h2>4 · 同步与数据</h2>
+        <p class="hint">同步和拉取使用第 2 项中指定的同步源；加密备份通过第 2 项的备份恢复按钮操作。</p>
+        <div class="sync-source-row">
+          <button id="go-storage-section" class="btn ghost" type="button">配置同步存储源</button>
+          <span id="current-sync-source" class="hint" role="status">当前同步源：检查中…</span>
+        </div>
         <div class="row wrap">
           <button id="btn-sync" class="btn" type="button">立即同步</button>
           <button id="btn-pull" class="btn ghost" type="button">以远端覆盖本地</button>
@@ -214,10 +231,14 @@
           <span><b>导入时覆盖已有密码</b>：默认只新增，已存在的账号会跳过（CSV 导入时生效）</span>
         </label>
         <label class="check">
+          <input id="opt-rotation-consent" type="checkbox" />
+          <span><b>启用 WebDAV 安全多槽同步</b>：旧版设备不认识新槽位，必须先升级或停止所有旧版设备同步。旧 vault.json 会保留但不再更新；确认后才能上传。服务器条件操作不可靠时将直接覆盖最新有效版本，多设备并发可能丢失数据，中断可能损坏该版本。启用加密前已存在的明文旧文件和历史槽不会自动加密或删除，请在确认备份安全后自行处理。</span>
+        </label>
+        <label class="check">
           <input id="opt-noifmatch" type="checkbox" />
           <span
             ><b>兼容模式：不使用 If-Match</b>：服务器 ETag 不可靠（弱校验符 / 每次都变）时勾选，
-            否则同步会一直报「服务器拒绝了条件写入（HTTP 412）」。多设备同时写入时以最后一次为准。</span
+            仅适用于 S3 / R2；WebDAV 安全多槽同步始终要求可靠的条件请求。</span
           >
         </label>
         <p id="sync-status" class="result"></p>
@@ -229,29 +250,14 @@
       </section>
 
       <section class="card">
-        <h2>5 · 备份与恢复</h2>
-        <div class="row wrap">
-          <button id="btn-push" class="btn ghost" type="button">以本地覆盖远端</button>
-          <button id="btn-history" class="btn ghost" type="button">刷新快照</button>
-          <button id="btn-clear-history" class="btn ghost" type="button">清空快照</button>
-        </div>
-        <p class="hint">
-          每次覆盖远端前都会把上一份文件留在本地；加密库存的是密文信封。最多保留 5 份，远端文件损坏或误导入时可从这里恢复。
-        </p>
-        <ul id="history-list" class="history"></ul>
-        <p id="history-empty" class="hint">还没有快照：发生第一次上传后才会生成。</p>
-        <p id="export-hint" class="hint"></p>
-      </section>
-
-      <section class="card">
-        <h2>6 · 密码库 <span id="vault-count" class="pill"></span></h2>
+        <h2>5 · 密码库 <span id="vault-count" class="pill"></span></h2>
         <input id="search" class="search" type="search" placeholder="搜索网站或用户名…" />
         <ul id="vault-list" class="vault"></ul>
         <p id="vault-empty" class="hint" hidden>密码库里还没有账号。</p>
       </section>
 
       <footer class="page-foot">
-        <span>秦二密码管理 · 数据只保存在本地缓存与你自己的 WebDAV 上，没有第三方服务器。</span>
+        <span>秦二密码管理 · 数据保存在本地缓存及你配置的同步或备份存储源中。</span>
       </footer>
     </main>
 
@@ -261,6 +267,9 @@
     <script src="../shared/webdav.js"></script>
     <script src="../shared/csv.js"></script>
     <script src="../shared/store.js"></script>
+    <script src="../shared/crypto.js"></script>
+    <script src="../shared/backup-providers.js"></script>
+    <script src="backup.js"></script>
     <script src="options.js"></script>
   </body>
 </html>

@@ -19,6 +19,7 @@ const { loadBackground } = require('./helpers/background-harness.js');
 function settingsFor(server) {
   return {
     webdavUrl: server.baseUrl + '/pwdmg/vault.json',
+    webdavRotationConsent: server.baseUrl + '/pwdmg/vault.json',
     authType: 'basic',
     username: 'me',
     password: 'secret',
@@ -80,16 +81,16 @@ test('三台设备随机操作后完全收敛，且不丢数据', { timeout: 180
     if (action < 0.55) {
       // 保存 / 更新密码（模拟真实时间顺序，避免同一毫秒的时间戳打平）
       const password = 'pw-' + step;
-      const res = await device.send(
+      let res = await device.send(
         {
           type: 'credential:capture',
           url: 'https://' + host + '/login',
           username: user,
           password,
-          force: true, // 直接覆盖，不走“是否更新”确认
         },
         { url: 'https://' + host + '/login' }
       );
+      if (res.reason === 'password-changed') res = await device.send({ type: 'credential:resolvePending', accept: true, pendingToken: res.pendingToken }, { url: 'https://' + host + '/login' });
       assert.equal(res.saved, true, 'capture 应成功：' + JSON.stringify(res));
       model.set(modelKey, { password, savedAt: stamp(), deletedAt: current ? current.deletedAt : 0 });
     } else if (action < 0.75 && current && !current.deletedAt) {
@@ -123,7 +124,7 @@ test('三台设备随机操作后完全收敛，且不丢数据', { timeout: 180
   for (const device of devices) {
     fingerprints.push(fingerprint((await device.send({ type: 'vault:list' })).vault));
   }
-  const remote = JSON.parse(server.files.get('/pwdmg/vault.json').content);
+  const remote = JSON.parse(server.latestPlain().content);
   const remoteFingerprint = fingerprint(remote);
 
   assert.equal(fingerprints[0], fingerprints[1], '设备 1 与设备 2 应一致');

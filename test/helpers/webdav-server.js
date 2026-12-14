@@ -10,12 +10,14 @@
  *  - rejectIfMatch：只要带 If-Match 就 412（完全不支持条件写入）
  */
 const http = require('node:http');
+const crypto = require('node:crypto');
 
 async function startWebDavServer(options) {
   const opts = options || {};
   const auth = opts.auth || null;
   const putDelayMs = opts.putDelayMs || 0;
   const weakEtag = !!opts.weakEtag;
+  const omitEtag = !!opts.omitEtag;
   const rotatingEtag = !!opts.rotatingEtag;
   const rejectIfMatch = !!opts.rejectIfMatch;
   let etagNonce = 0;
@@ -39,6 +41,7 @@ async function startWebDavServer(options) {
       method,
       path: pathname,
       ifMatch: req.headers['if-match'] || null,
+      ifNoneMatch: req.headers['if-none-match'] || null,
     });
 
     if (auth) {
@@ -69,7 +72,7 @@ async function startWebDavServer(options) {
       }
       res.writeHead(200, {
         'Content-Type': 'application/json',
-        ETag: etagOf(file),
+        ...(omitEtag ? {} : { ETag: etagOf(file) }),
         'Content-Length': Buffer.byteLength(file.content),
       });
       res.end(file.content);
@@ -84,6 +87,9 @@ async function startWebDavServer(options) {
       const commit = () => {
         const current = files.get(pathname);
         const ifMatch = req.headers['if-match'];
+        if (req.headers['if-none-match'] === '*' && current) {
+          res.writeHead(412); res.end('precondition failed'); return;
+        }
         if (ifMatch) {
           let matched = false;
           if (!rejectIfMatch && current) {
@@ -113,6 +119,15 @@ async function startWebDavServer(options) {
         else commit();
       });
       return;
+    }
+
+    if (method === 'DELETE') {
+      const current = files.get(pathname);
+      if (!current) { res.writeHead(404); res.end(); return; }
+      if (req.headers['if-match'] && req.headers['if-match'] !== etagOf(current)) {
+        res.writeHead(412); res.end(); return;
+      }
+      files.delete(pathname); res.writeHead(204); res.end(); return;
     }
 
     if (method === 'MKCOL') {
@@ -171,6 +186,28 @@ async function startWebDavServer(options) {
     files,
     dirs,
     calls,
+    // Inspect actual slot files without changing how HTTP requests are served.
+    latestSlot(base = '/pwdmg/vault.json') {
+      const dot = base.lastIndexOf('.');
+      const stem = dot > base.lastIndexOf('/') ? base.slice(0, dot) : base;
+      const ext = dot > base.lastIndexOf('/') ? base.slice(dot) : '.json';
+      const rows = [1, 2, 3].map(n => files.get(stem + '-sync-history-' + n + ext)).filter(Boolean)
+        .map(file => { try { return { file, slot: JSON.parse(file.content) }; } catch (_) { return null; } })
+        .filter(x => x && x.slot.format === 'pwdmg-sync-slot' && Number.isSafeInteger(x.slot.sequence))
+        .sort((a, b) => b.slot.sequence - a.slot.sequence);
+      return rows.length ? rows[0].file : null;
+    },
+    latestPlain(base = '/pwdmg/vault.json') {
+      const file = this.latestSlot(base);
+      if (!file) return null;
+      const slot = JSON.parse(file.content);
+      if (slot.encrypted) return null;
+      const checksum = crypto.createHash('sha256').update(slot.payload).digest('base64');
+      if (checksum !== slot.checksum) throw new Error('同步槽校验失败');
+      const payload = JSON.parse(slot.payload);
+      if (payload.sequence !== slot.sequence || payload.format !== slot.format) throw new Error('同步槽序号无效');
+      return { ...file, content: payload.vault };
+    },
     /** 测试里直接放一个文件，模拟“远端已有数据” */
     seed(filePath, content) {
       version += 1;

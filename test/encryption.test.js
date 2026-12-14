@@ -13,6 +13,7 @@ const MASTER = 'correct horse battery staple';
 function baseSettings(server) {
   return {
     webdavUrl: server.baseUrl + '/pwdmg/vault.json',
+    webdavRotationConsent: server.baseUrl + '/pwdmg/vault.json',
     authType: 'basic',
     username: 'me',
     password: 'secret',
@@ -41,13 +42,13 @@ async function seedCredential(fake, server, username, password) {
   );
   assert.equal(res.saved, true);
   await waitFor(async () => {
-    const file = server.files.get('/pwdmg/vault.json');
+    const file = server.latestPlain();
     return file && file.content.includes(password) ? file : null;
   }, { label: '凭据已上传' });
   return res;
 }
 
-test('启用加密：远端只剩密文，本地缓存也不含明文', async (t) => {
+test('启用加密：最新远端槽为密文，本地缓存也不含明文，旧槽保留', async (t) => {
   const { server, fake } = await setup(t);
   await seedCredential(fake, server, 'alice', 'plain-text-password');
 
@@ -55,10 +56,14 @@ test('启用加密：远端只剩密文，本地缓存也不含明文', async (t
   assert.equal(enabled.ok, true, enabled.error);
   assert.equal(enabled.encrypted, true);
 
-  const remote = server.files.get('/pwdmg/vault.json').content;
-  const envelope = JSON.parse(remote);
-  assert.equal(envelope.encrypted, true);
+  const remote = server.latestSlot().content;
+  const slot = JSON.parse(remote), envelope = slot.envelope;
+  assert.equal(slot.encrypted, true);
   assert.equal(envelope.format, 'pwdmg-vault');
+  assert.ok([...server.files.values()].some(file => file.content.includes('plain-text-password')), '启用加密不会自动删除旧明文历史');
+  const C = SHARED('crypto');
+  const decrypted = await C.decodeSyncSlot(remote, await C.deriveKey(MASTER, envelope.kdf));
+  assert.equal(JSON.parse(decrypted.vault).entries[0].password, 'plain-text-password');
   assert.equal(remote.includes('plain-text-password'), false, '远端不应出现明文密码');
   assert.equal(remote.includes('alice'), false, '远端不应出现用户名');
   assert.ok(envelope.kdf.iterations >= 10000);
@@ -113,11 +118,11 @@ test('新设备：远端加密需要先解锁，错误主密码被拒绝', async
   );
   assert.equal(added.saved, true);
   await waitFor(async () => {
-    const remote = server.files.get('/pwdmg/vault.json');
-    return remote && remote.content.includes('"encrypted": true') ? remote : null;
+    const remote = server.latestSlot();
+    return remote && JSON.parse(remote.content).encrypted ? remote : null;
   }, { label: '新设备写入仍为密文' });
 
-  const remoteText = server.files.get('/pwdmg/vault.json').content;
+  const remoteText = server.latestSlot().content;
   assert.equal(remoteText.includes('pw-2'), false);
 });
 
@@ -192,7 +197,7 @@ test('修改主密码：旧密码失效，新密码可解，远端仍是密文',
   const withNew = await fake.send({ type: 'vault:unlock', password: 'new-master-pass' });
   assert.equal(withNew.ok, true, withNew.error);
 
-  const remote = server.files.get('/pwdmg/vault.json').content;
+  const remote = server.latestSlot().content;
   assert.equal(JSON.parse(remote).encrypted, true);
   assert.equal(remote.includes('pw-1'), false);
 });
@@ -206,9 +211,10 @@ test('关闭加密：远端恢复明文，并清除会话密钥', async (t) => {
   assert.equal(off.ok, true, off.error);
   assert.equal(off.encrypted, false);
 
-  const remote = server.files.get('/pwdmg/vault.json').content;
+  const remote = server.latestSlot().content;
   const parsed = JSON.parse(remote);
-  assert.equal(parsed.encrypted, undefined);
+  assert.equal(parsed.encrypted, false);
+  assert.equal(JSON.parse(parsed.payload).format, 'pwdmg-sync-slot');
   assert.ok(remote.includes('pw-1'), '关闭加密后远端应为明文');
 
   assert.equal(fake.store.get('settings').encryptVault, false);
@@ -224,7 +230,7 @@ test('未解锁时普通记录不会写入，避免覆盖加密密码库', async
   await fake.send({ type: 'vault:enableEncryption', password: MASTER });
   await fake.send({ type: 'vault:lock' });
 
-  const before = server.files.get('/pwdmg/vault.json').content;
+  const before = server.latestSlot().content;
   const capture = await fake.send(
     { type: 'credential:capture', url: 'https://example.com/login', username: 'mallory', password: 'evil' },
     { url: 'https://example.com/login' }
@@ -233,7 +239,7 @@ test('未解锁时普通记录不会写入，避免覆盖加密密码库', async
   assert.equal(capture.reason, 'locked');
 
   // 远端文件未被改动
-  assert.equal(server.files.get('/pwdmg/vault.json').content, before);
+  assert.equal(server.latestSlot().content, before);
 });
 
 test('密码变化：默认只提示，确认后才更新', async (t) => {
@@ -261,13 +267,7 @@ test('密码变化：默认只提示，确认后才更新', async (t) => {
   assert.equal(list.vault.entries[0].password, 'old-pw', '确认前不应覆盖旧密码');
 
   const confirmed = await client.send(
-    {
-      type: 'credential:capture',
-      url: 'https://example.com/login',
-      username: 'alice',
-      password: 'new-pw',
-      force: true,
-    },
+    { type: 'credential:resolvePending', accept: true, pendingToken: detected.pendingToken },
     sender
   );
   assert.equal(confirmed.saved, true);
@@ -278,7 +278,7 @@ test('密码变化：默认只提示，确认后才更新', async (t) => {
   assert.equal(list.vault.entries[0].password, 'new-pw');
 
   await waitFor(async () => {
-    const file = ctx.server.files.get('/pwdmg/vault.json');
+    const file = ctx.server.latestPlain();
     return file && file.content.includes('new-pw') ? file : null;
   }, { label: '新密码已同步' });
 });
@@ -489,4 +489,17 @@ test('记住本机：过期或未写入时状态明确区分', async (t) => {
   assert.equal(forever.remember.active, true);
   assert.equal(forever.remember.expiresAt, null);
   assert.equal(forever.remember.expired, false);
+});
+
+test('本机记住拒绝空白或非法有效期，不能误设为永久', async () => {
+  const fake = loadBackground();
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: MASTER })).ok, true);
+  for (const days of ['', null, undefined, -1, 1.5, 366]) {
+    const result = await fake.send({ type: 'vault:rememberDevice', remember: true, days });
+    assert.equal(result.ok, false, String(days));
+    assert.match(result.error, /0 至 365/);
+    assert.notEqual(fake.store.get('settings').rememberDevice, true);
+  }
+  assert.equal((await fake.send({ type: 'vault:rememberDevice', remember: true, days: 0 })).ok, true);
+  assert.equal(fake.store.get('settings').rememberDeviceDays, 0);
 });

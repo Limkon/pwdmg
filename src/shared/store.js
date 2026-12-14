@@ -26,6 +26,10 @@
   const DEFAULT_SETTINGS = {
     // WebDAV
     webdavUrl: '',
+    webdavRotationConsent: '',
+    syncSource: null,
+    syncSourceId: '',
+    syncSourceName: '',
     username: '',
     password: '',
     authType: 'basic', // 'basic' | 'bearer' | 'none'
@@ -39,12 +43,13 @@
     autoPrompt: true,
     autoOpenPanel: true,
     autoFillSingle: true,
+    allowSubdomains: false,
     confirmPasswordChange: true,
     syncIntervalMin: 15,
     lastExportAt: '',
     rememberDevice: false,
     rememberDeviceDays: 7,
-    // 共享电脑模式：别人也会用这台电脑时开启，强制关闭自动暴露与本机记住
+    // 共享电脑模式：闲置后锁定，与本机记住互斥
     sharedMode: false,
     autoLockMinutes: 5,
   };
@@ -60,6 +65,16 @@
     const sharedMode = !!s.sharedMode;
     const out = {
       webdavUrl: String(s.webdavUrl || '').trim(),
+      webdavRotationConsent: String(s.webdavRotationConsent || ''),
+      syncSourceId: String(s.syncSourceId || ''),
+      syncSourceName: String(s.syncSourceName || ''),
+      syncSource: s.syncSource && ['s3', 'r2'].includes(s.syncSource.type) && s.syncSource.sharedSync ? {
+        name: String(s.syncSource.name || ''), type: s.syncSource.type, sharedSync: true,
+        endpoint: String(s.syncSource.endpoint || ''), accountId: String(s.syncSource.accountId || ''),
+        bucket: String(s.syncSource.bucket || ''), region: String(s.syncSource.region || ''),
+        prefix: String(s.syncSource.prefix || ''), accessKeyId: String(s.syncSource.accessKeyId || ''),
+        secretAccessKey: String(s.syncSource.secretAccessKey || ''),
+      } : null,
       username: String(s.username || ''),
       password: String(s.password || ''),
       authType: ['basic', 'bearer', 'none'].includes(s.authType) ? s.authType : 'basic',
@@ -71,6 +86,7 @@
       autoPrompt: !!s.autoPrompt,
       autoOpenPanel: !!s.autoOpenPanel,
       autoFillSingle: !!s.autoFillSingle,
+      allowSubdomains: !!s.allowSubdomains,
       confirmPasswordChange: !!s.confirmPasswordChange,
       lastExportAt: typeof s.lastExportAt === 'string' ? s.lastExportAt : '',
       syncIntervalMin: clampNumber(s.syncIntervalMin, 1, 1440, 15),
@@ -79,13 +95,8 @@
       sharedMode,
       autoLockMinutes: clampNumber(s.autoLockMinutes, 1, 60, 5),
     };
-    // 共享电脑模式：强制关闭一切“自动暴露”与“本机记住”，避免别人一打开页面就看到账号
-    if (sharedMode) {
-      out.autoPrompt = false;
-      out.autoOpenPanel = false;
-      out.autoFillSingle = false;
-      out.rememberDevice = false;
-    }
+    // 闲置自动锁定与本机记住互斥，其余行为由用户自行选择。
+    if (sharedMode) out.rememberDevice = false;
     return out;
   }
 
@@ -102,11 +113,12 @@
    */
   let settingsQueue = Promise.resolve();
 
-  function saveSettings(patch) {
+  function saveSettings(patch, additionalData) {
     const run = settingsQueue.then(async () => {
       const current = await getSettings();
-      const next = normalizeSettings(Object.assign({}, current, patch || {}));
-      if (api) await api.storage.local.set({ [SETTINGS_KEY]: next });
+      const changes = typeof patch === 'function' ? await patch(current) : patch;
+      const next = normalizeSettings(Object.assign({}, current, changes || {}));
+      if (api) await api.storage.local.set(Object.assign({}, additionalData || {}, { [SETTINGS_KEY]: next }));
       return next;
     });
     settingsQueue = run.then(
@@ -185,7 +197,7 @@
       const data = await api.storage.local.get(SITE_MEMORY_KEY);
       return normalizeSiteMemory(data && data[SITE_MEMORY_KEY]);
     } catch (err) {
-      return {};
+      throw new Error('无法读取站点识别记录，已保留原数据');
     }
   }
 
@@ -204,8 +216,19 @@
     return normalized;
   }
 
+  // Multiple frames and options pages can update this same local map.
+  let siteMemoryQueue = Promise.resolve();
+  function queueSiteMemory(task) {
+    const run = siteMemoryQueue.then(task, task);
+    siteMemoryQueue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
   /** 记一个站点的识别线索（只保留最近一次成功的结果） */
-  async function saveSiteMemory(host, patch) {
+  function saveSiteMemory(host, patch) {
+    return queueSiteMemory(() => saveSiteMemoryInternal(host, patch));
+  }
+  async function saveSiteMemoryInternal(host, patch) {
     const key = String(host || '').trim().toLowerCase();
     if (!key) return {};
     const map = await readSiteMemory();
@@ -217,7 +240,10 @@
     return writeSiteMemory(map);
   }
 
-  async function forgetSiteMemory(host) {
+  function forgetSiteMemory(host) {
+    return queueSiteMemory(() => forgetSiteMemoryInternal(host));
+  }
+  async function forgetSiteMemoryInternal(host) {
     const key = String(host || '').trim().toLowerCase();
     const map = await readSiteMemory();
     if (map[key]) {
@@ -236,13 +262,15 @@
 
   async function readHistory() {
     if (!api) return [];
-    try {
-      const data = await api.storage.local.get(HISTORY_KEY);
-      const list = data && data[HISTORY_KEY];
-      return Array.isArray(list) ? list.filter((item) => item && typeof item.text === 'string') : [];
-    } catch (err) {
-      return [];
+    let data;
+    try { data = await api.storage.local.get(HISTORY_KEY); }
+    catch (err) { throw new Error('无法读取本地历史快照，已停止操作并保留原数据'); }
+    const list = data && data[HISTORY_KEY];
+    if (list === undefined || list === null) return [];
+    if (!Array.isArray(list) || list.some(item => !item || typeof item.text !== 'string')) {
+      throw new Error('本地历史快照格式无效，已停止操作并保留原数据');
     }
+    return list;
   }
 
   async function writeHistory(list) {
@@ -284,15 +312,23 @@
   async function writeSession(name, value) {
     const key = String(name);
     const empty = value === null || value === undefined;
-    if (empty) memorySession.delete(key);
-    else memorySession.set(key, value);
-    if (!api || !api.storage || !api.storage.session) return;
+    if (!api || !api.storage || !api.storage.session) {
+      if (empty) memorySession.delete(key);
+      else memorySession.set(key, value);
+      return;
+    }
     try {
       if (empty) await api.storage.session.remove(key);
       else await api.storage.session.set({ [key]: value });
     } catch (err) {
-      /* ignore */
+      // Once a session store exists, falling back after a failed write can
+      // resurrect an older persisted key or pending password on the next read.
+      if (key === SESSION_KEY) throw new Error(empty ? '无法清除会话密钥，未完成锁定' : '无法保存会话密钥，请检查浏览器会话存储');
+      if (key === 'pendingChange') throw new Error(empty ? '无法清除待确认密码，请检查浏览器会话存储' : '无法保存待确认密码，请检查浏览器会话存储');
+      throw err;
     }
+    if (empty) memorySession.delete(key);
+    else memorySession.set(key, value);
   }
 
   async function readSessionKey() {
@@ -395,7 +431,7 @@
     try {
       await api.storage.local.remove(REMEMBERED_KEY_KEY);
     } catch (err) {
-      /* 忽略 */
+      throw new Error('无法清除本机记住的密钥，未完成锁定');
     }
   }
 

@@ -22,8 +22,10 @@ test('normalizeHost 接受 URL 或裸域名', () => {
 
 test('hostMatches 支持子域双向匹配，且不会误匹配后缀', () => {
   assert.equal(U.hostMatches('example.com', 'example.com'), true);
-  assert.equal(U.hostMatches('login.example.com', 'example.com'), true);
-  assert.equal(U.hostMatches('example.com', 'login.example.com'), true);
+  assert.equal(U.hostMatches('login.example.com', 'example.com'), false);
+  assert.equal(U.hostMatches('login.example.com', 'example.com', true), true);
+  assert.equal(U.hostMatches('example.com', 'login.example.com'), false);
+  assert.equal(U.hostMatches('example.com', 'login.example.com', true), true);
   assert.equal(U.hostMatches('www.example.com', 'example.com'), true);
   assert.equal(U.hostMatches('example.com', 'evil-example.com'), false);
   assert.equal(U.hostMatches('example.com', 'example.com.evil.net'), false);

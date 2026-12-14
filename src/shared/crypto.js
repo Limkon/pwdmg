@@ -83,15 +83,24 @@
   }
 
   function decodeText(bytes) {
-    return new TextDecoder().decode(bytes);
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   }
 
   function normalizeKdf(kdf) {
     const input = kdf || {};
     const salt = typeof input.salt === 'string' ? input.salt : '';
     if (!salt) throw new CryptoError('缺少加密参数（salt）', 'invalid-envelope');
+    // Reject ambiguous/noncanonical base64 rather than relying on browser
+    // atob versus Node's more permissive Buffer decoder. Bound remote input
+    // before decoding to avoid large allocations during key derivation.
+    if (salt.length > 172 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(salt)) throw new CryptoError('加密参数（salt）不合法', 'invalid-envelope');
+    let saltBytes;
+    try { saltBytes = base64ToBytes(salt); } catch (_) { throw new CryptoError('加密参数（salt）不合法', 'invalid-envelope'); }
+    if (!saltBytes.length || saltBytes.length > 128 || bytesToBase64(saltBytes) !== salt) throw new CryptoError('加密参数（salt）不合法', 'invalid-envelope');
+    if (input.name !== undefined && input.name !== 'PBKDF2') throw new CryptoError('不支持的密钥派生算法', 'invalid-envelope');
+    if (input.hash !== undefined && !['SHA-1', 'SHA-256'].includes(input.hash)) throw new CryptoError('不支持的密钥派生哈希算法', 'invalid-envelope');
     const iterations = Number(input.iterations);
-    if (!Number.isFinite(iterations) || iterations < MIN_ITERATIONS) {
+    if (!Number.isSafeInteger(iterations) || iterations < MIN_ITERATIONS) {
       throw new CryptoError('加密参数（iterations）不合法', 'invalid-envelope');
     }
     if (iterations > MAX_ITERATIONS) {
@@ -206,6 +215,65 @@
     return JSON.stringify(envelope, null, 2) + '\n';
   }
 
+  // Rotation metadata must be checked against the authenticated plaintext, not
+  // trusted merely because it appears beside an AES-GCM envelope. A checksum
+  // detects accidental damage in plaintext mode; it is not authentication.
+  const SYNC_FORMAT = 'pwdmg-sync-slot';
+  async function syncChecksum(text) {
+    const bytes = await webcrypto().subtle.digest('SHA-256', encodeText(text));
+    return bytesToBase64(new Uint8Array(bytes));
+  }
+
+  async function encodeSyncSlot(vaultText, sequence, mode, retire) {
+    if (!Number.isSafeInteger(sequence) || sequence < 1 || typeof vaultText !== 'string') {
+      throw new CryptoError('同步版本数据无效', 'invalid-sync-slot');
+    }
+    const retired = retire || [];
+    if (!Array.isArray(retired) || retired.length > 3 || retired.some(x => typeof x !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(x))) throw new CryptoError('同步历史认证数据无效', 'invalid-sync-slot');
+    const payload = JSON.stringify({ format: SYNC_FORMAT, version: 1, sequence, vault: vaultText, retired });
+    if (mode && mode.encrypted) {
+      if (!mode.key || !mode.kdf) throw new CryptoError('缺少同步加密密钥', 'invalid-key');
+      const envelope = await encryptText(payload, mode.key, mode.kdf);
+      return JSON.stringify({ format: SYNC_FORMAT, version: 1, sequence, encrypted: true, envelope });
+    }
+    return JSON.stringify({ format: SYNC_FORMAT, version: 1, sequence, encrypted: false, payload, checksum: await syncChecksum(payload) });
+  }
+
+  function inspectSyncSlot(text) {
+    let slot;
+    try { slot = JSON.parse(text); } catch (_) { throw new CryptoError('同步版本格式无效', 'invalid-sync-slot'); }
+    if (!slot || slot.format !== SYNC_FORMAT || slot.version !== 1 || !Number.isSafeInteger(slot.sequence) || slot.sequence < 1 || typeof slot.encrypted !== 'boolean') {
+      throw new CryptoError('同步版本格式无效', 'invalid-sync-slot');
+    }
+    if (slot.encrypted && (!slot.envelope || !parseEnvelope(JSON.stringify(slot.envelope)))) {
+      throw new CryptoError('同步版本加密信封无效', 'invalid-sync-slot');
+    }
+    if (!slot.encrypted && (typeof slot.payload !== 'string' || typeof slot.checksum !== 'string')) {
+      throw new CryptoError('同步版本明文格式无效', 'invalid-sync-slot');
+    }
+    return slot;
+  }
+
+  async function decodeSyncSlot(text, key) {
+    const slot = inspectSyncSlot(text);
+    let plaintext;
+    if (slot.encrypted) {
+      if (!key) throw new CryptoError('请先解锁同步密码库', 'locked');
+      plaintext = await decryptText(slot.envelope, key);
+    } else {
+      if (await syncChecksum(slot.payload) !== slot.checksum) throw new CryptoError('同步版本校验失败', 'invalid-sync-slot');
+      plaintext = slot.payload;
+    }
+    let payload;
+    try { payload = JSON.parse(plaintext); } catch (_) { throw new CryptoError('同步版本内容无效', 'invalid-sync-slot'); }
+    if (!payload || payload.format !== SYNC_FORMAT || payload.version !== 1 || payload.sequence !== slot.sequence || typeof payload.vault !== 'string') {
+      throw new CryptoError('同步版本序号或内容校验失败', 'invalid-sync-slot');
+    }
+    const retired = payload.retired === undefined ? [] : payload.retired;
+    if (!Array.isArray(retired) || retired.length > 3 || retired.some(x => typeof x !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(x))) throw new CryptoError('同步历史认证数据无效', 'invalid-sync-slot');
+    return { sequence: slot.sequence, vault: payload.vault, encrypted: slot.encrypted, envelope: slot.envelope || null, retired };
+  }
+
   /** 导出 / 导入原始密钥（base64），用于 storage.session 缓存 */
   async function exportKey(key) {
     const raw = await webcrypto().subtle.exportKey('raw', key);
@@ -243,6 +311,10 @@
     decryptText,
     parseEnvelope,
     serializeEnvelope,
+    encodeSyncSlot,
+    syncChecksum,
+    inspectSyncSlot,
+    decodeSyncSlot,
     exportKey,
     importKey,
     passwordHint,

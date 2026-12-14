@@ -80,7 +80,7 @@ const VAULT = {
 };
 
 function makeChrome(overrides) {
-  const calls = { messages: [], tabMessages: [], permissions: [] };
+  const calls = { messages: [], tabMessages: [], permissions: [], runtimeListeners: [] };
   const chrome = {
     runtime: {
       id: 'pwdmg-test',
@@ -88,10 +88,18 @@ function makeChrome(overrides) {
       getManifest: () => ({ version: '1.0.0' }),
       sendMessage: async (message) => {
         calls.messages.push(message);
+        if (message.type === 'settings:saveBehavior') {
+          const map = overrides && overrides.storage || {};
+          const settings = Object.assign({}, map.settings || {}, message.patch || {});
+          if (settings.sharedMode) settings.rememberDevice = false;
+          map.settings = settings;
+          if (overrides && overrides.onSet) overrides.onSet({ settings });
+          return { ok: true, settings };
+        }
         if (overrides && overrides.sendMessage) return overrides.sendMessage(message);
         return { ok: true };
       },
-      onMessage: { addListener: () => undefined },
+      onMessage: { addListener: fn => calls.runtimeListeners.push(fn) },
       openOptionsPage: async () => undefined,
     },
     tabs: {
@@ -202,8 +210,8 @@ test('弹窗：列出当前站点账号、显示密码、填充', { skip }, asyn
   fillBtn.click();
   await until(() => calls.tabMessages.some((m) => m.message.type === 'content:fill'), '发送填充消息');
   const fillCall = calls.tabMessages.find((m) => m.message.type === 'content:fill');
-  assert.equal(fillCall.message.entry.username, 'alice');
-  assert.equal(fillCall.message.entry.password, 'pw-alice');
+  assert.equal(fillCall.message.entry.username, undefined);
+  assert.equal(fillCall.message.entry.password, undefined);
   // 带上条目 id，页面里填完才会记账（useCount / 最近使用）
   assert.equal(fillCall.message.entry.id, 'e1');
   await until(() => calls.closed === true, '填充成功后关闭弹窗');
@@ -310,7 +318,7 @@ test('弹窗：未配置 WebDAV 时显示提示，可手动保存账号', { skip
   window.eval(read('src/popup/popup.js'));
 
   await until(() => window.document.getElementById('banner').hidden === false, '显示未配置提示');
-  assert.match(window.document.getElementById('banner-text').textContent, /尚未配置 WebDAV/);
+  assert.match(window.document.getElementById('banner-text').textContent, /尚未配置同步源/);
 
   // 打开手动添加表单
   window.document.getElementById('add-toggle').click();
@@ -392,7 +400,7 @@ test('弹窗：手动添加表单默认不显示（hidden 不被 CSS 的 display
   dom.window.close();
 });
 
-test('设置页：回填配置、保存并测试连接、渲染密码库', { skip }, async () => {
+test('设置页：保留已有连接配置并渲染密码库', { skip }, async () => {
   const settings = {
     webdavUrl: 'https://dav.example.com/pwdmg/vault.json',
     username: 'me',
@@ -428,6 +436,7 @@ test('设置页：回填配置、保存并测试连接、渲染密码库', { ski
       if (message.type === 'vault:test') {
         return { ok: true, exists: true, bytes: 2048, message: '连接成功，已找到远端文件' };
       }
+      if (message.type === 'vault:pull') return { ok: false, error: '尚未配置 WebDAV 地址' };
       return { ok: true };
     },
   });
@@ -450,20 +459,18 @@ test('设置页：回填配置、保存并测试连接、渲染密码库', { ski
   window.eval(read('src/options/options.js'));
 
   await until(() => window.document.querySelectorAll('#vault-list li').length === 3, '渲染密码库列表');
-  assert.equal(window.document.getElementById('wd-url').value, settings.webdavUrl);
+  assert.match(window.document.getElementById('sync-source-status').textContent, /之前配置的 WebDAV/);
+  assert.equal(window.document.getElementById('wd-url'), null);
   assert.equal(window.document.getElementById('opt-autofill').checked, true);
   assert.equal(window.document.getElementById('opt-autoopen').checked, false);
   assert.equal(window.document.getElementById('opt-interval').value, '30');
   assert.equal(window.document.getElementById('vault-count').textContent, '3');
 
-  // 保存并测试连接
-  window.document.getElementById('save-conn').click();
-  await until(() => /连接成功/.test(window.document.getElementById('conn-result').textContent), '显示连接结果');
-  assert.equal(window.document.getElementById('conn-result').dataset.state, 'ok');
-  assert.equal(calls.permissions.length, 1);
-  assert.equal(calls.permissions[0].origins[0], 'https://dav.example.com/*');
-  assert.ok(storedSettings, '设置已写入 storage');
-  assert.equal(storedSettings.webdavUrl, settings.webdavUrl);
+  assert.equal(storedSettings, null, '打开页面不会更改已有连接设置');
+
+  window.confirm = () => true;
+  window.document.getElementById('btn-pull').click();
+  await until(() => /尚未配置同步源/.test(window.document.getElementById('sync-status').textContent), '显示主同步配置提示');
 
   dom.window.close();
 });
@@ -695,81 +702,6 @@ test('设置页：未加密时可以设置主密码启用加密', { skip }, asyn
   dom.window.close();
 });
 
-test('设置页：地址只填到目录时保存会自动补全为 vault.json', { skip }, async () => {
-  const settings = {
-    webdavUrl: 'https://miya.teracloud.jp/dav/',
-    username: 'me',
-    password: 'secret',
-    authType: 'basic',
-    token: '',
-    createDirs: true,
-    encryptVault: false,
-    autoSave: true,
-    autoPrompt: true,
-    autoOpenPanel: true,
-    autoFillSingle: true,
-    confirmPasswordChange: true,
-    syncIntervalMin: 15,
-  };
-  let storedSettings = null;
-
-  const { chrome } = makeChrome({
-    storage: { settings },
-    sendMessage: async (message) => {
-      if (message.type === 'vault:list') {
-        return {
-          ok: true,
-          configured: true,
-          dirty: false,
-          lastSyncAt: null,
-          lastError: null,
-          vault: { version: 1, updatedAt: new Date().toISOString(), entries: [], tombstones: {} },
-          settings,
-        };
-      }
-      if (message.type === 'vault:test') {
-        return { ok: true, exists: false, message: '连接成功，远端文件尚不存在（首次保存时会自动创建）' };
-      }
-      return { ok: true };
-    },
-    onSet: (items) => {
-      if (items.settings) storedSettings = items.settings;
-    },
-  });
-
-  const dom = new JSDOM(read('src/options/options.html'), {
-    url: 'https://localhost/options.html',
-    pretendToBeVisual: true,
-    runScripts: 'outside-only',
-  });
-  const { window } = dom;
-  window.chrome = chrome;
-  window.browser = undefined;
-
-  window.eval(SHARED.api);
-  window.eval(SHARED.util);
-  window.eval(SHARED.vault);
-  window.eval(SHARED.webdav);
-  window.eval(SHARED.csv);
-  window.eval(SHARED.store);
-  window.eval(read('src/options/options.js'));
-
-  await until(() => window.document.getElementById('wd-url').value !== '', '回填设置');
-  window.document.getElementById('wd-url').value = 'https://miya.teracloud.jp/dav/pwdmg/';
-  window.document.getElementById('save-conn').click();
-
-  await until(() => /尚不存在/.test(window.document.getElementById('conn-result').textContent), '显示连接结果');
-  assert.equal(
-    window.document.getElementById('wd-url').value,
-    'https://miya.teracloud.jp/dav/pwdmg/vault.json',
-    '输入框应显示补全后的地址'
-  );
-  assert.ok(storedSettings, '设置已写入');
-  assert.equal(storedSettings.webdavUrl, 'https://miya.teracloud.jp/dav/pwdmg/vault.json');
-
-  dom.window.close();
-});
-
 test('设置页：导入 Chrome 密码 CSV（预览统计 + 跳过已存在）', { skip }, async () => {
   const settings = {
     webdavUrl: 'https://dav.example.com/pwdmg/vault.json',
@@ -847,7 +779,8 @@ test('设置页：导入 Chrome 密码 CSV（预览统计 + 跳过已存在）',
   ].join('\r\n');
 
   const input = window.document.getElementById('file-import');
-  const file = { name: 'Chrome 密码.csv', text: async () => csv };
+  window.TextDecoder = TextDecoder;
+  const file = { name: 'Chrome 密码.csv', arrayBuffer: async () => new TextEncoder().encode(csv).buffer };
   Object.defineProperty(input, 'files', { value: [file], configurable: true });
   input.dispatchEvent(new window.Event('change'));
 
@@ -863,6 +796,12 @@ test('设置页：导入 Chrome 密码 CSV（预览统计 + 跳过已存在）',
     'github.com|alice|pw-new,mail.example.com|bob|pw-bob'
   );
   assert.match(window.document.getElementById('sync-status').textContent, /新增 2/);
+  const callsBefore = sent.filter(m => m.type === 'vault:importEntries').length;
+  const broken = new Uint8Array([0xff, 0xfe]);
+  Object.defineProperty(input, 'files', { value: [{ name: 'bad.csv', arrayBuffer: async () => broken.buffer }], configurable: true });
+  input.dispatchEvent(new window.Event('change'));
+  await until(() => /UTF-8/.test(window.document.getElementById('sync-status').textContent), '拒绝无效 UTF-8');
+  assert.equal(sent.filter(m => m.type === 'vault:importEntries').length, callsBefore);
 
   dom.window.close();
 });
@@ -1200,4 +1139,201 @@ test('弹窗：状态栏显示「本机已记住 · 还剩 N 天」', { skip }, 
   assert.match(text, /已加密 · 未解锁/);
   assert.match(text, /还剩 3 天/);
   dom.window.close();
+});
+
+test('设置页：主密码加密置顶且不再显示旧 WebDAV 表单或旧备份迁移入口', { skip }, () => {
+  const dom = new JSDOM(read('src/options/options.html'));
+  const document = dom.window.document;
+  const cards = [...document.querySelectorAll('main > section.card')];
+  assert.deepEqual(cards.map((card) => card.querySelector('h2').textContent.trim().replace(/\s+/g, ' ')), [
+    '1 · 主密码加密（AES-GCM）', '2 · 备份与恢复', '3 · 记录与填充', '4 · 同步与数据', '5 · 密码库',
+  ]);
+  assert.equal(document.querySelector('#wd-url'), null);
+  assert.equal(document.querySelector('#main-webdav'), null);
+  assert.ok(cards[1].querySelector('#backup-sources'));
+  assert.ok(cards[1].querySelector('#sync-source-status'));
+  assert.equal(document.querySelector('#backup-legacy-details'), null);
+  assert.equal(document.querySelector('#backup-use-legacy'), null);
+  assert.ok(cards[1].querySelector('#backup-upload'));
+  assert.match(read('src/options/options.css'), /input:not\(\[type\]\)/);
+  dom.window.close();
+});
+
+test('设置页：本机记住与有效期同一行，永久有效期显示为零', { skip }, async () => {
+  const settings = { rememberDevice: true, rememberDeviceDays: 0 };
+  const dom = bootOptions({
+    storage: { settings },
+    sendMessage: async message => message.type === 'vault:list'
+      ? { ok: true, encrypted: true, locked: true, settings, remember: rememberStatus({ active: false, days: 0 }), vault: VAULT }
+      : { ok: true },
+  });
+  const { window } = dom, { document } = window;
+  const style = document.createElement('style'); style.textContent = read('src/options/options.css'); document.head.appendChild(style);
+  await until(() => document.getElementById('enc-remember').hidden === false, '本机记住选项');
+  const check = document.getElementById('enc-remember-chk');
+  const days = document.getElementById('enc-remember-days');
+  const row = document.querySelector('.remember-row');
+  assert.ok(row.contains(check) && row.contains(days));
+  assert.equal(window.getComputedStyle(row).display, 'flex');
+  assert.equal(window.getComputedStyle(row).flexWrap, 'wrap');
+  assert.equal(window.getComputedStyle(days.closest('label')).flexDirection, 'row');
+  assert.equal(days.value, '0');
+  assert.equal(days.disabled, false);
+  assert.equal(days.closest('label').textContent.replace(/\s/g, ''), '有效期（天）');
+  dom.window.close();
+});
+
+test('设置页：留空有效期不会误开启永久记住', { skip }, async () => {
+  const messages = [], settings = { rememberDevice: false, rememberDeviceDays: 7 };
+  const dom = bootOptions({ storage: { settings }, sendMessage: async message => {
+    messages.push(message);
+    if (message.type === 'vault:list') return { ok: true, encrypted: true, locked: true, settings, remember: { on: false }, vault: VAULT };
+    return { ok: true };
+  } });
+  const w = dom.window, d = w.document;
+  await until(() => d.getElementById('enc-remember').hidden === false, '本机记住选项');
+  d.getElementById('enc-remember-days').value = '';
+  const check = d.getElementById('enc-remember-chk'); check.checked = true;
+  check.dispatchEvent(new w.Event('change'));
+  assert.match(d.getElementById('enc-remember-msg').textContent, /0 至 365/);
+  assert.equal(check.checked, false);
+  assert.equal(d.getElementById('enc-remember-days').value, '7');
+  assert.equal(messages.some(m => m.type === 'vault:rememberDevice'), false);
+  dom.window.close();
+});
+
+test('设置页：存储源名称、类型和备份状态在行内纵向居中', { skip }, () => {
+  const dom = new JSDOM(read('src/options/options.html'));
+  const { window } = dom, { document } = window;
+  const style = document.createElement('style'); style.textContent = read('src/options/options.css'); document.head.appendChild(style);
+  const row = document.createElement('tr');
+  for (const value of ['S1', 'WebDAV', '已启用', '操作']) {
+    const cell = document.createElement('td'); cell.textContent = value; row.appendChild(cell);
+  }
+  document.getElementById('backup-sources').appendChild(row);
+  for (const cell of [...row.cells].slice(0, 3)) assert.equal(window.getComputedStyle(cell).verticalAlign, 'middle');
+  dom.window.close();
+});
+
+test('共享电脑模式只禁用本机记住，自动提示、展开、填充可配置并保存', { skip }, async () => {
+  const storage = { settings: { sharedMode: false, rememberDevice: true, rememberDeviceDays: 7, autoPrompt: true, autoOpenPanel: true, autoFillSingle: true } };
+  const saved = [];
+  const dom = bootOptions({ storage, onSet: data => { Object.assign(storage, data); saved.push(data); }, sendMessage: async message => {
+    if (message.type === 'vault:list') return { ok: true, encrypted: true, locked: false, settings: storage.settings, remember: rememberStatus(), vault: VAULT };
+    return { ok: true };
+  } });
+  const w = dom.window, d = w.document;
+  await until(() => d.getElementById('enc-remember').hidden === false, '设置页加载');
+  const shared = d.getElementById('opt-shared'); shared.checked = true; shared.dispatchEvent(new w.Event('change'));
+  await until(() => saved.some(item => item.settings && item.settings.sharedMode), '保存共享模式');
+  for (const id of ['opt-autoprompt', 'opt-autoopen', 'opt-autofill']) {
+    assert.equal(d.getElementById(id).disabled, false, id);
+    assert.equal(d.getElementById(id).checked, true, id);
+  }
+  assert.equal(d.getElementById('enc-remember-chk').disabled, true);
+  assert.equal(d.getElementById('enc-remember-chk').checked, false);
+  assert.equal(storage.settings.rememberDevice, false);
+  assert.equal(storage.settings.autoPrompt, true);
+  assert.equal(storage.settings.autoOpenPanel, true);
+  assert.equal(storage.settings.autoFillSingle, true);
+  const autoFill = d.getElementById('opt-autofill'); autoFill.checked = false; autoFill.dispatchEvent(new w.Event('change'));
+  await until(() => storage.settings.autoFillSingle === false, '保存关闭自动填充');
+  autoFill.checked = true; autoFill.dispatchEvent(new w.Event('change'));
+  await until(() => storage.settings.autoFillSingle === true, '保存开启自动填充');
+  assert.equal(storage.settings.sharedMode, true);
+  dom.window.close();
+});
+
+test('同步与数据展示当前源名称，兼容原有源与未配置状态', { skip }, async () => {
+  const storage = { settings: { syncSourceId: 'id-1', webdavUrl: 'https://example.com/vault.json' } };
+  const dom = bootOptions({ storage, sendMessage: async message => message.type === 'vault:list'
+    ? { ok: true, encrypted: true, locked: true, configured: true, vault: VAULT, settings: storage.settings }
+    : { ok: true } });
+  const w = dom.window, d = w.document;
+  const label = d.getElementById('current-sync-source');
+  await until(() => label.textContent.includes('解锁后显示名称'), '旧源名称提示');
+  w.dispatchEvent(new w.CustomEvent('pwdmg-backup-sources-updated', { detail: [{ id: 'other', name: 'Other' }, { id: 'id-1', name: 'S1' }] }));
+  assert.equal(label.textContent, '当前同步源：S1');
+  w.dispatchEvent(new w.CustomEvent('pwdmg-backup-sources-updated', { detail: [{ id: 'id-1', name: '<b>新名称</b>' }] }));
+  assert.equal(label.textContent, '当前同步源：<b>新名称</b>'); assert.equal(label.querySelector('b'), null);
+  w.dispatchEvent(new w.CustomEvent('pwdmg-backup-sources-updated', { detail: null }));
+  assert.match(label.textContent, /解锁后显示名称/);
+  storage.settings = { syncSourceId: 'id-2', syncSourceName: '云端', webdavUrl: 'https://example.com/vault.json' };
+  w.dispatchEvent(new w.Event('pwdmg-sync-settings-changed'));
+  await until(() => label.textContent === '当前同步源：云端', '新源名称');
+  storage.settings = { webdavUrl: 'https://example.com/vault.json' };
+  w.dispatchEvent(new w.Event('pwdmg-sync-settings-changed'));
+  await until(() => label.textContent === '当前同步源：原 WebDAV 同步连接', '旧版 WebDAV');
+  storage.settings = {};
+  w.dispatchEvent(new w.Event('pwdmg-sync-settings-changed'));
+  await until(() => label.textContent === '当前同步源：未配置', '未配置');
+  dom.window.close();
+});
+
+test('设置页：后台只返回部分设置时，更改行为不清除 WebDAV 多槽确认', { skip }, async () => {
+  const url = 'https://dav.example/vault.json';
+  const storage = { settings: { webdavUrl: url, webdavRotationConsent: url, autoPrompt: true } };
+  const dom = bootOptions({ storage, onSet: data => Object.assign(storage, data), sendMessage: async message => {
+    if (message.type === 'vault:list') return { ok: true, configured: true, encrypted: false, locked: false, settings: { autoPrompt: true, sharedMode: false }, vault: VAULT };
+    return { ok: true };
+  } });
+  const w = dom.window, d = w.document;
+  try {
+    await until(() => d.getElementById('opt-rotation-consent').checked, '多槽确认');
+    await until(() => d.getElementById('vault-meta').textContent.includes('账号'), '密码库加载');
+    const prompt = d.getElementById('opt-autoprompt'); prompt.checked = false; prompt.dispatchEvent(new w.Event('change'));
+    await until(() => storage.settings.autoPrompt === false, '行为设置保存');
+    assert.equal(storage.settings.webdavRotationConsent, url);
+  } finally { dom.window.close(); }
+});
+
+test('弹窗收到锁定通知立即清空密码及编辑框，旧加载响应不能恢复明文', { skip }, async () => {
+  let listCalls = 0, release, arrived;
+  const wait = new Promise(resolve => { arrived = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  const response = { ok: true, configured: true, encrypted: true, locked: false, vault: VAULT, settings: {} };
+  const { chrome, calls } = makeChrome({ sendMessage: async message => {
+    if (message.type === 'vault:list') { if (++listCalls === 2) { arrived(); await gate; } return response; }
+    if (message.type === 'vault:sync') return { ok: true, entries: 3 };
+    return { ok: true };
+  } });
+  const dom = new JSDOM(read('src/popup/popup.html'), { url: 'https://localhost/popup.html', pretendToBeVisual: true, runScripts: 'outside-only' });
+  const w = dom.window; w.chrome = chrome; w.eval(SHARED.api); w.eval(SHARED.util); w.eval(SHARED.vault); w.eval(read('src/popup/popup.js'));
+  await until(() => w.document.querySelectorAll('.entry').length === 2, '弹窗加载');
+  const row = w.document.querySelector('.entry');
+  [...row.querySelectorAll('button')].find(b => b.textContent === '编辑').click();
+  assert.ok(w.document.getElementById('f-password').value);
+  w.document.getElementById('sync-btn').click(); await wait;
+  calls.runtimeListeners.forEach(fn => fn({ type: 'vault:locked' }));
+  assert.equal(w.document.getElementById('f-password').value, '');
+  assert.equal(w.document.querySelectorAll('.entry').length, 0);
+  assert.equal(w.document.getElementById('lock-box').hidden, false);
+  release(); await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(w.document.querySelectorAll('.entry').length, 0);
+  assert.equal(w.document.getElementById('lock-box').hidden, false);
+  w.close();
+});
+
+test('设置页收到锁定通知清空显示和编辑中的密码，并拒绝过期的加载结果', { skip }, async () => {
+  let listCalls = 0, release, arrived;
+  const wait = new Promise(resolve => { arrived = resolve; }), gate = new Promise(resolve => { release = resolve; });
+  const response = { ok: true, configured: true, encrypted: true, locked: false, vault: VAULT, settings: {} };
+  const { chrome, calls } = makeChrome({ sendMessage: async message => {
+    if (message.type === 'vault:list') { if (++listCalls === 2) { arrived(); await gate; } return response; }
+    if (message.type === 'vault:history') return { ok: true, items: [] };
+    return { ok: true };
+  } });
+  const dom = new JSDOM(read('src/options/options.html'), { url: 'https://localhost/options.html', pretendToBeVisual: true, runScripts: 'outside-only' });
+  const w = dom.window; w.chrome = chrome; w.eval(SHARED.api); w.eval(SHARED.util); w.eval(SHARED.vault); w.eval(SHARED.webdav); w.eval(SHARED.csv); w.eval(SHARED.store); w.eval(read('src/options/options.js'));
+  await until(() => w.document.querySelectorAll('#vault-list li').length === 3, '设置加载');
+  const row = w.document.querySelector('#vault-list li');
+  [...row.querySelectorAll('button')].find(b => b.textContent === '编辑').click();
+  assert.ok(row.querySelector('.editpanel input[type="text"]:last-child') || row.querySelector('.editpanel'));
+  w.dispatchEvent(new w.Event('pwdmg-backup-restored')); await wait;
+  let lockedEvent = false; w.addEventListener('pwdmg-master-state-changed', e => { if (e.detail.locked) lockedEvent = true; });
+  calls.runtimeListeners.forEach(fn => fn({ type: 'vault:locked' }));
+  assert.equal(w.document.querySelectorAll('#vault-list li').length, 0); assert.equal(lockedEvent, true);
+  release(); await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(w.document.querySelectorAll('#vault-list li').length, 0);
+  assert.equal(w.document.getElementById('enc-unlock').hidden, false);
+  w.close();
 });

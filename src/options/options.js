@@ -4,9 +4,8 @@
 (function () {
   'use strict';
 
-  const { api, sendMessage } = window.PwdmgApi;
+  const { sendMessage } = window.PwdmgApi;
   const U = window.PwdmgUtil;
-  const Webdav = window.PwdmgWebdav;
   const Csv = window.PwdmgCsv;
   const Vault = window.PwdmgVault;
   const Store = window.PwdmgStore;
@@ -18,6 +17,7 @@
     settings: null,
     filter: '',
     editingId: null,
+    syncSourceNames: null,
   };
 
   /* ------------------------------ 工具 ------------------------------ */
@@ -33,32 +33,6 @@
     if (bytes < 1024) return bytes + ' B';
     if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
     return (bytes / 1024 / 1024).toFixed(1) + ' MB';
-  }
-
-  function originPatternOf(url) {
-    try {
-      const u = new URL(url);
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') return '';
-      return u.origin + '/*';
-    } catch (err) {
-      return '';
-    }
-  }
-
-  /**
-   * 申请 WebDAV 域名的访问权限。
-   * 必须作为点击处理函数里的第一个异步调用：Chrome 要求 permissions.request()
-   * 处于用户手势上下文中，中间插入其它 await 可能丢失手势。
-   * Firefox 在安装时已授予 host_permissions，这里失败/被拒绝也不影响后续请求。
-   */
-  function requestOriginPermission(url) {
-    const pattern = originPatternOf(url);
-    if (!pattern) return Promise.resolve(false);
-    try {
-      return Promise.resolve(api.permissions.request({ origins: [pattern] })).catch(() => false);
-    } catch (err) {
-      return Promise.resolve(false);
-    }
   }
 
   async function copyText(text) {
@@ -84,82 +58,6 @@
     }
   }
 
-  /* ------------------------------ 连接设置 ------------------------------ */
-
-  function fillConnection(settings) {
-    el('wd-url').value = settings.webdavUrl || '';
-    el('wd-auth').value = settings.authType || 'basic';
-    el('wd-user').value = settings.username || '';
-    el('wd-pass').value = settings.password || '';
-    el('wd-token').value = settings.token || '';
-    el('wd-createdirs').checked = !!settings.createDirs;
-    updateAuthVisibility();
-  }
-
-  function updateAuthVisibility() {
-    const auth = el('wd-auth').value;
-    document.querySelectorAll('[data-auth]').forEach((node) => {
-      node.style.display = node.getAttribute('data-auth') === auth ? '' : 'none';
-    });
-  }
-
-  function collectConnection() {
-    return {
-      webdavUrl: el('wd-url').value.trim(),
-      authType: el('wd-auth').value,
-      username: el('wd-user').value,
-      password: el('wd-pass').value,
-      token: el('wd-token').value.trim(),
-      createDirs: el('wd-createdirs').checked,
-    };
-  }
-
-  async function saveConnection() {
-    const button = el('save-conn');
-    const resultNode = el('conn-result');
-    const payload = collectConnection();
-
-    if (!payload.webdavUrl) {
-      setResult(resultNode, '请填写 WebDAV 文件地址', 'error');
-      return;
-    }
-    if (!/^https?:\/\//i.test(payload.webdavUrl)) {
-      setResult(resultNode, '地址必须以 http:// 或 https:// 开头', 'error');
-      return;
-    }
-
-    // 填成目录（或以 / 结尾）时自动补成 …/vault.json，避免 GET 拿到目录列表网页
-    const normalized = Webdav.normalizeUrl(payload.webdavUrl);
-    if (normalized !== payload.webdavUrl) {
-      payload.webdavUrl = normalized;
-      el('wd-url').value = normalized;
-      setResult(resultNode, '已自动补全为文件地址：' + normalized);
-    }
-
-    button.disabled = true;
-    setResult(resultNode, '正在申请访问该地址的权限…');
-    const permission = requestOriginPermission(payload.webdavUrl);
-    await permission;
-
-    state.settings = await Store.saveSettings(payload);
-    await sendMessage({ type: 'settings:changed' });
-
-    setResult(resultNode, '正在测试连接…');
-    const res = await sendMessage({ type: 'vault:test', settings: state.settings });
-    button.disabled = false;
-
-    if (res && res.ok) {
-      const extra = res.bytes ? '（文件约 ' + formatBytes(res.bytes) + '）' : '';
-      const etagNote = res.etagWeak
-        ? ' · 服务器返回弱 ETag（W/ 开头），若同步报 412 请勾选下方「兼容模式」'
-        : '';
-      setResult(resultNode, (res.message || '连接成功') + extra + etagNote, res.etagWeak ? 'warn' : 'ok');
-      await refreshVault();
-    } else {
-      setResult(resultNode, '连接失败：' + ((res && res.error) || '未知错误'), 'error');
-    }
-  }
-
   /* ------------------------------ 行为设置 ------------------------------ */
 
   function updateSharedUi(settings) {
@@ -173,14 +71,6 @@
       inputLock.value = String(minutes);
       inputLock.disabled = !shared;
     }
-    // 共享模式下强制关闭的几项：禁用并置为未勾选，手感上“关掉了”
-    const depIds = ['opt-autoprompt', 'opt-autoopen', 'opt-autofill'];
-    depIds.forEach((id) => {
-      const node = el(id);
-      if (!node) return;
-      node.disabled = shared;
-      if (shared) node.checked = false;
-    });
     // 本机记住也强制关闭
     const rChk = el('enc-remember-chk');
     const rDays = el('enc-remember-days');
@@ -194,7 +84,7 @@
     }
     if (hint) {
       if (shared) {
-        hint.textContent = '已开启：自动提示/展开/填充与本机记住已关闭，闲置 ' + minutes + ' 分钟后自动锁定（仅加密已启用时生效）。';
+        hint.textContent = '已开启：本机记住已关闭，闲置 ' + minutes + ' 分钟后自动锁定（仅加密已启用时生效）。';
         hint.dataset.state = 'ok';
       } else {
         hint.textContent = '';
@@ -208,11 +98,16 @@
     el('opt-autoprompt').checked = !!settings.autoPrompt;
     el('opt-autoopen').checked = !!settings.autoOpenPanel;
     el('opt-autofill').checked = !!settings.autoFillSingle;
+    el('opt-subdomains').checked = !!settings.allowSubdomains;
     el('opt-confirm-change').checked = !!settings.confirmPasswordChange;
     el('opt-interval').value = settings.syncIntervalMin || 15;
     el('opt-noifmatch').checked = !!settings.noIfMatch;
+    let currentDav = '';
+    try { currentDav = window.PwdmgWebdav.normalizeUrl(settings.webdavUrl); } catch (_) {}
+    el('opt-rotation-consent').checked = !!currentDav && settings.webdavRotationConsent === currentDav;
     el('enc-remember-chk').checked = !!settings.rememberDevice;
-    el('enc-remember-days').value = String(Number(settings.rememberDeviceDays) || 7);
+    const rememberDays = Number(settings.rememberDeviceDays);
+    el('enc-remember-days').value = String(Number.isFinite(rememberDays) ? rememberDays : 7);
     el('enc-remember-days').disabled = !settings.rememberDevice;
     updateSharedUi(settings);
   }
@@ -222,25 +117,41 @@
     const rawLock = Number(el('opt-autolock') && el('opt-autolock').value);
     return {
       autoSave: el('opt-autosave').checked,
-      autoPrompt: shared ? false : el('opt-autoprompt').checked,
-      autoOpenPanel: shared ? false : el('opt-autoopen').checked,
-      autoFillSingle: shared ? false : el('opt-autofill').checked,
+      autoPrompt: el('opt-autoprompt').checked,
+      autoOpenPanel: el('opt-autoopen').checked,
+      autoFillSingle: el('opt-autofill').checked,
       confirmPasswordChange: el('opt-confirm-change').checked,
+      allowSubdomains: el('opt-subdomains').checked,
       syncIntervalMin: Number(el('opt-interval').value) || 15,
       noIfMatch: el('opt-noifmatch').checked,
+      webdavRotationConsent: el('opt-rotation-consent').checked && state.settings && state.settings.webdavUrl ? window.PwdmgWebdav.normalizeUrl(state.settings.webdavUrl) : '',
       sharedMode: shared,
       autoLockMinutes: Number.isFinite(rawLock) ? Math.min(Math.max(Math.round(rawLock), 1), 60) : 5,
     };
   }
 
-  const saveBehavior = async () => {
-    const patch = collectBehavior();
+  const saveBehavior = async (event) => {
+    const all = collectBehavior();
+    const keys = {
+      'opt-autosave': 'autoSave', 'opt-autoprompt': 'autoPrompt', 'opt-autoopen': 'autoOpenPanel',
+      'opt-autofill': 'autoFillSingle', 'opt-confirm-change': 'confirmPasswordChange',
+      'opt-subdomains': 'allowSubdomains', 'opt-interval': 'syncIntervalMin', 'opt-noifmatch': 'noIfMatch',
+      'opt-rotation-consent': 'webdavRotationConsent', 'opt-shared': 'sharedMode', 'opt-autolock': 'autoLockMinutes',
+    };
+    const key = event && event.target && keys[event.target.id];
+    const patch = key ? { [key]: all[key] } : all;
     // 实时更新本地 UI 的禁用态，手感更直观
     updateSharedUi(Object.assign({}, state.settings || {}, patch));
-    state.settings = await Store.saveSettings(patch);
-    // 共享模式开启后，后台已强制关闭的字段要同步回本地展示
+    const saved = await sendMessage({ type: 'settings:saveBehavior', patch });
+    if (!saved || !saved.ok || !saved.settings) {
+      setResult(el('behavior-hint'), (saved && saved.error) || '设置保存失败', 'error');
+      state.settings = await Store.getSettings();
+      fillBehavior(state.settings);
+      return;
+    }
+    state.settings = saved.settings;
+    // 显示保存后的设置与互斥状态
     fillBehavior(state.settings);
-    await sendMessage({ type: 'settings:changed' });
     const hint = el('behavior-hint');
     hint.textContent = '已保存 · ' + new Date().toLocaleTimeString();
     // 刷新“本机记住”一行的真实状态（共享模式下已强制关闭）
@@ -336,7 +247,7 @@
       setMsg('enc-enable-msg', '两次输入的主密码不一致', 'error');
       return;
     }
-    if (!window.confirm('启用后，WebDAV 上的文件会立即被加密覆盖；主密码丢失将无法恢复。继续？')) return;
+    if (!window.confirm('启用后，同步源上的文件会立即被加密覆盖；主密码丢失将无法恢复。继续？')) return;
 
     const btn = el('enc-enable-btn');
     btn.disabled = true;
@@ -383,7 +294,7 @@
 
   async function disableEncryption() {
     const ok = window.confirm(
-      '关闭加密后，WebDAV 上的密码库会变回明文 JSON，任何能访问该文件的人都能看到密码。确定继续？'
+      '关闭加密后，同步源上的密码库会变回明文 JSON，任何能访问该文件的人都能看到密码。统一密码备份将暂停；再次启用后可能需要旧主密码重新关联备份设置。确定继续？'
     );
     if (!ok) return;
     const res = await sendMessage({ type: 'vault:disableEncryption' });
@@ -433,18 +344,18 @@
     if (res.ok) {
       setResult(el('sync-status'), '同步完成 · 共 ' + (res.entries || 0) + ' 个账号', 'ok');
     } else {
-      setResult(el('sync-status'), '同步失败：' + (res.error || '未知错误'), 'error');
+      setResult(el('sync-status'), '同步失败：' + (res.configured === false ? '尚未配置同步源，请在第 2 项为共享存储源选择「设为同步源」。' : (res.error || '未知错误')), 'error');
     }
     await refreshVault({ keepStatus: true });
   }
 
   async function pullRemote() {
-    const ok = window.confirm('将用 WebDAV 上的文件覆盖本地缓存，未上传的本地改动会丢失。继续？');
+    const ok = window.confirm('将用 同步源上的文件覆盖本地缓存，未上传的本地改动会丢失。继续？');
     if (!ok) return;
-    setResult(el('sync-status'), '正在从 WebDAV 拉取…');
+    setResult(el('sync-status'), '正在从同步源拉取…');
     const res = await sendMessage({ type: 'vault:pull' });
-    if (res && res.ok) setResult(el('sync-status'), '已从 WebDAV 重新拉取', 'ok');
-    else setResult(el('sync-status'), '拉取失败：' + ((res && res.error) || '未知错误'), 'error');
+    if (res && res.ok) setResult(el('sync-status'), '已从同步源重新拉取', 'ok');
+    else setResult(el('sync-status'), '拉取失败：' + (res && res.error === '尚未配置 WebDAV 地址' ? '尚未配置同步源，请在第 2 项为共享存储源选择「设为同步源」。' : ((res && res.error) || '未知错误')), 'error');
     await refreshVault({ keepStatus: true });
   }
 
@@ -480,15 +391,21 @@
   }
 
   async function importVault(file) {
+    if (file.size > 32 * 1024 * 1024) {
+      setResult(el('sync-status'), '导入失败：文件超过 32 MB', 'error');
+      return;
+    }
     if (state.encryption && state.encryption.locked) {
       setResult(el('sync-status'), '请先解锁再导入', 'error');
       return;
     }
     let text;
     try {
-      text = await file.text();
+      const bytes = await file.arrayBuffer();
+      if (bytes.byteLength > 32 * 1024 * 1024) throw new Error('文件超过 32 MB');
+      text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     } catch (err) {
-      setResult(el('sync-status'), '读取文件失败', 'error');
+      setResult(el('sync-status'), '读取文件失败：请确认文件未损坏且为 UTF-8 编码', 'error');
       return;
     }
     if (looksLikeCsv(file, text)) return importCsv(text, file.name);
@@ -519,7 +436,7 @@
       (overwrite
         ? '已存在的账号：密码不同会被覆盖。'
         : '已存在的账号：会跳过，不覆盖（勾选「导入时覆盖已有密码」可以替换）。') +
-      '\n\n导入后会立即同步到 WebDAV，继续？';
+      '\n\n导入后会立即同步到已配置的存储源，继续？';
     if (!window.confirm(prompt)) return;
 
     setResult(el('sync-status'), '正在导入 ' + parsed.entries.length + ' 个账号…');
@@ -557,7 +474,7 @@
       setResult(el('sync-status'), '导入失败：' + err.message, 'error');
       return;
     }
-    const ok = window.confirm('将把 ' + parsed.entries.length + ' 个账号合并进当前密码库并同步到 WebDAV，继续？');
+    const ok = window.confirm('将把 ' + parsed.entries.length + ' 个账号合并进当前密码库并同步到已配置的存储源，继续？');
     if (!ok) return;
     const res = await sendMessage({ type: 'vault:import', text });
     if (res && res.ok) {
@@ -633,13 +550,13 @@
 
   async function restoreHistory(item) {
     const ok = window.confirm(
-      '用这份快照覆盖当前密码库并同步到 WebDAV？\n\n快照时间：' +
+      '用这份快照覆盖当前密码库并同步到已配置的存储源？\n\n快照时间：' +
         U.formatRelativeTime(item.at) +
         '\n当前内容会先被自动留存一份，可以再恢复回来。'
     );
     if (!ok) return;
     setResult(el('sync-status'), '正在恢复快照…');
-    const res = await sendMessage({ type: 'vault:restoreHistory', at: item.at });
+    const res = await sendMessage({ type: 'vault:restoreHistory', id: item.id || '', at: item.at });
     if (res && res.ok) {
       const syncNote = res.sync ? (res.sync.ok ? ' · 已同步' : ' · 待同步') : '';
       setResult(el('sync-status'), '已恢复到 ' + res.entries + ' 个账号' + syncNote, 'ok');
@@ -652,7 +569,7 @@
 
   async function pushLocal() {
     const ok = window.confirm(
-      '把本地的密码库整体覆盖到 WebDAV？\n\n远端当前的改动会被丢弃（覆盖前会自动留一份快照）。' +
+      '把本地的密码库整体覆盖到已配置的同步源？\n\n远端当前的改动会被丢弃（覆盖前会自动留一份快照）。' +
         '远端文件损坏时用这个按钮修复。'
     );
     if (!ok) return;
@@ -765,11 +682,11 @@
       }, 3000);
       return;
     }
-    deleteEntry(entry.id);
+    deleteEntry(entry);
   }
 
-  async function deleteEntry(id) {
-    const res = await sendMessage({ type: 'vault:deleteEntry', id });
+  async function deleteEntry(entry) {
+    const res = await sendMessage({ type: 'vault:deleteEntry', id: entry.id, expectedUpdatedAt: entry.updatedAt });
     if (res && res.ok) {
       setResult(el('sync-status'), '已删除', 'ok');
       await refreshVault({ keepStatus: true });
@@ -831,7 +748,7 @@
         username: userInput.value.trim(),
         password: passInput.value,
       });
-      const res = await sendMessage({ type: 'vault:saveEntry', entry: payload });
+      const res = await sendMessage({ type: 'vault:saveEntry', entry: payload, expectedUpdatedAt: entry.updatedAt });
       if (res && res.ok) {
         setResult(el('sync-status'), '已保存修改', 'ok');
         await refreshVault({ keepStatus: true });
@@ -848,15 +765,20 @@
 
   /* ------------------------------ 加载 ------------------------------ */
 
+  let vaultEpoch = 0;
   async function refreshVault(options) {
+    const epoch = ++vaultEpoch;
     const res = await sendMessage({ type: 'vault:list' });
+    if (epoch !== vaultEpoch) return;
     if (!res || !res.ok) {
       setResult(el('sync-status'), '后台未响应，请重新加载扩展', 'error');
       return;
     }
     // 后台返回的 settings 包含最新的共享电脑模式状态，同步到本地以驱动 UI 禁用态
     if (res.settings) {
-      state.settings = res.settings;
+      // vault:list intentionally returns only non-sensitive settings. Keep the
+      // full settings loaded by this page (notably the WebDAV consent URL).
+      state.settings = Object.assign({}, state.settings || {}, res.settings);
       updateSharedUi(state.settings);
       // 同时校正“本机记住”勾选框的禁用态
       const rChk = el('enc-remember-chk');
@@ -867,6 +789,7 @@
       }
     } else if (res.sharedMode !== undefined) {
       if (!state.settings) state.settings = await Store.getSettings();
+      if (epoch !== vaultEpoch) return;
       state.settings.sharedMode = !!res.sharedMode;
       if (res.autoLockMinutes) state.settings.autoLockMinutes = res.autoLockMinutes;
       updateSharedUi(state.settings);
@@ -880,6 +803,7 @@
       remember: res.remember || null,
     };
     renderEncryption(state.encryption);
+    window.dispatchEvent(new CustomEvent('pwdmg-master-state-changed', { detail: { encrypted: !!res.encrypted, locked: !!res.locked } }));
     renderVault();
     renderExportHint();
 
@@ -893,7 +817,7 @@
       if (res.locked) {
         setResult(el('sync-status'), '密码库已加密并处于锁定状态，解锁后才会同步。', 'error');
       } else if (!res.configured) {
-        setResult(el('sync-status'), '尚未配置 WebDAV，账号目前只保存在本地缓存。', 'error');
+        setResult(el('sync-status'), '尚未配置同步源，请在第 2 项配置。', 'error');
       } else if (res.lastError) {
         setResult(el('sync-status'), '同步失败：' + res.lastError, 'error');
       } else {
@@ -902,28 +826,54 @@
     }
   }
 
+  function renderSyncSource(settings) {
+    const node = el('sync-source-status');
+    const current = el('current-sync-source');
+    const matched = state.syncSourceNames && state.syncSourceNames.find(item => item.id === settings.syncSourceId);
+    if (settings.syncSourceId) {
+      const name = (matched && matched.name) || settings.syncSourceName || (settings.syncSource && settings.syncSource.name);
+      current.textContent = name ? '当前同步源：' + name : '当前同步源：已配置（解锁后显示名称）';
+    } else if (settings.syncSource) {
+      current.textContent = '当前同步源：' + (settings.syncSource.name || (settings.syncSource.type || '').toUpperCase());
+    } else if (settings.webdavUrl) {
+      current.textContent = '当前同步源：原 WebDAV 同步连接';
+    } else {
+      current.textContent = '当前同步源：未配置';
+    }
+    if (settings.syncSourceId || settings.syncSource) {
+      node.textContent = '已配置同步源；可在下方存储源列表管理或更换。';
+    } else if (settings.webdavUrl) {
+      node.textContent = '正在使用之前配置的 WebDAV 同步连接；原配置继续生效。可在下方添加共享存储源并设为同步源以更换。';
+    } else {
+      node.textContent = '尚未配置同步源；请在下方添加共享存储源并设为同步源。';
+    }
+  }
+
   async function refreshAll() {
     state.settings = await Store.getSettings();
+    renderSyncSource(state.settings);
     fillBehavior(state.settings);
     await refreshVault();
   }
 
   async function init() {
     state.settings = await Store.getSettings();
-    fillConnection(state.settings);
+    renderSyncSource(state.settings);
     fillBehavior(state.settings);
     await refreshVault();
     await refreshHistory();
-
-    if (!state.settings.webdavUrl) {
-      el('wd-url').focus();
-      setResult(el('conn-result'), '首次使用：请先填写 WebDAV 文件地址。');
-    }
   }
 
   /* ------------------------------ 事件 ------------------------------ */
 
-  el('wd-auth').addEventListener('change', updateAuthVisibility);
+  window.addEventListener('pwdmg-backup-sources-updated', event => {
+    state.syncSourceNames = event.detail;
+    if (state.settings) renderSyncSource(state.settings);
+  });
+  window.addEventListener('pwdmg-sync-settings-changed', () => { refreshAll().catch(() => undefined); });
+  el('go-storage-section').addEventListener('click', () => {
+    el('storage-section').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
   el('notice-dismiss').addEventListener('click', dismissNotice);
   el('btn-push').addEventListener('click', pushLocal);
   el('btn-history').addEventListener('click', refreshHistory);
@@ -940,9 +890,20 @@
       return;
     }
     const remember = !!el('enc-remember-chk').checked;
-    const rawDays = Number(el('enc-remember-days').value);
-    const days = Number.isFinite(rawDays) ? rawDays : 7;
-    el('enc-remember-days').disabled = !remember;
+    const daysInput = el('enc-remember-days');
+    const value = daysInput.value.trim();
+    const days = Number(value);
+    if (remember && (!value || !Number.isInteger(days) || days < 0 || days > 365)) {
+      el('enc-remember-chk').checked = !!(state.settings && state.settings.rememberDevice);
+      daysInput.disabled = !el('enc-remember-chk').checked;
+      if (daysInput.disabled) {
+        const saved = state.settings && Number(state.settings.rememberDeviceDays);
+        daysInput.value = String(Number.isInteger(saved) && saved >= 0 && saved <= 365 ? saved : 7);
+      }
+      setMsg('enc-remember-msg', '请输入 0 至 365 的整数天数；0 表示永久', 'error');
+      return;
+    }
+    daysInput.disabled = !remember;
     const res = await sendMessage({ type: 'vault:rememberDevice', remember, days });
     if (res && res.ok) {
       state.settings = res.settings;
@@ -971,7 +932,6 @@
       unlockEncryption();
     }
   });
-  el('save-conn').addEventListener('click', saveConnection);
   el('btn-sync').addEventListener('click', syncNow);
   el('btn-pull').addEventListener('click', pullRemote);
   el('btn-export').addEventListener('click', exportVault);
@@ -981,7 +941,7 @@
     if (file) await importVault(file);
   });
 
-  ['opt-autosave', 'opt-autoprompt', 'opt-autoopen', 'opt-autofill', 'opt-confirm-change', 'opt-noifmatch'].forEach((id) => {
+  ['opt-autosave', 'opt-autoprompt', 'opt-autoopen', 'opt-autofill', 'opt-subdomains', 'opt-confirm-change', 'opt-noifmatch', 'opt-rotation-consent'].forEach((id) => {
     const node = el(id);
     if (node) node.addEventListener('change', saveBehavior);
   });
@@ -1000,7 +960,24 @@
   }, 120);
   el('search').addEventListener('input', onSearch);
 
+  const runtime = window.PwdmgApi.api && window.PwdmgApi.api.runtime;
+  if (runtime && runtime.onMessage && typeof runtime.onMessage.addListener === 'function') {
+    runtime.onMessage.addListener(message => {
+      if (!message || message.type !== 'vault:locked') return;
+      ++vaultEpoch;
+      state.vault = Vault.empty();
+      state.encryption = { encrypted: true, locked: true };
+      document.querySelectorAll('input[type="password"]').forEach(input => { input.value = ''; });
+      renderEncryption(state.encryption);
+      renderVault();
+      el('vault-meta').textContent = '密码库已锁定';
+      setResult(el('sync-status'), '密码库已锁定', 'error');
+      window.dispatchEvent(new CustomEvent('pwdmg-master-state-changed', { detail: { encrypted: true, locked: true } }));
+    });
+  }
+  window.addEventListener('pwdmg-backup-restored', () => refreshAll().catch(() => undefined));
+
   init().catch((err) => {
-    setResult(el('conn-result'), '初始化失败：' + (err && err.message ? err.message : err), 'error');
+    setResult(el('sync-source-status'), '初始化失败：' + (err && err.message ? err.message : err), 'error');
   });
 })();

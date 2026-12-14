@@ -38,7 +38,10 @@ function walk(dir, prefix, out) {
     if (name === '.DS_Store' || name === 'Thumbs.db') continue;
     const full = path.join(dir, name);
     const rel = prefix ? prefix + '/' + name : name;
-    const stat = fs.statSync(full);
+    const stat = fs.lstatSync(full);
+    // Never follow a source-tree symlink into credentials or files outside
+    // the build directory, or recurse forever through a link cycle.
+    if (stat.isSymbolicLink()) throw new Error('打包目录包含符号链接，已停止：' + rel);
     if (stat.isDirectory()) {
       walk(full, rel, out);
     } else if (stat.isFile()) {

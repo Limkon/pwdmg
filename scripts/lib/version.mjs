@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+export const FIXED_VERSION = '1.9.0';
 export const PACKAGE_JSON = path.join(ROOT, 'package.json');
 export const LOCKFILE = path.join(ROOT, 'package-lock.json');
 export const MANIFESTS = [
@@ -32,6 +33,7 @@ export function readVersions() {
 
 /** 把版本号写进 package.json、两个 manifest，以及 package-lock.json（CI 的 npm ci 要用） */
 export function writeVersions(version) {
+  if (version !== FIXED_VERSION) throw new Error('版本固定为 ' + FIXED_VERSION + '，不允许递增或改为其他版本');
   const pkg = readJson(PACKAGE_JSON);
   pkg.version = version;
   writeJson(PACKAGE_JSON, pkg);
@@ -67,6 +69,14 @@ export function bumpVersion(current, kind) {
 export function assertConsistent(tag) {
   const versions = readVersions();
   const problems = [];
+  if (versions.package !== FIXED_VERSION) problems.push(`package.json 必须固定为 ${FIXED_VERSION}，当前为 ${versions.package}`);
+  if (!fs.existsSync(LOCKFILE)) problems.push('缺少 package-lock.json');
+  else {
+    const lock = readJson(LOCKFILE);
+    if (lock.version !== versions.package) problems.push(`package-lock.json = ${lock.version}，package.json = ${versions.package}`);
+    if (!lock.packages || !lock.packages['']) problems.push('package-lock.json 缺少根包记录');
+    else if (lock.packages[''].version !== versions.package) problems.push(`package-lock.json 根包版本 = ${lock.packages[''].version}，package.json = ${versions.package}`);
+  }
 
   if (versions.chrome !== versions.package) {
     problems.push(`manifests/manifest.chrome.json = ${versions.chrome}，package.json = ${versions.package}`);

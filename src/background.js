@@ -22,6 +22,8 @@
       '/src/shared/vault.js',
       '/src/shared/webdav.js',
       '/src/shared/crypto.js',
+      '/src/shared/backup-providers.js',
+      '/src/shared/main-sync.js',
       '/src/shared/store.js'
     );
   }
@@ -33,6 +35,26 @@
   const Crypto = g.PwdmgCrypto;
   const S = g.PwdmgStore;
 
+  const hasSyncSource = settings => !!(settings.syncSource || settings.webdavUrl);
+  function syncIdentity(settings) {
+    return JSON.stringify({
+      syncSource: settings.syncSource, syncSourceId: settings.syncSourceId,
+      webdavUrl: settings.webdavUrl, webdavRotationConsent: settings.webdavRotationConsent,
+      authType: settings.authType, username: settings.username, password: settings.password,
+      token: settings.token, noIfMatch: settings.noIfMatch, createDirs: settings.createDirs,
+    });
+  }
+  const syncClient = settings => {
+    if (settings.syncSource) return g.PwdmgBackupProviders.createSyncClient(settings.syncSource);
+    const client = D.createClient(settings);
+    const source = { name: '主同步', type: 'webdav', mainSync: true, url: client.url,
+      username: settings.username, secret: settings.password, authType: settings.authType, token: settings.token };
+    client.rotation = g.PwdmgMainSync.create(source, g.PwdmgBackupProviders, Crypto, V);
+    client.rotationConsent = settings.webdavRotationConsent === client.url;
+    return client;
+  };
+
+  const BACKUP_ALARM = 'pwdmg-backup';
   const SYNC_ALARM = 'pwdmg-sync';
   const RETRY_ALARM = 'pwdmg-retry';
   const MIN_IDLE_SECONDS = 15; // chrome.idle / browser.idle 允许的最小检测间隔
@@ -42,6 +64,15 @@
   let cache = null;
   let cachePromise = null;
   let syncChain = Promise.resolve();
+  let securityChain = Promise.resolve();
+  let lockInProgress = false;
+  let localStorageRestricted = false;
+  if (api.storage && api.storage.local && typeof api.storage.local.setAccessLevel === 'function') {
+    try {
+      Promise.resolve(api.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' }))
+        .then(() => { localStorageRestricted = true; }).catch(() => undefined);
+    } catch (_) { /* Firefox / older browsers may not support this API. */ }
+  }
   let initialSyncStarted = false;
   let lastAttemptAt = 0;
   let followUpTimer = null;
@@ -73,13 +104,32 @@
     return run;
   }
 
+  // Encryption/key state changes cannot overlap: a lock must not invalidate a
+  // key rotation halfway through its remote commit. The caller waits for it.
+  function serializeSecurity(task) {
+    const run = securityChain.then(task, task);
+    securityChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
   /**
    * 每次在本地改动密码库时递增版本号。
    * 同步是异步的：如果上传期间用户又增删了条目，同步结束时不能直接用旧快照覆盖本地，
    * 否则删除的条目会“复活”。performSync 用 rev 检测这种情况并改为合并 + 追加一次同步。
    */
+  function scheduleAutoBackup() {
+    api.storage.local.get('backupAutoKey').then(data => {
+      if (data.backupAutoKey) api.alarms.create(BACKUP_ALARM, { delayInMinutes: 0.5 });
+    }).catch(() => {
+      // A transient settings read must not silently lose the only backup
+      // trigger. The alarm rechecks whether automatic backup is still enabled.
+      try { api.alarms.create(BACKUP_ALARM, { delayInMinutes: 5 }); } catch (_) { /* browser alarm unavailable */ }
+    });
+  }
+
   function bumpRev(c) {
     c.rev = (c.rev || 0) + 1;
+    scheduleAutoBackup();
     return c.rev;
   }
 
@@ -96,7 +146,7 @@
   }
 
   function isLocked(c) {
-    return !!c.encrypted && !c.key;
+    return !!c.encrypted && (!c.key || lockInProgress);
   }
 
   async function setBadge(text, color) {
@@ -119,7 +169,7 @@
     let color = BADGE_COLOR.ok;
     let title = '秦二密码管理 · WebDAV 同步';
 
-    if (!s.webdavUrl) {
+    if (!hasSyncSource(s)) {
       title += '（未配置 WebDAV）';
     } else if (isLocked(c)) {
       text = '锁';
@@ -164,6 +214,7 @@
       cipher: null,
       locked: false,
       notice: '',
+      remoteKeyConflict: false,
     };
   }
 
@@ -182,7 +233,9 @@
       const settings = await S.getSettings();
       if (settings && settings.sharedMode) return null;
     } catch (err) {
-      /* ignore */
+      // If the shared-mode setting is unavailable, do not assume this is a
+      // trusted device and recover a persistent key.
+      return null;
     }
     // 「记住本机」：会话密钥丢了（浏览器重启 / 新会话）时，用本地记住的密钥恢复，
     // 主密码不需要再输入。密钥过期或损坏时统一返回 null（保持锁定）。
@@ -222,6 +275,7 @@
     base.cipher = record.cipher || null;
     base.kdf = record.kdf || (record.cipher && record.cipher.kdf) || null;
     base.notice = typeof record.notice === 'string' ? record.notice : '';
+    base.remoteKeyConflict = !!record.remoteKeyConflict || base.notice === '远端密码库已重加密（其他设备可能改过主密码），请重新输入当前主密码';
 
     if (record.cipher) {
       base.encrypted = true;
@@ -231,14 +285,14 @@
         return base;
       }
       try {
-        base.vault = V.parse(await Crypto.decryptText(record.cipher, key));
+        base.vault = V.parseStrict(await Crypto.decryptText(record.cipher, key));
         base.key = key;
       } catch (err) {
         base.locked = true;
         base.vault = V.empty();
         await S.writeSessionKey(null);
         // 密钥解不开（远端换过主密码 / 文件损坏）：本机记住的密钥同样失效
-        await S.forgetRememberedKey();
+        await S.clearRememberedKey();
       }
       return base;
     }
@@ -270,7 +324,14 @@
     return cachePromise;
   }
 
-  async function persist() {
+  let persistChain = Promise.resolve();
+  function persist() {
+    const task = persistChain.then(() => persistCurrent());
+    persistChain = task.then(() => undefined, () => undefined);
+    return task;
+  }
+
+  async function persistCurrent() {
     if (!cache) return;
     const record = {
       etag: cache.etag || null,
@@ -281,30 +342,38 @@
       encrypted: !!cache.encrypted,
       kdf: cache.kdf || null,
       notice: cache.notice || '',
+      remoteKeyConflict: !!cache.remoteKeyConflict,
     };
 
     if (cache.encrypted) {
-      const key = cache.key || (await getKey(cache));
-      if (key && cache.kdf) {
+      // A locked cache must never be unlocked as a side effect of persisting.
+      // Snapshot key, parameters and content before the asynchronous encryption.
+      const key = cache.key;
+      const kdf = cache.kdf;
+      if (key && kdf) {
         try {
-          const envelope = await Crypto.encryptText(V.serialize(cache.vault), key, cache.kdf);
+          const plaintext = V.serialize(cache.vault);
+          const envelope = await Crypto.encryptText(plaintext, key, kdf);
           record.cipher = envelope;
-          cache.cipher = envelope;
-          cache.key = key;
-          cache.locked = false;
+          // Another operation may have changed keys or the vault during encryption.
+          if (cache.encrypted && cache.key === key && cache.kdf === kdf && (cache.rev || 0) === record.rev) {
+            cache.cipher = envelope;
+          }
         } catch (err) {
-          record.cipher = cache.cipher || null;
+          throw new Error('本地密码库加密失败：' + errText(err));
         }
       } else if (cache.cipher) {
-        record.cipher = cache.cipher; // 锁定状态：保留旧密文，等解锁后再更新
+        record.cipher = cache.cipher;
       } else {
-        return; // 无密钥也无密文，不写入，避免丢失
+        throw lockedError('无法安全保存本地密码库');
       }
     } else {
       record.vault = V.normalize(cache.vault);
     }
 
     await S.writeCacheRecord(record);
+    // Restricted content scripts no longer receive storage.onChanged events.
+    if (localStorageRestricted) notifyTabs().catch(() => undefined);
   }
 
   /* ------------------------------------------------------------------ *
@@ -322,12 +391,30 @@
   const HISTORY_MAX = 5;
   const HISTORY_MAX_BYTES = 4 * 1024 * 1024;
 
-  async function rememberHistory(kind, text) {
-    const value = String(text == null ? '' : text);
-    if (!value.trim()) return;
+  let historyChain = Promise.resolve();
+  function queueHistory(task) {
+    const result = historyChain.then(task, task);
+    historyChain = result.then(() => undefined, () => undefined);
+    return result;
+  }
+  function rememberHistory(kind, text) { return queueHistory(() => rememberHistoryInternal(kind, text)); }
+  function encryptPlainHistory(c) { return queueHistory(() => encryptPlainHistoryInternal(c)); }
+  function rekeyHistory(oldKey, newMode) { return queueHistory(() => rekeyHistoryInternal(oldKey, newMode)); }
+
+  async function rememberHistoryInternal(kind, text) {
+    let value = String(text == null ? '' : text);
+    if (!value.trim()) return false;
+    const c = await getCache();
+    if (c.encrypted && !Crypto.parseEnvelope(value)) {
+      const key = c.key || (await getKey(c));
+      if (!key || !c.kdf) throw lockedError('无法安全保存快照：请先解锁');
+      value = Crypto.serializeEnvelope(await Crypto.encryptText(value, key, c.kdf));
+    }
+    // Do not evict existing snapshots when a new one cannot fit at all.
+    if (value.length > HISTORY_MAX_BYTES) return false;
     const list = await S.readHistory();
-    if (list.length && list[0].text === value) return;
-    const entry = { at: U.nowIso(), kind: String(kind || 'snapshot'), bytes: value.length, text: value };
+    if (list.length && list[0].text === value) return true;
+    const entry = { id: U.uid(), at: U.nowIso(), kind: String(kind || 'snapshot'), bytes: value.length, text: value };
     list.unshift(entry);
 
     const kept = [];
@@ -338,13 +425,35 @@
       kept.push(item);
     }
     await S.writeHistory(kept);
+    return kept.includes(entry);
+  }
+
+  async function snapshotRemoteBeforeWrite(text) {
+    if (text && !(await rememberHistory('remote', text))) {
+      throw new Error('远端内容过大，无法保存安全快照；为防止中断导致数据丢失，已停止覆盖');
+    }
+  }
+
+  // Older versions stored local snapshots in plaintext even for encrypted vaults.
+  async function encryptPlainHistoryInternal(c) {
+    if (!c.encrypted || !c.key || !c.kdf) return;
+    const list = await S.readHistory();
+    let changed = false;
+    const next = [];
+    for (const item of list) {
+      if (Crypto.parseEnvelope(item.text)) { next.push(item); continue; }
+      const text = Crypto.serializeEnvelope(await Crypto.encryptText(item.text, c.key, c.kdf));
+      next.push(Object.assign({}, item, { text, bytes: text.length }));
+      changed = true;
+    }
+    if (changed) await S.writeHistory(next);
   }
 
   /**
    * 主密码变更 / 关闭加密后，历史快照里的密文也得跟着换密钥，
    * 否则旧快照会变成“解不开的垃圾”（恢复时报主密码错误）。
    */
-  async function rekeyHistory(oldKey, newMode) {
+  async function rekeyHistoryInternal(oldKey, newMode) {
     const list = await S.readHistory();
     if (!list.length) return;
     let changed = false;
@@ -380,12 +489,13 @@
       let entries = null;
       if (!envelope) {
         try {
-          entries = V.parse(item.text).entries.length;
+          entries = V.parseStrict(item.text).entries.length;
         } catch (err) {
           entries = null;
         }
       }
       return {
+        id: item.id || null,
         at: item.at,
         kind: item.kind,
         bytes: item.bytes || item.text.length,
@@ -401,59 +511,65 @@
     const key = c.key || (await getKey(c));
     if (c.encrypted && (!key || !c.kdf)) return { ok: false, code: 'locked', error: '请先解锁' };
 
-    const client = D.createClient(settings);
-    let previous = '';
+    const client = syncClient(settings);
     let written = null;
+    let writtenRev = c.rev || 0;
 
     try {
-      const compat = !!settings.noIfMatch;
-      const maxAttempts = compat ? 2 : 4;
-      let degraded = false;
+      const compat = !!settings.noIfMatch && !client.rotation;
+      const maxAttempts = compat ? 1 : 3;
       for (let attempt = 0; attempt < maxAttempts && !written; attempt++) {
-        const lastAttempt = attempt === maxAttempts - 1;
-        const force = !compat && lastAttempt;
-        const conditional = !compat && !lastAttempt;
+        const conditional = !compat;
         let etag = null;
         let remoteText = '';
+        let remoteSnapshot = '';
+        let remoteMissing = false;
+        let remoteExists = false;
         try {
-          const remote = await client.read();
+          const remote = client.rotation ? await client.rotation.readForForce(key) : await client.read();
+          remoteExists = remote.exists;
+          remoteMissing = !remote.exists;
           if (remote.exists) {
             etag = remote.etag || null;
             remoteText = remote.text || '';
+            remoteSnapshot = client.rotation && remote.vault ? V.serialize(remote.vault) : remoteText;
           }
         } catch (err) {
-          // 远端内容已经坏了也要能覆盖回去，只有网络 / 认证错误才中止
-          if (err && (err.code === 'network' || err.code === 'auth')) {
+          // HTML 响应无法获取可靠的条件写入标识，仅允许用户明确选择兼容模式后覆盖。
+          if (!err || err.code !== 'html' || !compat) {
             return { ok: false, error: errText(err) };
           }
         }
 
         try {
-          written = await writeVault(client, settings, c.vault, conditional ? etag : null, {
+          if (remoteExists && remoteSnapshot) await snapshotRemoteBeforeWrite(remoteSnapshot);
+          // A failed or unverifiable forced write must remain pending locally.
+          if (!c.dirty) { c.dirty = true; await persist(); }
+          writtenRev = c.rev || 0;
+          written = await writeVault(client, settings, c.vault, client.rotation ? etag : conditional ? etag : null, {
             encrypted: c.encrypted,
             key,
             kdf: c.kdf,
             conditional,
+            createOnly: remoteMissing,
+            remoteExists,
           });
-          degraded = force;
-          if (remoteText) previous = remoteText;
         } catch (err) {
           // 后台自动同步可能正在上传，etag 过期就拿最新的再覆盖一次
           if (err.code !== 'conflict' || !conditional) throw err;
         }
       }
       if (!written) throw new Error('覆盖远端失败：重试次数已用尽');
-      if (degraded) await markIfMatchCompat(c, settings, '覆盖远端时连续被拒');
 
-      if (previous) await rememberHistory('remote', previous);
       c.key = c.encrypted ? key : c.key;
-      c.etag = written.etag || null;
-      c.dirty = false;
+      c.etag = client.rotation ? null : written.etag || null;
+      c.dirty = (c.rev || 0) !== writtenRev;
       c.lastError = null;
       c.lastSyncAt = U.nowIso();
       await persist();
       await refreshBadge();
-      return { ok: true, entries: c.vault.entries.length, etag: c.etag };
+      if (c.dirty) scheduleFollowUpSync();
+      return { ok: true, entries: c.vault.entries.length, etag: c.etag, pending: c.dirty };
     } catch (err) {
       c.lastError = errText(err);
       await persist();
@@ -463,10 +579,12 @@
   }
 
   async function readRemoteVault(client, key) {
+    if (client.rotation) return client.rotation.read(key);
     const remote = await client.read();
     if (!remote.exists) {
       return { exists: false, etag: null, vault: V.empty(), encrypted: false, envelope: null, locked: false, text: '' };
     }
+    if (!String(remote.text || '').trim()) throw new Error('远端密码库文件为空，本地数据未更改');
     const envelope = Crypto.parseEnvelope(remote.text);
     if (envelope) {
       if (!key) {
@@ -484,7 +602,7 @@
       return {
         exists: true,
         etag: remote.etag || null,
-        vault: V.parse(text),
+        vault: V.parseStrict(text),
         encrypted: true,
         envelope,
         locked: false,
@@ -494,7 +612,7 @@
     return {
       exists: true,
       etag: remote.etag || null,
-      vault: V.parse(remote.text),
+      vault: V.parseStrict(remote.text),
       encrypted: false,
       envelope: null,
       locked: false,
@@ -509,59 +627,68 @@
       if (!mode.key || !mode.kdf) throw lockedError();
       body = Crypto.serializeEnvelope(await Crypto.encryptText(text, mode.key, mode.kdf));
     }
+    if (client.rotation) {
+      if (!client.rotationConsent) throw new Error('WebDAV 已启用安全多槽同步；请先在设置中确认所有旧版设备已升级或停止同步');
+      if (settings.createDirs) await client.ensureDirs();
+      const result = await client.rotation.write(etag, text, mode || {}, mode && (mode.readKey || mode.key));
+      if (result.warning) {
+        const c = await getCache();
+        c.notice = result.warning.replace(/备份/g, '同步');
+      }
+      return { etag: null };
+    }
     // 兼容模式（settings.noIfMatch）下不带 If-Match：有些服务器的 ETag 是弱校验符
     // 或者每次都变，带条件写永远 412。mode.conditional 可以让调用方强制指定。
-    const conditional =
+    let conditional =
       mode && mode.conditional !== undefined ? !!mode.conditional : !settings.noIfMatch;
-    return client.write(body, {
+    const unsafeObjectWrite = !!(settings.syncSource && (!conditional || (mode && mode.remoteExists &&
+      (typeof etag !== 'string' || !/^"[\x21\x23-\x7e\x80-\xff]*"$/.test(etag)))));
+    if (unsafeObjectWrite) conditional = false;
+    if (conditional && mode && mode.remoteExists && !etag) {
+      throw new Error('远端未提供 ETag，无法安全条件写入');
+    }
+    const written = await client.write(body, {
       etag: conditional ? etag : null,
       conditional,
+      createOnly: conditional && !!(mode && mode.createOnly),
       createDirs: settings.createDirs,
     });
-  }
-
-  /**
-   * 服务器拒绝条件写入时的降级：把「不再发送 If-Match」记进设置，
-   * 并在设置页留一条提示（用户随时可以在设置里改回去）。
-   */
-  async function markIfMatchCompat(c, settings, reason) {
-    const message =
-      '这台 WebDAV 服务器不接受 ETag 条件写入（HTTP 412：' +
-      (reason || 'If-Match 校验失败') +
-      '），已自动切换为兼容模式：不再发送 If-Match。' +
-      '多台设备同时写入时，以最后一次上传为准。';
-    const changed = !settings.noIfMatch;
-    settings.noIfMatch = true;
-    if (changed) await S.saveSettings({ noIfMatch: true });
-    if (c.notice !== message) {
-      c.notice = message;
-      await persist();
+    // A successful PUT response does not prove that an interrupted or faulty
+    // WebDAV server stored the entire body. Never mark such a write as synced.
+    if (!settings.syncSource || unsafeObjectWrite) {
+      const checked = await client.read();
+      if (!checked.exists || checked.text !== body) {
+        throw new Error('远端写入后回读不一致：本地数据和覆盖前快照已保留，请检查远端文件');
+      }
+      if (unsafeObjectWrite) {
+        const c = await getCache();
+        c.notice = '本次使用无条件写入同步文件；多设备并发可能丢失数据，网络中断可能损坏文件。';
+      }
+      return Object.assign({}, written, { etag: checked.etag || written.etag || null });
     }
+    return written;
   }
 
   async function pushMerged(client, settings, localVault, firstRemote, mode) {
     let remote = firstRemote;
-    const compat = !!settings.noIfMatch;
-    // 兼容模式下直接无条件写；否则先带 If-Match 试 3 次（每次都重读拿最新 ETag），
-    // 第 4 次改为无条件写入——即「服务器不认这个校验符」时也能把数据传上去。
-    const maxAttempts = compat ? 2 : 4;
+    const compat = !!settings.noIfMatch && !client.rotation;
+    // 兼容模式必须由用户明确开启；冲突重试耗尽时不能自动无条件覆盖。
+    const maxAttempts = compat ? 1 : 3;
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      const lastAttempt = attempt === maxAttempts - 1;
-      // 非兼容模式：最后一次放弃条件写入；兼容模式：从一开始就不带 If-Match
-      const force = !compat && lastAttempt;
-      const conditional = !compat && !lastAttempt;
+      const conditional = !compat;
       const remoteVault = remote && remote.vault ? remote.vault : V.empty();
       const merged = V.merge(remoteVault, localVault);
       try {
+        if (remote && remote.exists && remote.text) await snapshotRemoteBeforeWrite(client.rotation && remote.vault ? V.serialize(remote.vault) : remote.text);
         const res = await writeVault(
           client,
           settings,
           merged,
-          conditional ? remote && remote.etag : null,
-          Object.assign({}, mode, { conditional })
+          client.rotation ? remote && remote.etag : conditional ? remote && remote.etag : null,
+          Object.assign({}, mode, { conditional, createOnly: !!(remote && !remote.exists), remoteExists: !!(remote && remote.exists) })
         );
-        return { vault: merged, etag: res.etag, degraded: force };
+        return { vault: merged, etag: res.etag };
       } catch (err) {
         if (err.code !== 'conflict') throw err;
         if (!conditional) throw err;
@@ -611,7 +738,7 @@
     const settings = await S.getSettings();
     const c = await getCache();
 
-    if (!settings.webdavUrl) {
+    if (!hasSyncSource(settings)) {
       await refreshBadge();
       return { ok: false, configured: false, error: '尚未配置 WebDAV 地址' };
     }
@@ -627,17 +754,22 @@
     const changedMeanwhile = () => (c.rev || 0) !== startRev;
 
     try {
-      const client = D.createClient(settings);
+      const client = syncClient(settings);
       const key = c.key || (await getKey(c));
       const first = await readRemoteVault(client, key);
+      if (first.fallback) c.notice = '部分 WebDAV 同步历史无法验证，已回退到可用版本；请保留所有远端文件并检查数据。';
 
       if (first.locked) {
         c.encrypted = true;
         c.locked = true;
+        notifyLockPages();
         if (first.envelope) c.kdf = first.envelope.kdf;
-        await persist();
+        // A plaintext local cache has no cipher to persist yet. Keep it
+        // untouched on disk and in memory until the user unlocks the remote;
+        // unlock merges it and persists the result under the remote key.
+        if (c.cipher) await persist();
         await refreshBadge();
-        return { ok: false, configured: true, locked: true, error: '密码库已加密，请先解锁' };
+        return { ok: false, configured: true, locked: true, error: '远端密码库已加密，请先解锁。本地已有数据在解锁合并前仍保留原状态。' };
       }
 
       // 远端是明文、本地也没有任何加密参数：主密码加密实际上已经不存在了。
@@ -693,13 +825,11 @@
         });
         resultVault = pushed.vault;
         etag = pushed.etag;
-        if (pushed.degraded) await markIfMatchCompat(c, settings, '同步时连续 3 次被拒');
-        // 覆盖前的内容留一份，远端写坏 / 误删时能救回来
-        if (first.exists && first.text) await rememberHistory('remote', first.text);
       } else {
         resultVault = V.merge(first.vault || V.empty(), c.vault);
       }
 
+      const beforeSyncVault = V.serialize(c.vault);
       if (changedMeanwhile()) {
         c.vault = V.merge(resultVault, c.vault);
         c.dirty = true;
@@ -707,9 +837,14 @@
         c.vault = resultVault;
         c.dirty = false;
       }
-      c.etag = etag || c.etag || null;
+      if (beforeSyncVault !== V.serialize(c.vault)) scheduleAutoBackup();
+      c.etag = client.rotation ? null : etag || c.etag || null;
       c.lastSyncAt = U.nowIso();
       c.lastError = null;
+      if (c.remoteKeyConflict) {
+        c.remoteKeyConflict = false;
+        if (c.notice && /远端同步历史无法验证|远端密码库已重加密|本地已解锁，但远端密码库无法验证/.test(c.notice)) c.notice = '';
+      }
       consecutiveFailures = 0;
       await persist();
       await refreshBadge();
@@ -731,26 +866,29 @@
         c.locked = true;
         c.lastError = null;
       } else if (code === 'bad-key') {
-        // 本地密文与远端信封互相解不开（另一台设备可能改过主密码 / 重加密）：
-        // 清掉当前会话密钥，回到锁定态，让用户重新输入当前主密码（解锁时会用远端信封兜底）。
-        c.locked = true;
-        c.lastError = null;
-        c.notice = '远端密码库已重加密（其他设备可能改过主密码），请重新输入当前主密码';
-        c.key = null;
-        await S.writeSessionKey(null).catch(() => undefined);
-        await S.clearRememberedKey().catch(() => undefined);
+        // A remote verification failure does not invalidate the local key.
+        // Preserve access to local data; never write the unverifiable remote.
+        c.remoteKeyConflict = true;
+        c.lastError = '远端同步历史无法验证（可能密码不同或文件损坏），已停止同步，本地仍保持解锁。请先保留数据；可锁定后使用当前主密码重新解锁以检查远端。';
+        c.notice = c.lastError;
       } else {
         c.lastError = message;
         consecutiveFailures += 1;
       }
       await persist();
       await refreshBadge();
-      return { ok: false, configured: true, locked: code === 'locked' || code === 'bad-key', error: message, code: code || 'error' };
+      return { ok: false, configured: true, locked: code === 'locked', error: code === 'bad-key' ? c.lastError : message, code: code || 'error' };
     }
   }
 
   function syncNow() {
-    return serialize(performSync);
+    return serialize(performSync).catch(err => {
+      // Failures before performSync's guarded section (e.g. settings/cache
+      // storage), or while recording an error, must still trigger retry. The
+      // write outcome may be unknown, so never report a completed sync.
+      consecutiveFailures += 1;
+      return { ok: false, configured: true, error: errText(err) + '；同步结果未确认，请保留现有数据', code: (err && err.code) || 'error' };
+    });
   }
 
   function requestSync() {
@@ -771,6 +909,10 @@
    * 通知所有已打开的页面重新读取状态（解锁 / 锁定后立即生效，无需刷新页面）。
    * 没有内容脚本的标签页（扩展页、about: 等）会抛错，直接忽略。
    */
+  function notifyLockPages() {
+    try { Promise.resolve(api.runtime.sendMessage({ type: 'vault:locked' })).catch(() => undefined); } catch (_) { /* no open extension pages */ }
+  }
+
   async function notifyTabs() {
     try {
       const tabs = api.tabs;
@@ -792,7 +934,7 @@
   async function probeRemoteState() {
     const settings = await S.getSettings();
     const c = await getCache();
-    if (!settings.webdavUrl) return c;
+    if (!hasSyncSource(settings)) return c;
     if (c.encrypted || c.lastSyncAt || c.dirty) return c;
     await syncNow().catch(() => undefined);
     return c;
@@ -802,7 +944,7 @@
     if (initialSyncStarted) return;
     const settings = await S.getSettings();
     const c = await getCache();
-    if (!settings.webdavUrl) return;
+    if (!hasSyncSource(settings)) return;
     if (isLocked(c)) return;
     if (c.lastSyncAt || c.dirty) return;
     if (Date.now() - lastAttemptAt < 20000) return;
@@ -822,7 +964,7 @@
     } catch (err) {
       /* ignore */
     }
-    if (settings.webdavUrl) {
+    if (hasSyncSource(settings)) {
       try {
         api.alarms.create(SYNC_ALARM, {
           delayInMinutes: Math.max(1, settings.syncIntervalMin),
@@ -888,7 +1030,7 @@
         if (!api.idle || typeof api.idle.queryState !== 'function') return;
         current = await api.idle.queryState(idleThresholdSeconds(settings));
       }
-      if (current === 'idle' || current === 'locked') await lockVault();
+      if (current === 'idle' || current === 'locked') await serializeSecurity(lockVault);
     } catch (err) {
       /* ignore */
     }
@@ -914,6 +1056,15 @@
 
   const PENDING_KEY = 'pendingChange';
   const PENDING_TTL = 30 * 60 * 1000;
+  let pendingChain = Promise.resolve();
+  function serializePending(fn) {
+    const task = pendingChain.then(fn);
+    pendingChain = task.then(() => undefined, () => undefined);
+    return task;
+  }
+  function pendingToken(pending) {
+    return pending.id || JSON.stringify([pending.at, pending.host, pending.username]);
+  }
 
   async function readPendingChange() {
     const value = await S.readSession(PENDING_KEY);
@@ -933,8 +1084,8 @@
     await S.writeSession(PENDING_KEY, null);
   }
 
-  async function captureCredential(message, sender) {
-    const settings = await S.getSettings();
+  async function captureCredential(message, sender, confirmed) {
+    let settings = await S.getSettings();
     if (!settings.autoSave) return { ok: false, saved: false, reason: 'disabled' };
 
     const url = senderWebUrl(message, sender);
@@ -951,17 +1102,30 @@
 
     // 分步登录（先填用户名、下一页只有密码框）时，沿用该站点唯一账号的用户名
     if (!username) {
-      const matches = V.find(c.vault, url);
+      const matches = V.find(c.vault, url, settings);
       if (matches.length === 1) username = matches[0].username;
     }
 
-    const force = !!message.force;
+    const pending = await readPendingChange();
+    // Settings may have changed while probing remote state or reading session
+    // storage. Recheck immediately before deciding whether to write.
+    settings = await S.getSettings();
+    if (!settings.autoSave) return { ok: false, saved: false, reason: 'disabled' };
+    if (isLocked(c)) return { ok: false, saved: false, reason: 'locked' };
+    // The current backend setting, not a stale or forged content-script
+    // flag, determines whether an update requires explicit confirmation.
+    const force = !!confirmed || !settings.confirmPasswordChange;
     const updateOnly = !!message.updateOnly;
-    const existing = V.lookup(c.vault, { url, username });
+    const existing = V.lookup(c.vault, { url, username }, settings);
+    if (existing && !V.find(c.vault, url, settings).some(entry => entry.id === existing.id)) {
+      return { ok: false, saved: false, reason: 'insecure-existing' };
+    }
 
     // 已存在同站点同用户名、但密码不同：默认先询问用户是否更新
     if (existing && existing.password !== password && !force) {
+      const pendingId = crypto.randomUUID();
       await savePendingChange({
+        id: pendingId,
         host: existing.host || U.hostOf(url),
         username: existing.username || username,
         password,
@@ -969,10 +1133,17 @@
         title: (message && message.title) || '',
         at: Date.now(),
       });
+      // Locking can finish while session storage is being written. Do not
+      // leave a newly written plaintext pending password after that point.
+      if (isLocked(c)) {
+        await clearPendingChange();
+        return { ok: false, saved: false, reason: 'locked' };
+      }
       return {
         ok: true,
         saved: false,
         reason: 'password-changed',
+        pendingToken: pendingId,
         entry: { id: existing.id, host: existing.host, username: existing.username },
         host: existing.host,
       };
@@ -994,23 +1165,21 @@
         username,
         password,
         title: (message && message.title) || U.prettyHost(U.hostOf(url)),
-      });
+      }, settings);
     } catch (err) {
       return { ok: false, saved: false, reason: 'invalid', error: errText(err) };
     }
 
     if (outcome.action === 'unchanged') return { ok: true, saved: false, reason: 'unchanged' };
 
-    // 这条变更已经落库，待确认状态可以清了
-    const pending = await readPendingChange();
-    if (pending && pending.host === (outcome.entry.host || '') && pending.username === outcome.entry.username) {
-      await clearPendingChange();
-    }
-
     c.vault = outcome.vault;
     c.dirty = true;
     bumpRev(c);
     await persist();
+    if (pending && pending.host === (outcome.entry.host || '') && pending.username === outcome.entry.username) {
+      const currentPending = await readPendingChange();
+      if (currentPending && currentPending.at === pending.at && currentPending.host === pending.host && currentPending.username === pending.username) await clearPendingChange();
+    }
     await refreshBadge();
     requestSync().catch(() => undefined);
 
@@ -1018,7 +1187,7 @@
       ok: true,
       saved: true,
       action: outcome.action,
-      entry: { id: outcome.entry.id, host: outcome.entry.host, username: outcome.entry.username },
+      entry: { id: outcome.entry.id, host: outcome.entry.host, username: outcome.entry.username, updatedAt: outcome.entry.updatedAt },
       host: outcome.entry.host,
     };
   }
@@ -1116,11 +1285,11 @@
     // 已有本地密文时直接用本地信封验证，不必每次访问远端（快路径）；
     // 全新设备没有本地缓存，必须先从远端拿信封再解锁。
     if (!kdf) {
-      if (settings.webdavUrl) {
+      if (hasSyncSource(settings)) {
         try {
-          const client = D.createClient(settings);
-          const remote = await client.read();
-          const remoteEnvelope = remote.exists ? Crypto.parseEnvelope(remote.text) : null;
+          const client = syncClient(settings);
+          const remote = client.rotation ? await client.rotation.read() : await client.read();
+          const remoteEnvelope = remote.exists ? (client.rotation ? remote.envelope : Crypto.parseEnvelope(remote.text)) : null;
           if (remoteEnvelope) {
             envelope = remoteEnvelope;
             kdf = remoteEnvelope.kdf;
@@ -1144,7 +1313,7 @@
     let localVault = null;
     if (c.cipher) {
       try {
-        localVault = V.parse(await Crypto.decryptText(c.cipher, key));
+        localVault = V.parseStrict(await Crypto.decryptText(c.cipher, key));
         verified = true;
       } catch (err) {
         verified = false;
@@ -1154,26 +1323,47 @@
     // 全新设备没有本地密文一种情形：本地验证失败时，
     // 用远端信封兜底（另一台设备改过主密码时本地 KDF 已失效，
     // 重新拿远端 KDF 可救回这次解锁；失败则按主密码错误处理）。
-    if (!verified && settings.webdavUrl) {
+    const localVerified = verified;
+    const localKey = localVerified ? key : null;
+    const mustVerifyRemote = !!c.remoteKeyConflict && hasSyncSource(settings);
+    let remoteVerified = false, remoteVerificationError = '';
+    if ((!verified || mustVerifyRemote) && hasSyncSource(settings)) {
       try {
-        const client = D.createClient(settings);
-        const remote = await client.read();
-        envelope = remote.exists ? Crypto.parseEnvelope(remote.text) : null;
+        const client = syncClient(settings);
+        const remote = client.rotation ? await client.rotation.read(null, password) : await client.read();
+        envelope = remote.exists ? (client.rotation ? remote.envelope : Crypto.parseEnvelope(remote.text)) : null;
         if (envelope) {
           kdf = envelope.kdf;
-          key = await Crypto.deriveKey(password, kdf);
-          localVault = V.parse(await Crypto.decryptText(envelope, key));
+          key = client.rotation ? remote.key : await Crypto.deriveKey(password, kdf);
+          const remoteVault = client.rotation ? remote.vault : V.parseStrict(await Crypto.decryptText(envelope, key));
+          localVault = localVault ? V.merge(remoteVault, localVault) : remoteVault;
           verified = true;
+          remoteVerified = true;
         }
       } catch (err) {
-        /* 退回到主密码错误 */
+        if (mustVerifyRemote) remoteVerificationError = errText(err);
       }
+    }
+    if (mustVerifyRemote && !remoteVerified) {
+      if (!localVerified) return { ok: false, code: 'remote-verify', error: '无法验证远端密码库（密码可能不同、历史损坏或连接失败）：' + (remoteVerificationError || '未找到加密密码库') + '。本地及远端数据均未覆盖。' };
+      // Offline/local recovery must remain possible, including exporting
+      // unsynced changes with the old local password.
+      key = localKey; kdf = c.kdf; verified = true;
+      c.lastError = '本地已解锁，但远端密码库无法验证（密码可能不同、文件损坏或连接失败），同步已暂停；请先导出或备份本地数据。';
+      c.notice = c.lastError;
     }
     if (!verified) return { ok: false, code: 'bad-password', error: '主密码不正确' };
 
+    if (remoteVerified && c.cipher && !localVerified) {
+      if (c.dirty) return { ok: false, code: 'local-unsynced', error: '当前密码无法解密本机尚未同步的数据，已停止操作并保留本地及远端文件。请先用原主密码解锁并导出本机数据。' };
+      if (!await rememberHistory('local-before-remote-rekey', Crypto.serializeEnvelope(c.cipher))) return { ok: false, error: '无法安全保存本地原加密数据，已停止解锁并保留原数据。' };
+    }
+    const keyChanged = remoteVerified && localKey && JSON.stringify(c.kdf) !== JSON.stringify(kdf);
+    if (keyChanged) await prepareBackupMasterRekey(localKey, key, kdf);
     c.encrypted = true;
     c.kdf = kdf;
     await rememberKey(c, key);
+    await encryptPlainHistory(c);
     if (localVault) {
       // 远端 / 本地密文解出来的内容为准，但合并本地缓存里还没上传的条目：
       // 例如离线时记录过密码，之后远端被别的设备加密，解锁不能把它冲掉。
@@ -1181,12 +1371,20 @@
       c.vault = V.merge(localVault, c.vault);
       if (V.serialize(c.vault) !== before) c.dirty = true;
     }
-    c.lastError = null;
+    if (!mustVerifyRemote || remoteVerified) c.lastError = null;
+    if (remoteVerified) {
+      c.remoteKeyConflict = false;
+      if (c.notice && /远端同步历史无法验证|远端密码库已重加密|本地已解锁，但远端密码库无法验证/.test(c.notice)) c.notice = '';
+    }
     await persist();
+    if (keyChanged) {
+      try { await finishBackupMasterRekey(key); await rekeyHistory(localKey, { encrypted: true, key, kdf }); }
+      catch (_) { c.notice = '密码库已解锁，但本地备份密钥或快照迁移尚未完成，请保留原数据并检查。'; await persist(); }
+    }
     await refreshBadge();
 
     // 解锁立即返回，同步在后台继续执行，避免因远端/写入慢而卡住界面
-    requestSync().catch(() => undefined);
+    if (!mustVerifyRemote || remoteVerified) requestSync().catch(() => undefined);
     notifyTabs();
     // 共享电脑模式：解锁后按当前分钟数设好闲置检测
     syncIdleWatch().catch(() => undefined);
@@ -1198,22 +1396,36 @@
     };
   }
 
-  async function lockVault() {
+  function lockVault() { return serialize(lockVaultInternal); }
+
+  async function lockVaultInternal() {
     const c = await getCache();
     if (!c.encrypted) return { ok: false, error: '密码库未启用加密' };
-    await persist(); // 先确保密文是最新的
-    await S.writeSessionKey(null);
-    await S.clearRememberedKey();
-    c.key = null;
-    c.locked = true;
-    c.vault = V.empty();
-    await clearPendingChange();
-    await refreshBadge();
-    notifyTabs();
-    return { ok: true, locked: true };
+    // Block new mutations before the first asynchronous step. Otherwise a
+    // capture may arrive after the encrypted snapshot but before key removal.
+    lockInProgress = true;
+    try {
+      await persist(); // 先确保密文是最新的
+      await S.writeSessionKey(null);
+      await S.clearRememberedKey();
+      c.key = null;
+      c.locked = true;
+      c.vault = V.empty();
+      // Extension pages may already hold rendered passwords; clear them as
+      // soon as the key is gone, even if later session cleanup fails.
+      notifyLockPages();
+      notifyTabs();
+      await clearPendingChange();
+      await refreshBadge();
+      return { ok: true, locked: true };
+    } finally {
+      lockInProgress = false;
+    }
   }
 
-  async function enableEncryption(message) {
+  function enableEncryption(message) { return serialize(() => enableEncryptionInternal(message)); }
+
+  async function enableEncryptionInternal(message) {
     const password = String((message && message.password) || '');
     if (password.length < MIN_MASTER_PASSWORD) {
       return { ok: false, error: '主密码至少 ' + MIN_MASTER_PASSWORD + ' 位' };
@@ -1222,57 +1434,76 @@
     if (c.encrypted) return { ok: false, error: '密码库已处于加密状态' };
 
     // 先把远端内容合并进来，避免启用加密时漏掉别的设备的记录
-    const pre = await syncNow();
+    const pre = await performSync();
     if (pre.configured && !pre.ok) {
       return { ok: false, error: '同步失败，暂时无法启用加密：' + (pre.error || '未知错误') };
     }
 
     const kdf = Crypto.createKdf();
     const key = await Crypto.deriveKey(password, kdf);
+    let localPersisted = false;
+    try {
     c.encrypted = true;
     c.kdf = kdf;
     c.dirty = true;
     bumpRev(c);
     await rememberKey(c, key);
+    await encryptPlainHistory(c);
     await persist();
+    localPersisted = true;
     await refreshBadge();
     await S.saveSettings({ encryptVault: true });
 
     c.notice = '';
-    const sync = await syncNow();
+    const sync = await performSync();
     if (!sync.ok) {
       if (!sync.configured) {
-        // 还没配置 WebDAV：先本地加密，等配置好再上传
+        // 还没配置远端：先本地加密，等配置好再上传
+        notifyTabs();
         return { ok: true, encrypted: true, localOnly: true, entries: c.vault.entries.length };
       }
-      return { ok: false, encrypted: true, error: '已启用加密，但上传失败：' + (sync.error || '未知错误') };
+      notifyTabs();
+      return { ok: false, encrypted: true, error: '本地已启用加密，但远端更新失败：' + (sync.error || '未知错误') + '。远端可能仍有明文，请检查远端并保留数据。' };
     }
     notifyTabs();
     return { ok: true, encrypted: true, entries: c.vault.entries.length };
+    } catch (err) {
+      notifyTabs();
+      const status = localPersisted ? '本地密码库已加密' : '本地加密结果未确认';
+      return { ok: false, encrypted: c.encrypted, error: status + '，后续操作失败：' + errText(err) + '。本地或远端可能仍有明文，可能需要刚输入的主密码；请保留数据并检查后再操作。' };
+    }
   }
 
-  async function disableEncryption() {
+  function disableEncryption() { return serialize(disableEncryptionInternal); }
+
+  async function disableEncryptionInternal() {
     const c = await getCache();
     if (!c.encrypted) return { ok: false, error: '密码库未启用加密' };
+    if (isLocked(c)) return { ok: false, code: 'locked', error: '请先解锁再关闭加密' };
     const key = c.key || (await getKey(c));
     if (!key) return { ok: false, code: 'locked', locked: true, error: '请先解锁再关闭加密' };
 
+    // Clear persistent keys before changing in-memory encryption state. If
+    // storage rejects either operation, the encrypted vault remains intact.
+    await S.writeSessionKey(null);
+    await S.clearRememberedKey();
+    let localPersisted = false;
+    try {
     c.encrypted = false;
     c.kdf = null;
     c.cipher = null;
     c.dirty = true;
     c.encryptionDisabled = true;
     bumpRev(c);
-    await S.writeSessionKey(null);
-    await S.clearRememberedKey();
     await S.saveSettings({ encryptVault: false });
     await persist();
+    localPersisted = true;
     await refreshBadge();
 
     await rekeyHistory(key, null);
 
     // c.key 暂时保留，用于解密远端密文后以明文覆盖
-    const sync = await syncNow();
+    const sync = await performSync();
     // 这次上传会把“加密版远端”留成快照，同样转成明文，别留一堆打不开的东西
     await rekeyHistory(key, null);
     delete c.encryptionDisabled;
@@ -1280,48 +1511,56 @@
     await persist();
     await refreshBadge();
 
-    if (!sync.ok) {
-      return { ok: false, encrypted: false, error: '已关闭加密，但上传失败：' + (sync.error || '未知错误') };
+    if (!sync.ok && sync.configured) {
+      notifyTabs();
+      return { ok: false, encrypted: false, error: '本地已关闭加密，但远端更新失败：' + (sync.error || '未知错误') + '。远端可能仍使用旧主密码，请保留该密码并检查远端。' };
     }
     notifyTabs();
-    return { ok: true, encrypted: false, entries: c.vault.entries.length };
+    return { ok: true, encrypted: false, localOnly: !sync.configured, entries: c.vault.entries.length };
+    } catch (err) {
+      // A storage failure can happen after the state or remote file changed.
+      // Do not imply that the operation was rolled back; the old key may be
+      // needed for remote recovery or a retry.
+      notifyTabs();
+      const status = localPersisted ? '本地已关闭加密' : '本地关闭加密结果未确认';
+      return { ok: false, encrypted: c.encrypted, error: status + '，后续操作失败：' + errText(err) + '。远端和快照可能仍使用旧主密码，请保留该密码及所有数据并检查。' };
+    }
   }
 
   /**
    * 用新密钥重写远端：先用旧密钥解密远端密文、合并本地改动，再用新密钥加密上传。
    * 用于修改主密码（不能用普通 performSync，因为同步会先用新密钥去解旧密文）。
    */
-  async function reencryptRemote(client, settings, localVault, oldKey, newMode) {
-    let remote = await client.read();
-    // 改主密码会用新密钥整份重写远端，旧密文只有旧密码能解；
-    // 先把旧文件留在本地快照里，新密码记错时还有救。
-    if (remote.exists && remote.text) await rememberHistory('remote', remote.text);
-    const compat = !!settings.noIfMatch;
-    const maxAttempts = compat ? 2 : 4;
+  async function reencryptRemote(client, settings, localVault, oldKey, newMode, onWriteAttempt) {
+    let remote = client.rotation ? await client.rotation.read(oldKey) : await client.read();
+    // Each retry snapshots the exact version it is about to overwrite.
+    const compat = !!settings.noIfMatch && !client.rotation;
+    const maxAttempts = compat ? 1 : 3;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       let remoteVault = V.empty();
       if (remote.exists) {
-        const envelope = Crypto.parseEnvelope(remote.text);
-        remoteVault = envelope
-          ? V.parse(await Crypto.decryptText(envelope, oldKey))
-          : V.parse(remote.text);
+        if (client.rotation) remoteVault = remote.vault;
+        else {
+          const envelope = Crypto.parseEnvelope(remote.text);
+          remoteVault = envelope ? V.parseStrict(await Crypto.decryptText(envelope, oldKey)) : V.parseStrict(remote.text);
+        }
       }
       const merged = V.merge(remoteVault, localVault);
-      const lastAttempt = attempt === maxAttempts - 1;
-      const force = !compat && lastAttempt;
-      const conditional = !compat && !lastAttempt;
+      const conditional = !compat;
       try {
+        if (remote.exists && remote.text) await snapshotRemoteBeforeWrite(client.rotation && remote.vault ? V.serialize(remote.vault) : remote.text);
+        if (onWriteAttempt) onWriteAttempt();
         const res = await writeVault(
           client,
           settings,
           merged,
           conditional ? remote.etag : null,
-          Object.assign({}, newMode, { conditional })
+          Object.assign({}, newMode, { conditional, createOnly: !remote.exists, remoteExists: remote.exists, readKey: oldKey })
         );
-        return { vault: merged, etag: res.etag, degraded: force };
+        return { vault: merged, etag: res.etag };
       } catch (err) {
         if (err.code !== 'conflict' || !conditional) throw err;
-        remote = await client.read();
+        remote = client.rotation ? await client.rotation.read(oldKey) : await client.read();
       }
     }
     throw new Error('重加密重试次数已用尽');
@@ -1335,6 +1574,7 @@
     }
     const c = await getCache();
     if (!c.encrypted) return { ok: false, error: '密码库未启用加密' };
+    if (isLocked(c)) return { ok: false, code: 'locked', error: '请先解锁再修改主密码' };
     if (!c.kdf) return { ok: false, error: '缺少加密参数' };
 
     let verified = false;
@@ -1354,64 +1594,328 @@
     const settings = await S.getSettings();
 
     // 没有配置远端时只换本地密钥
-    if (!settings.webdavUrl) {
+    if (!hasSyncSource(settings)) return serialize(async () => {
+      if (isLocked(c)) return { ok: false, code: 'locked', error: '请先解锁再修改主密码' };
+      if (syncIdentity(await S.getSettings()) !== syncIdentity(settings)) return { ok: false, error: '同步源或连接设置已变化，请重新检查后再修改主密码' };
       const oldLocalKey = c.key || (await getKey(c));
       const localKdf = Crypto.createKdf();
       const localKey = await Crypto.deriveKey(newPassword, localKdf);
-      c.kdf = localKdf;
-      c.dirty = true;
-      bumpRev(c);
-      await rememberKey(c, localKey);
-      await persist();
-      await rekeyHistory(oldLocalKey, { encrypted: true, key: localKey, kdf: localKdf });
-      await refreshBadge();
-      notifyTabs();
-      return { ok: true, encrypted: true, entries: c.vault.entries.length };
-    }
+      let switched = false, persisted = false;
+      try {
+        await prepareBackupMasterRekey(oldLocalKey, localKey, localKdf);
+        c.kdf = localKdf;
+        c.dirty = true;
+        bumpRev(c);
+        switched = true;
+        await rememberKey(c, localKey);
+        await persist();
+        persisted = true;
+        try { await finishBackupMasterRekey(localKey); }
+        catch (_) { c.notice = '主密码已修改，但备份密钥迁移尚未完成；解锁后打开备份设置可重试，旧备份未删除。'; await persist(); }
+        await rekeyHistory(oldLocalKey, { encrypted: true, key: localKey, kdf: localKdf });
+        await refreshBadge();
+        notifyTabs();
+        return { ok: true, encrypted: true, entries: c.vault.entries.length };
+      } catch (err) {
+        if (!switched) throw err;
+        const status = persisted ? '本地主密码已修改为新密码' : '本地主密码切换结果未确认';
+        return { ok: false, encrypted: true, error: status + '，但后续操作失败：' + errText(err) + '。请保留新旧主密码及本地数据，检查后再操作。' };
+      }
+    });
 
     // 先用旧密钥把两边同步一致，避免重加密时丢数据
     const pre = await syncNow();
     if (!pre.ok) return { ok: false, error: '修改前同步失败：' + (pre.error || '未知错误') };
 
+    return serialize(async () => {
+    if (isLocked(c)) return { ok: false, code: 'locked', error: '请先解锁再修改主密码' };
+    if (syncIdentity(await S.getSettings()) !== syncIdentity(settings)) return { ok: false, error: '同步源或连接设置已变化，请重新检查后再修改主密码' };
     const oldKey = c.key || (await getKey(c));
     if (!oldKey) return { ok: false, code: 'locked', locked: true, error: '请先解锁' };
 
     const kdf = Crypto.createKdf();
     const key = await Crypto.deriveKey(newPassword, kdf);
 
+    let remoteAttempted = false, remoteCommitted = false;
     try {
+      await prepareBackupMasterRekey(oldKey, key, kdf);
       c.dirty = true; // 防止并发同步用旧密钥覆盖
       bumpRev(c);
-      const client = D.createClient(settings);
+      const rewriteRev = c.rev || 0;
+      const client = syncClient(settings);
       const rewritten = await reencryptRemote(client, settings, c.vault, oldKey, {
         encrypted: true,
         key,
         kdf,
-      });
+      }, () => { remoteAttempted = true; });
+      remoteCommitted = true;
+      if (isLocked(c)) throw new Error('远端主密码已更改，但本地已锁定；请使用新主密码解锁并检查数据');
       c.kdf = kdf;
       await rememberKey(c, key);
       await rekeyHistory(oldKey, { encrypted: true, key, kdf });
-      if (rewritten.degraded) await markIfMatchCompat(c, settings, '改主密码时连续被拒');
-      c.vault = rewritten.vault;
+      if (isLocked(c)) throw new Error('远端主密码已更改，但本地已锁定；请使用新主密码解锁并检查数据');
+      const changedDuringRewrite = (c.rev || 0) !== rewriteRev;
+      c.vault = changedDuringRewrite ? V.merge(rewritten.vault, c.vault) : rewritten.vault;
       c.etag = rewritten.etag || c.etag;
-      c.dirty = false;
+      c.dirty = changedDuringRewrite;
       c.lastError = null;
       c.lastSyncAt = U.nowIso();
       await persist();
+      try { await finishBackupMasterRekey(key); }
+      catch (_) { c.notice = '主密码已修改，但备份密钥迁移尚未完成；解锁后打开备份设置可重试，旧备份未删除。'; await persist(); }
       await refreshBadge();
+      if (c.dirty) scheduleFollowUpSync();
       notifyTabs();
-      return { ok: true, encrypted: true, entries: c.vault.entries.length };
+      return { ok: true, encrypted: true, entries: c.vault.entries.length, pending: c.dirty };
     } catch (err) {
-      c.lastError = errText(err);
-      await persist();
-      await refreshBadge();
-      return { ok: false, encrypted: true, error: '修改主密码失败：' + c.lastError };
+      const state = remoteCommitted ? '远端已使用新主密码，本机迁移可能未完成' : remoteAttempted ? '远端写入结果未确认，远端可能已使用新主密码' : '远端尚未开始写入';
+      c.lastError = state + '：' + errText(err) + '。请保留新旧主密码及所有本地和远端数据，检查后再操作。';
+      try { await persist(); } catch (persistError) { c.lastError += ' 本机状态保存失败：' + errText(persistError); }
+      try { await refreshBadge(); } catch (_) { /* retain the more important error */ }
+      return { ok: false, encrypted: true, error: c.lastError };
     }
+    });
   }
 
   /* ------------------------------------------------------------------ *
    * 消息处理
    * ------------------------------------------------------------------ */
+
+  // Backup data keeps a stable random/legacy key. Only that key is wrapped by
+  // the vault master key, so changing the master password does not invalidate
+  // existing backup slots or require rewriting any remote file.
+  function migrateBackupSources(sources) {
+    return sources.map(source => {
+      if (source.backupGeneration === 'master') return source;
+      const next = Object.assign({}, source, { backupGeneration: 'master' });
+      if (source.type === 'telegram' && source.remoteRef) {
+        next.legacyRemoteRef = source.remoteRef;
+        delete next.remoteRef;
+      }
+      return next;
+    });
+  }
+  async function commitBackupMigration(config, sources, key, wrap) {
+    const migrated = migrateBackupSources(sources);
+    const sealed = await Crypto.encryptText(JSON.stringify(migrated), key, config.kdf);
+    await api.storage.local.set({ backupLegacyConfig: config, encryptedBackupSources: sealed, backupMasterWrap: wrap });
+    return sealed;
+  }
+  let backupContextChain = Promise.resolve();
+  function backupMasterContext(create) {
+    const task = backupContextChain.then(() => backupMasterContextInternal(create));
+    backupContextChain = task.then(() => undefined, () => undefined);
+    return task;
+  }
+  async function backupMasterContextInternal(create) {
+    const c = await getCache();
+    if (!c.encrypted || isLocked(c)) throw new Error('请先启用并解锁主密码加密，再使用备份和存储源');
+    const masterKey = c.key || await getKey(c);
+    if (!masterKey || !c.kdf) throw lockedError();
+    const data = await api.storage.local.get(['encryptedBackupSources', 'backupMasterWrap', 'backupMasterPending', 'backupAutoKey']);
+    if (!data.backupMasterWrap && !data.backupMasterPending) {
+      if (data.encryptedBackupSources) {
+        if (data.backupAutoKey) {
+          try {
+            const existingKey = await Crypto.importKey(data.backupAutoKey);
+            const existing = JSON.parse(await Crypto.decryptText(data.encryptedBackupSources, existingKey));
+            if (Array.isArray(existing)) {
+              const wrap = await Crypto.encryptText(data.backupAutoKey, masterKey, c.kdf);
+              const config = await commitBackupMigration(data.encryptedBackupSources, existing, existingKey, wrap);
+              return { c, masterKey, data, raw: data.backupAutoKey, key: existingKey, config, wrap };
+            }
+          } catch (_) { /* legacy password required */ }
+        }
+        return { needsMigration: true, c, masterKey, data };
+      }
+      if (!create) throw new Error('尚未初始化统一密码');
+      const raw = Crypto.bytesToBase64(Crypto.randomBytes(32));
+      const key = await Crypto.importKey(raw);
+      const config = await Crypto.encryptText('[]', key, c.kdf);
+      const wrap = await Crypto.encryptText(raw, masterKey, c.kdf);
+      if (isLocked(c)) throw lockedError();
+      await api.storage.local.set({ encryptedBackupSources: config, backupMasterWrap: wrap });
+      return { c, masterKey, data: { encryptedBackupSources: config, backupMasterWrap: wrap }, raw, key, config, wrap };
+    }
+    for (const wrap of [data.backupMasterWrap, data.backupMasterPending]) {
+      if (!wrap) continue;
+      try {
+        const raw = await Crypto.decryptText(wrap, masterKey);
+        const key = await Crypto.importKey(raw);
+        if (!data.encryptedBackupSources) throw new Error('存储源配置缺失');
+        const decoded = JSON.parse(await Crypto.decryptText(data.encryptedBackupSources, key));
+        if (!Array.isArray(decoded)) throw new Error('存储源配置无效');
+        if (wrap === data.backupMasterPending) {
+          await api.storage.local.set({ backupMasterWrap: wrap });
+          await api.storage.local.remove('backupMasterPending');
+        }
+        return { c, masterKey, data, raw, key, config: data.encryptedBackupSources, wrap };
+      } catch (_) { /* try the pending version, then request legacy password */ }
+    }
+    return { needsMigration: true, c, masterKey, data };
+  }
+  async function prepareBackupMasterRekey(oldKey, newKey, newKdf) {
+    const data = await api.storage.local.get(['backupMasterWrap', 'backupMasterPending', 'encryptedBackupSources']);
+    if (!data.backupMasterWrap && !data.backupMasterPending) return false;
+    let raw = null;
+    for (const wrap of [data.backupMasterWrap, data.backupMasterPending]) {
+      if (!wrap) continue;
+      try { raw = await Crypto.decryptText(wrap, oldKey); break; } catch (_) { /* try next */ }
+    }
+    if (!raw) throw new Error('无法用当前主密码解锁备份密钥；请先完成备份密码迁移，再修改主密码');
+    const backupKey = await Crypto.importKey(raw);
+    if (data.encryptedBackupSources) await Crypto.decryptText(data.encryptedBackupSources, backupKey);
+    const pending = await Crypto.encryptText(raw, newKey, newKdf);
+    await api.storage.local.set({ backupMasterPending: pending });
+    return true;
+  }
+  async function finishBackupMasterRekey(key) {
+    const data = await api.storage.local.get('backupMasterPending');
+    if (!data.backupMasterPending) return;
+    await Crypto.decryptText(data.backupMasterPending, key);
+    await api.storage.local.set({ backupMasterWrap: data.backupMasterPending });
+    await api.storage.local.remove('backupMasterPending');
+  }
+  async function decodeUnifiedBackup(text, legacyPassword) {
+    const env = Crypto.parseEnvelope(text);
+    if (!env) throw new Error('不是有效的加密备份');
+    const ctx = await backupMasterContext(false);
+    if (ctx.needsMigration) throw new Error('请先完成旧备份密码迁移');
+    const candidates = [ctx.key];
+    if (env.pwdmgKeyWrap) {
+      try { candidates.push(await Crypto.importKey(await Crypto.decryptText(env.pwdmgKeyWrap, ctx.masterKey))); } catch (_) { /* older master or another key */ }
+    }
+    if (legacyPassword) {
+      if (env.pwdmgKeyWrap) {
+        try {
+          const oldMaster = await Crypto.deriveKey(legacyPassword, env.pwdmgKeyWrap.kdf);
+          candidates.push(await Crypto.importKey(await Crypto.decryptText(env.pwdmgKeyWrap, oldMaster)));
+        } catch (_) { /* may be an original backup password instead */ }
+      }
+      try { candidates.push(await Crypto.deriveKey(legacyPassword, env.kdf)); } catch (_) { /* invalid legacy KDF */ }
+    }
+    for (const key of candidates) {
+      try { return await Crypto.decryptText(env, key); } catch (_) { /* next key */ }
+    }
+    throw new Error('无法解密该备份；如为旧备份或改密前的备份，请输入当时使用的密码');
+  }
+
+  async function backupSourcesRevision(sources) {
+    // Automatic Telegram uploads can refresh remoteRef without changing an
+    // editable setting, so exclude it from the optimistic concurrency token.
+    return Crypto.syncChecksum(JSON.stringify(sources.map(source => {
+      const copy = Object.assign({}, source);
+      delete copy.remoteRef;
+      return copy;
+    })));
+  }
+
+  // Serialize manual and automatic uploads so a Telegram message reference is never raced.
+  let backupChain = Promise.resolve();
+  function runBackup(keyText) {
+    const task = backupChain.then(async () => {
+      const c = await getCache();
+      if (isLocked(c)) throw new Error('密码库已锁定，自动备份将在解锁后重试');
+      // Recheck inside the backup queue too: disabling auto backup may have
+      // been queued between the alarm check and this task starting.
+      if (!keyText && !(await api.storage.local.get('backupAutoKey')).backupAutoKey) throw new Error('自动备份已关闭');
+      if (c.encrypted) {
+        const migrated = await backupMasterContext(true);
+        if (migrated.needsMigration) throw new Error('请先输入旧备份密码完成一次性迁移');
+      }
+      const data = await api.storage.local.get(['encryptedBackupSources', 'backupAutoKey', 'backupMasterWrap']);
+      const config = data.encryptedBackupSources;
+      const rawKey = keyText || data.backupAutoKey;
+      if (!config || !rawKey) throw new Error('请先解锁并保存存储源设置');
+      const key = await Crypto.importKey(rawKey);
+      const sources = JSON.parse(await Crypto.decryptText(config, key));
+      if (!Array.isArray(sources)) throw new Error('存储源设置无效');
+      const enabled = sources.filter(source => source.enabled);
+      if (!enabled.length) throw new Error('没有启用的存储源');
+      // The vault can be locked while settings and keys are being read.
+      // Never treat the emptied locked cache as a valid backup snapshot.
+      if (isLocked(c)) throw new Error('密码库已锁定，自动备份将在解锁后重试');
+      const snapshot = V.serialize(c.vault);
+      let wrap = data.backupMasterWrap || null;
+      if (wrap) {
+        const ctx = await backupMasterContext(false);
+        if (ctx.needsMigration) throw new Error('备份密钥尚未与当前主密码关联，请先完成迁移');
+        if (ctx.raw !== rawKey) throw new Error('备份自动密钥已过期，请重新开启自动备份');
+        wrap = ctx.wrap;
+      }
+      async function makeEnvelope(plain) {
+        const env = await Crypto.encryptText(plain, key, config.kdf);
+        if (wrap) env.pwdmgKeyWrap = wrap;
+        return JSON.stringify(env);
+      }
+      const text = await makeEnvelope(snapshot);
+      async function verifyBackup(value) {
+        const envelope = Crypto.parseEnvelope(value);
+        if (!envelope) throw new Error('备份不是有效加密文件');
+        let plain;
+        if (wrap) {
+          // New-generation slots must always remain portable to a fresh device.
+          if (!envelope.pwdmgKeyWrap) throw new Error('备份缺少主密码密钥封装，已保留该历史文件');
+          try {
+            const alternate = await Crypto.importKey(await Crypto.decryptText(envelope.pwdmgKeyWrap, c.key));
+            plain = await Crypto.decryptText(envelope, alternate);
+          } catch (_) {
+            // A slot written before the local master-password change still
+            // uses the same stable backup key and remains recoverable with
+            // the old master password on other devices.
+            plain = await Crypto.decryptText(envelope, key);
+          }
+        } else plain = await Crypto.decryptText(envelope, key);
+        V.parseStrict(plain);
+        const data = JSON.parse(plain), meta = data._pwdmgBackup;
+        const sequence = meta ? meta.sequence : 0;
+        if (!Number.isSafeInteger(sequence) || sequence < 0) throw new Error('无效备份序号');
+        return { sequence };
+      }
+      async function makeBackup(sequence) {
+        const data = JSON.parse(snapshot);
+        data._pwdmgBackup = { sequence };
+        return makeEnvelope(JSON.stringify(data));
+      }
+      const results = [];
+      let failures = 0;
+      const settings = await S.getSettings();
+      for (const source of enabled) {
+        try {
+          if (isLocked(c)) throw new Error('密码库已锁定，已停止尚未开始的备份');
+          if (!source.type || source.type === 'webdav') {
+            const paths = g.PwdmgBackupProviders.rotationUrls(source);
+            const own = new Set([paths.base, paths.lock, ...paths.slots].map(D.normalizeUrl));
+            if (settings.webdavUrl) {
+              const mainPaths = g.PwdmgBackupProviders.rotationUrls({ mainSync: true, url: D.normalizeUrl(settings.webdavUrl) });
+              if ([mainPaths.base, mainPaths.lock, ...mainPaths.slots].some(url => own.has(D.normalizeUrl(url)))) throw new Error('备份或历史文件地址与主密码库或其历史槽冲突，已阻止覆盖');
+            }
+            for (const other of sources) {
+              if (other === source || (other.type && other.type !== 'webdav')) continue;
+              const p = g.PwdmgBackupProviders.rotationUrls(other);
+              if ([p.base, p.lock, ...p.slots].some(url => own.has(D.normalizeUrl(url)))) throw new Error('备份历史地址与其他存储源冲突，已阻止覆盖');
+            }
+          }
+          const result = (!source.type || source.type === 'webdav')
+            ? await g.PwdmgBackupProviders.writeRotated(source, verifyBackup, makeBackup, { allowUnsafeFallback: true })
+            : source.type === 's3' || source.type === 'r2'
+              ? await g.PwdmgBackupProviders.writeObjectBackup(source, text, verifyBackup)
+              : await g.PwdmgBackupProviders.transfer(source, 'backup', text);
+          if (result.remoteRef) {
+            source.remoteRef = result.remoteRef;
+            // Persist each successful Telegram reference before attempting the next source.
+            await api.storage.local.set({ encryptedBackupSources: await Crypto.encryptText(JSON.stringify(sources), key, config.kdf) });
+          }
+          results.push(source.name + '：成功' + (result.warning ? '（' + result.warning + '）' : ''));
+        } catch (err) { failures++; results.push(source.name + '：失败（' + errText(err) + '）'); }
+      }
+      const report = results.join('；');
+      await api.storage.local.set({ backupLastStatus: { at: U.nowIso(), text: report } });
+      return { ok: failures === 0, report, failures };
+    });
+    backupChain = task.catch(() => undefined);
+    return task;
+  }
 
   const handlers = {
     async ping() {
@@ -1424,7 +1928,7 @@
       const locked = isLocked(c);
       return {
         ok: true,
-        configured: !!settings.webdavUrl,
+        configured: !!hasSyncSource(settings),
         encrypted: !!c.encrypted,
         locked,
         dirty: !!c.dirty,
@@ -1450,14 +1954,14 @@
      * 站点识别线索（「智能识别」）。
      * 只存选择器与页面状态关键词，不含账号密码；纯本地，不参与同步。
      */
-    async 'site:memory'(message) {
-      const host = U.normalizeHost((message && message.host) || '');
+    async 'site:memory'(message, sender) {
+      const host = U.hostOf(sender && sender.url) || U.normalizeHost((message && message.host) || '');
       const map = await S.readSiteMemory();
       return { ok: true, host, memory: (host && map[host]) || null };
     },
 
-    async 'site:learn'(message) {
-      const host = U.normalizeHost((message && message.host) || '');
+    async 'site:learn'(message, sender) {
+      const host = U.hostOf(sender && sender.url) || U.normalizeHost((message && message.host) || '');
       if (!host) return { ok: false, error: '缺少站点' };
       const patch = (message && message.memory) || {};
       const clean = {
@@ -1483,19 +1987,19 @@
       return { ok: true };
     },
 
-    async 'content:getState'(message) {
+    async 'content:getState'(message, sender) {
       const settings = await S.getSettings();
       const c = await getCache();
       const locked = isLocked(c);
-      const url = U.isWebUrl(message.url) ? message.url : '';
-      const entries = !locked && url ? V.find(c.vault, url) : [];
-      const pending = !!(settings.webdavUrl && !c.lastSyncAt && !c.dirty && !locked);
+      const url = senderWebUrl(message, sender);
+      const entries = !locked && url ? V.find(c.vault, url, settings) : [];
+      const pending = !!(hasSyncSource(settings) && !c.lastSyncAt && !c.dirty && !locked);
       if (pending) ensureInitialSync().catch(() => undefined);
 
       return {
         ok: true,
         host: U.hostOf(url),
-        configured: !!settings.webdavUrl,
+        configured: !!hasSyncSource(settings),
         pending,
         locked,
         dirty: !!c.dirty,
@@ -1506,6 +2010,7 @@
           autoPrompt: settings.autoPrompt,
           autoOpenPanel: settings.autoOpenPanel,
           autoFillSingle: settings.autoFillSingle,
+          allowSubdomains: settings.allowSubdomains,
           confirmPasswordChange: settings.confirmPasswordChange,
           sharedMode: !!settings.sharedMode,
           autoLockMinutes: settings.autoLockMinutes,
@@ -1525,22 +2030,38 @@
       return captureCredential(message, sender);
     },
 
-    async 'credential:pending'(message) {
+    async 'credential:pending'(message, sender) {
+      const c = await getCache();
+      if (isLocked(c)) return { ok: true, pending: null };
       const pending = await readPendingChange();
       if (!pending) return { ok: true, pending: null };
-      const host = U.normalizeHost((message && message.host) || '');
-      if (host && pending.host && host !== pending.host && !U.hostMatches(pending.host, host)) {
+      const host = U.hostOf(sender && sender.url) || U.normalizeHost((message && message.host) || '');
+      const settings = await S.getSettings();
+      const page = U.tryParseUrl(sender && sender.url);
+      const pendingUrl = U.tryParseUrl(pending.url);
+      if (isLocked(c)) return { ok: true, pending: null };
+      if ((host && pending.host && !U.hostMatches(pending.host, host, settings.allowSubdomains)) ||
+          (page && page.protocol === 'http:' && pendingUrl && pendingUrl.protocol === 'https:')) {
         return { ok: true, pending: null };
       }
-      return { ok: true, pending };
+      return { ok: true, pending, pendingToken: pendingToken(pending) };
     },
 
-    async 'credential:resolvePending'(message) {
+    async 'credential:resolvePending'(message, sender) {
+      const c = await getCache();
+      if (isLocked(c)) return { ok: false, reason: 'locked' };
       const pending = await readPendingChange();
       if (!pending) return { ok: false, reason: 'no-pending' };
-      const accept = !!(message && message.accept);
-      await clearPendingChange();
-      if (!accept) return { ok: true, accepted: false };
+      const senderHost = U.hostOf(sender && sender.url);
+      const settings = await S.getSettings();
+      const page = U.tryParseUrl(sender && sender.url);
+      const pendingUrl = U.tryParseUrl(pending.url);
+      if (isLocked(c)) return { ok: false, reason: 'locked' };
+      if ((senderHost && !U.hostMatches(pending.host, senderHost, settings.allowSubdomains)) ||
+          (page && page.protocol === 'http:' && pendingUrl && pendingUrl.protocol === 'https:')) return { ok: false, reason: 'wrong-host' };
+      if (!message || message.pendingToken !== pendingToken(pending)) return { ok: false, reason: 'pending-changed', error: '待确认的密码已变化，请重新确认' };
+      const accept = !!message.accept;
+      if (!accept) { await clearPendingChange(); return { ok: true, accepted: false }; }
       const result = await captureCredential(
         {
           url: pending.url,
@@ -1549,13 +2070,23 @@
           title: pending.title,
           force: true,
         },
-        { url: pending.url }
+        { url: pending.url },
+        true
       );
+      if (result && result.ok && (result.saved || result.reason === 'unchanged')) {
+        const current = await readPendingChange();
+        if (current && pendingToken(current) === pendingToken(pending)) await clearPendingChange();
+      }
       return Object.assign({ accepted: true }, result || {});
     },
 
-    async 'credential:used'(message) {
+    async 'credential:used'(message, sender) {
       const c = await getCache();
+      if (isLocked(c)) return { ok: false, code: 'locked' };
+      if (U.isWebUrl(sender && sender.url)) {
+        const settings = await S.getSettings();
+        if (!V.find(c.vault, sender.url, settings).some(entry => entry.id === message.id)) return { ok: false, error: '账号与当前页面不匹配' };
+      }
       if (isLocked(c)) return { ok: false, code: 'locked' };
       const next = V.markUsed(c.vault, message.id);
       if (next !== c.vault) {
@@ -1566,10 +2097,26 @@
       return { ok: true };
     },
 
-    async 'credential:delete'(message) {
+    async 'credential:delete'(message, sender) {
       const c = await getCache();
       if (isLocked(c)) return { ok: false, code: 'locked', error: '请先解锁' };
-      await rememberHistory('before-delete', V.serialize(c.vault));
+      if (U.isWebUrl(sender && sender.url)) {
+        const settings = await S.getSettings();
+        if (!V.find(c.vault, sender.url, settings).some(entry => entry.id === message.id)) return { ok: false, error: '账号与当前页面不匹配' };
+      }
+      if (!await rememberHistory('before-delete', V.serialize(c.vault))) return { ok: false, error: '无法保存删除前快照，已停止删除并保留原数据' };
+      if (isLocked(c)) return { ok: false, code: 'locked', error: '请先解锁' };
+      // The entry may have been edited for a different site while the
+      // snapshot was being written. Reauthorize against the current vault.
+      if (U.isWebUrl(sender && sender.url)) {
+        const settings = await S.getSettings();
+        if (!V.find(c.vault, sender.url, settings).some(entry => entry.id === message.id)) return { ok: false, error: '账号与当前页面不匹配' };
+      }
+      if (isLocked(c)) return { ok: false, code: 'locked', error: '请先解锁' };
+      if (message.expectedUpdatedAt) {
+        const entry = c.vault.entries.find(item => item.id === message.id);
+        if (!entry || entry.updatedAt !== message.expectedUpdatedAt) return { ok: false, error: '账号已发生变化，未撤销保存' };
+      }
       c.vault = V.remove(c.vault, message.id);
       c.dirty = true;
       bumpRev(c);
@@ -1585,7 +2132,7 @@
       const locked = isLocked(c);
       return {
         ok: true,
-        configured: !!settings.webdavUrl,
+        configured: !!hasSyncSource(settings),
         dirty: !!c.dirty,
         lastSyncAt: c.lastSyncAt,
         lastError: c.lastError,
@@ -1601,6 +2148,7 @@
           autoPrompt: settings.autoPrompt,
           autoOpenPanel: settings.autoOpenPanel,
           autoFillSingle: settings.autoFillSingle,
+          allowSubdomains: settings.allowSubdomains,
           confirmPasswordChange: settings.confirmPasswordChange,
           syncIntervalMin: settings.syncIntervalMin,
           encryptVault: settings.encryptVault,
@@ -1616,6 +2164,10 @@
     async 'vault:saveEntry'(message) {
       const c = await getCache();
       if (isLocked(c)) return { ok: false, code: 'locked', error: '请先解锁' };
+      if (message.expectedUpdatedAt) {
+        const current = c.vault.entries.find(item => item.id === (message.entry && message.entry.id));
+        if (!current || current.updatedAt !== message.expectedUpdatedAt) return { ok: false, error: '账号已在其他页面或设备更改，请刷新后重试' };
+      }
       const outcome = V.put(c.vault, message.entry);
       c.vault = outcome.vault;
       c.dirty = true;
@@ -1629,7 +2181,12 @@
     async 'vault:deleteEntry'(message) {
       const c = await getCache();
       if (isLocked(c)) return { ok: false, code: 'locked', error: '请先解锁' };
-      await rememberHistory('before-delete', V.serialize(c.vault));
+      if (!await rememberHistory('before-delete', V.serialize(c.vault))) return { ok: false, error: '无法保存删除前快照，已停止删除并保留原数据' };
+      if (isLocked(c)) return { ok: false, code: 'locked', error: '请先解锁' };
+      if (message.expectedUpdatedAt) {
+        const current = c.vault.entries.find(item => item.id === message.id);
+        if (!current || current.updatedAt !== message.expectedUpdatedAt) return { ok: false, error: '账号已在其他页面或设备更改，请刷新后重试' };
+      }
       c.vault = V.remove(c.vault, message.id);
       c.dirty = true;
       bumpRev(c);
@@ -1646,16 +2203,21 @@
 
     async 'vault:test'(message) {
       const settings = message.settings ? S.normalizeSettings(message.settings) : await S.getSettings();
-      if (!settings.webdavUrl) return { ok: false, error: '请先填写 WebDAV 文件地址' };
+      if (!hasSyncSource(settings)) return { ok: false, error: '请先填写 WebDAV 文件地址' };
       try {
-        const client = D.createClient(settings);
+        const client = syncClient(settings);
         const info = await client.testConnection();
         let encrypted = false;
-        try {
-          const read = await client.read();
-          encrypted = !!(read.exists && Crypto.parseEnvelope(read.text));
-        } catch (err) {
-          encrypted = false;
+        if (client.rotation) {
+          const read = await client.rotation.read();
+          encrypted = read.encrypted;
+          info.exists = read.exists;
+          info.message = read.exists ? '连接成功，已找到远端密码库' : '连接成功，远端文件尚不存在';
+        } else {
+          try {
+            const read = await client.read();
+            encrypted = !!(read.exists && Crypto.parseEnvelope(read.text));
+          } catch (err) { encrypted = false; }
         }
         return Object.assign({ ok: true, encrypted }, info);
       } catch (err) {
@@ -1664,11 +2226,13 @@
     },
 
     async 'vault:push'() {
+      return serialize(async () => {
       const settings = await S.getSettings();
-      if (!settings.webdavUrl) return { ok: false, configured: false, error: '尚未配置 WebDAV 地址' };
+      if (!hasSyncSource(settings)) return { ok: false, configured: false, error: '尚未配置 WebDAV 地址' };
       const c = await getCache();
       if (isLocked(c)) return { ok: false, code: 'locked', error: '请先解锁' };
       return forcePushLocal(c, settings);
+      });
     },
 
     async 'vault:history'() {
@@ -1677,12 +2241,17 @@
     },
 
     async 'vault:restoreHistory'(message) {
+      return serialize(async () => {
       const c = await getCache();
       if (isLocked(c)) return { ok: false, code: 'locked', error: '请先解锁' };
+      const restoreRev = c.rev || 0;
       const at = String((message && message.at) || '');
       const list = await S.readHistory();
-      const item = list.find((entry) => entry.at === at);
-      if (!item) return { ok: false, error: '找不到这条快照（可能已经过期被清理）' };
+      const id = String((message && message.id) || '');
+      const matches = id ? list.filter(entry => entry.id === id) : list.filter(entry => entry.at === at);
+      if (!matches.length) return { ok: false, error: '找不到这条快照（可能已经过期被清理）' };
+      if (matches.length !== 1) return { ok: false, error: '快照标识不唯一，请保留所有历史并检查' };
+      const item = matches[0];
 
       let text = item.text;
       const envelope = Crypto.parseEnvelope(text);
@@ -1701,12 +2270,13 @@
 
       let vault;
       try {
-        vault = V.parse(text);
+        vault = V.parseStrict(text);
       } catch (err) {
         return { ok: false, error: '快照内容无法解析：' + errText(err) };
       }
 
-      await rememberHistory('before-restore', V.serialize(c.vault));
+      if (!await rememberHistory('before-restore', V.serialize(c.vault))) return { ok: false, error: '无法保存恢复前快照，已停止恢复并保留原数据' };
+      if ((c.rev || 0) !== restoreRev || isLocked(c)) return { ok: false, error: '恢复期间密码库已变化，请重新操作' };
       c.vault = vault;
       c.dirty = true;
       bumpRev(c);
@@ -1714,17 +2284,199 @@
       await refreshBadge();
 
       const settings = await S.getSettings();
-      if (!settings.webdavUrl) {
+      if (!hasSyncSource(settings)) {
         return { ok: true, entries: vault.entries.length, sync: { ok: false, pending: true } };
       }
       // 恢复是「回到那一次」，不能和远端再合并回来，所以强制覆盖
       const pushed = await forcePushLocal(c, settings);
       return { ok: true, entries: vault.entries.length, sync: pushed };
+      });
     },
 
     async 'vault:clearHistory'() {
-      await S.clearHistory();
+      await queueHistory(() => S.clearHistory());
       return { ok: true };
+    },
+
+    async 'sync:activateSource'(message) {
+      const task = backupChain.then(async () => {
+      const data = await api.storage.local.get(['encryptedBackupSources', 'backupMasterWrap']);
+      if (!data.encryptedBackupSources || !message.key) throw new Error('请先解锁存储源设置');
+      let authorizedContext = null;
+      if (data.backupMasterWrap) {
+        const ctx = await backupMasterContext(false);
+        if (ctx.needsMigration || ctx.raw !== message.key) throw new Error('请先解锁主密码和存储源设置');
+        authorizedContext = ctx;
+      }
+      const key = await Crypto.importKey(message.key);
+      const sources = JSON.parse(await Crypto.decryptText(data.encryptedBackupSources, key));
+      const source = Array.isArray(sources) && sources.find(item => item.id === (message.source && message.source.id));
+      if (!source || !source.sharedSync || !['webdav', 's3', 'r2'].includes(source.type)) throw new Error('请选择已保存的共享同步源');
+      g.PwdmgBackupProviders.validate(source);
+      if (source.type === 'webdav') {
+        const primary = D.normalizeUrl(source.url);
+        for (const other of sources) {
+          if (other.id === source.id || (other.type && other.type !== 'webdav')) continue;
+          const backupUrl = other.sharedSync ? g.PwdmgBackupProviders.backupUrl(other.url) : other.url;
+          if (D.normalizeUrl(backupUrl) === primary) throw new Error('同步文件与已有备份地址相同，已阻止操作');
+        }
+      }
+      await serialize(async () => {
+        const c = await getCache();
+        if (authorizedContext && (isLocked(c) || c.key !== authorizedContext.masterKey)) throw new Error('密码库已锁定或主密码已变化，请重新打开存储源');
+        c.dirty = true; bumpRev(c); await persist();
+        const patch = source.type === 'webdav'
+          ? { syncSource: null, syncSourceId: source.id, syncSourceName: String(source.name || ''), noIfMatch: false, webdavUrl: source.url, authType: 'basic', username: source.username || '', password: source.secret || '', token: '' }
+          : { syncSource: source, syncSourceId: source.id, syncSourceName: String(source.name || ''), noIfMatch: false, webdavUrl: '', username: '', password: '', token: '' };
+        await S.saveSettings(patch);
+      });
+      await setupAlarm(); await refreshBadge();
+      requestSync().catch(() => undefined);
+      return { ok: true };
+      });
+      backupChain = task.catch(() => undefined);
+      return task;
+    },
+    async 'backup:session'() {
+      const ctx = await backupMasterContext(true);
+      if (ctx.needsMigration) return { ok: false, code: 'backup-migration', error: '检测到旧备份设置，请输入旧备份密码完成一次性迁移' };
+      const sources = JSON.parse(await Crypto.decryptText(ctx.config, ctx.key));
+      return { ok: true, key: ctx.raw, kdf: ctx.config.kdf, sources, revision: await backupSourcesRevision(sources) };
+    },
+    async 'backup:unify'(message) {
+      const ctx = await backupMasterContext(false);
+      if (!ctx.needsMigration) {
+        const sources = JSON.parse(await Crypto.decryptText(ctx.config, ctx.key));
+        return { ok: true, key: ctx.raw, kdf: ctx.config.kdf, sources, revision: await backupSourcesRevision(sources) };
+      }
+      const pass = String(message.legacyPassword || '');
+      if (!pass) throw new Error('请输入旧备份密码（或原主密码）');
+      const data = ctx.data;
+      let raw = null;
+      for (const wrap of [data.backupMasterWrap, data.backupMasterPending]) {
+        if (!wrap) continue;
+        try { raw = await Crypto.decryptText(wrap, await Crypto.deriveKey(pass, wrap.kdf)); break; } catch (_) { /* try legacy backup */ }
+      }
+      if (!raw && data.encryptedBackupSources && !data.backupMasterWrap && !data.backupMasterPending) {
+        const key = await Crypto.deriveKey(pass, data.encryptedBackupSources.kdf);
+        await Crypto.decryptText(data.encryptedBackupSources, key);
+        raw = await Crypto.exportKey(key);
+      }
+      if (!raw) throw new Error('旧密码不正确，原有备份和存储源未更改');
+      const key = await Crypto.importKey(raw);
+      const decoded = JSON.parse(await Crypto.decryptText(data.encryptedBackupSources, key));
+      if (!Array.isArray(decoded)) throw new Error('旧存储源配置无效，未更改任何文件');
+      const wrap = await Crypto.encryptText(raw, ctx.masterKey, ctx.c.kdf);
+      let sources = decoded;
+      if (!data.backupMasterWrap && !data.backupMasterPending) {
+        await commitBackupMigration(data.encryptedBackupSources, decoded, key, wrap);
+        sources = migrateBackupSources(decoded);
+      } else await api.storage.local.set({ backupMasterWrap: wrap });
+      await api.storage.local.remove('backupMasterPending');
+      return { ok: true, key: raw, kdf: data.encryptedBackupSources.kdf, sources, revision: await backupSourcesRevision(sources) };
+    },
+    async 'backup:encode'(message) {
+      const ctx = await backupMasterContext(false);
+      if (ctx.needsMigration) throw new Error('请先完成旧备份密码迁移');
+      const plain = String(message.text || ''); V.parseStrict(plain);
+      const envelope = await Crypto.encryptText(plain, ctx.key, ctx.config.kdf);
+      envelope.pwdmgKeyWrap = ctx.wrap;
+      return { ok: true, text: JSON.stringify(envelope) };
+    },
+    async 'backup:decode'(message) {
+      const text = await decodeUnifiedBackup(String(message.text || ''), String(message.legacyPassword || ''));
+      V.parseStrict(text);
+      return { ok: true, text };
+    },
+    async 'backup:run'(message) { return runBackup(message.key); },
+    async 'backup:setAuto'(message) {
+      const task = backupChain.then(async () => {
+        if (!message.enabled) {
+          await api.storage.local.remove('backupAutoKey');
+          return { ok: true, enabled: false };
+        }
+        const ctx = await backupMasterContext(false);
+        if (ctx.needsMigration || ctx.raw !== message.key || isLocked(ctx.c)) throw new Error('请先解锁主密码和存储源设置');
+        await api.storage.local.set({ backupAutoKey: ctx.raw });
+        return { ok: true, enabled: true };
+      });
+      backupChain = task.catch(() => undefined);
+      return task;
+    },
+    async 'backup:saveSources'(message) {
+      const task = backupChain.then(async () => {
+        const key = await Crypto.importKey(message.key);
+        const data = await api.storage.local.get(['encryptedBackupSources', 'backupMasterWrap']);
+        let authorizedContext = null;
+        if (data.backupMasterWrap) {
+          const ctx = await backupMasterContext(false);
+          if (ctx.needsMigration || ctx.raw !== message.key) throw new Error('请先解锁主密码和存储源设置');
+          authorizedContext = ctx;
+        }
+        let previous = [];
+        if (data.encryptedBackupSources) previous = JSON.parse(await Crypto.decryptText(data.encryptedBackupSources, key));
+        if (typeof message.revision === 'string' && message.revision !== await backupSourcesRevision(previous)) throw new Error('存储源已在其他页面修改，请重新打开设置后再操作');
+        const sources = message.sources;
+        if (!Array.isArray(sources)) throw new Error('存储源设置无效');
+        for (const source of sources) {
+          const old = previous.find(item => item.id === source.id);
+          if (old && source.type === 'telegram' && source.botToken === old.botToken && source.chatId === old.chatId && !source.resetRef) {
+            source.remoteRef = old.remoteRef;
+            source.refRevision = old.refRevision;
+          } else if (source.type === 'telegram' && source.resetRef) {
+            // File IDs are editable, unlike automatic reference refreshes.
+            // Mark a manual reset so another stale editor cannot overwrite it.
+            source.refRevision = crypto.randomUUID();
+          }
+          delete source.resetRef;
+        }
+        // Keep the active shared source in sync with edits and remove its credentials on deletion.
+        // Serialize with vault operations so an edit cannot race a remote write.
+        await serialize(async () => {
+          if (authorizedContext && (isLocked(authorizedContext.c) || authorizedContext.c.key !== authorizedContext.masterKey)) throw new Error('密码库已锁定或主密码已变化，请重新打开存储源');
+          const settings = await S.getSettings();
+          const active = settings.syncSourceId && sources.find(source => source.id === settings.syncSourceId);
+          if (settings.syncSourceId && active) {
+            if (!active.sharedSync || !['webdav', 's3', 'r2'].includes(active.type)) throw new Error('同步源配置无效');
+            g.PwdmgBackupProviders.validate(active);
+          }
+          const sealed = await Crypto.encryptText(JSON.stringify(sources), key, message.kdf);
+          if (settings.syncSourceId) {
+            const oldActive = previous.find(source => source.id === settings.syncSourceId);
+            if (active && JSON.stringify(active) !== JSON.stringify(oldActive)) {
+              const c = await getCache(); c.dirty = true; bumpRev(c); await persist();
+            }
+            const patch = !active ? { syncSourceId: '', syncSourceName: '', syncSource: null, webdavUrl: '', username: '', password: '', token: '' }
+              : active.type === 'webdav' ? { syncSource: null, syncSourceName: String(active.name || ''), webdavUrl: active.url, authType: 'basic', username: active.username || '', password: active.secret || '', token: '' }
+              : { syncSource: active, syncSourceName: String(active.name || ''), webdavUrl: '', username: '', password: '', token: '' };
+            // Update both records in one storage call, under the settings
+            // queue. A failed settings write must not commit only the source.
+            await S.saveSettings(patch, { encryptedBackupSources: sealed });
+          } else await api.storage.local.set({ encryptedBackupSources: sealed });
+        });
+        return { ok: true, sources, revision: await backupSourcesRevision(sources) };
+      });
+      backupChain = task.catch(() => undefined);
+      return task;
+    },
+
+    async 'vault:restoreBackup'(message) {
+      return serialize(async () => {
+      const c = await getCache();
+      if (isLocked(c)) return { ok: false, code: 'locked', error: '请先解锁' };
+      const restoreRev = c.rev || 0;
+      const vault = V.parseStrict(message.text);
+      if (!await rememberHistory('before-restore', V.serialize(c.vault))) return { ok: false, error: '无法保存恢复前快照，已停止恢复并保留原数据' };
+      if ((c.rev || 0) !== restoreRev || isLocked(c)) return { ok: false, error: '恢复期间密码库已变化，请重新操作' };
+      c.vault = vault;
+      c.dirty = true;
+      bumpRev(c);
+      await persist();
+      await refreshBadge();
+      const settings = await S.getSettings();
+      const sync = hasSyncSource(settings) ? await forcePushLocal(c, settings) : { ok: false, pending: true };
+      return { ok: true, entries: vault.entries.length, sync };
+      });
     },
 
     async 'vault:importEntries'(message) {
@@ -1740,6 +2492,7 @@
       const skipped = list.length - limited.length;
 
       // upsertMany：只 normalize 一次，5000 行从 ~22 秒降到 ~0.1 秒
+      const importRev = c.rev || 0;
       const outcome = V.upsertMany(c.vault, limited, { exact: true, overwrite });
       const stats = Object.assign({}, outcome.stats, { total: list.length, skipped });
       if (skipped) stats.truncated = true;
@@ -1748,7 +2501,8 @@
         return Object.assign({ ok: true, sync: null }, stats);
       }
 
-      await rememberHistory('before-import', V.serialize(c.vault));
+      if (!await rememberHistory('before-import', V.serialize(c.vault))) return { ok: false, error: '无法保存导入前快照，已停止导入并保留原数据' };
+      if ((c.rev || 0) !== importRev || isLocked(c)) return { ok: false, error: '导入期间密码库已变化，请重新操作' };
       c.vault = outcome.vault;
       c.dirty = true;
       bumpRev(c);
@@ -1762,8 +2516,9 @@
       const c = await getCache();
       if (isLocked(c)) return { ok: false, code: 'locked', error: '请先解锁' };
       const before = V.serialize(c.vault);
-      const imported = V.parse(message.text);
-      await rememberHistory('before-import', before);
+      const imported = V.parseStrict(message.text);
+      if (!await rememberHistory('before-import', before)) return { ok: false, error: '无法保存导入前快照，已停止导入并保留原数据' };
+      if (isLocked(c)) return { ok: false, code: 'locked', error: '请先解锁' };
       c.vault = V.merge(c.vault, imported);
       c.dirty = true;
       bumpRev(c);
@@ -1782,22 +2537,45 @@
     },
 
     async 'vault:pull'() {
-      const settings = await S.getSettings();
-      if (!settings.webdavUrl) return { ok: false, error: '尚未配置 WebDAV 地址' };
-      const c = await getCache();
-      if (isLocked(c)) return { ok: false, code: 'locked', error: '请先解锁' };
-      await rememberHistory('before-pull', V.serialize(c.vault));
-      // 保留加密状态与密钥，只丢弃本地内容
-      const keep = { encrypted: c.encrypted, kdf: c.kdf, key: c.key, cipher: c.cipher };
-      cache = Object.assign(emptyCache(), keep, { locked: isLocked(keep) });
-      await S.clearCacheRecord();
-      await persist();
-      const result = await syncNow();
-      return Object.assign({ ok: result.ok }, result);
+      return serialize(async () => {
+        const settings = await S.getSettings();
+        if (!hasSyncSource(settings)) return { ok: false, error: '尚未配置 WebDAV 地址' };
+        const c = await getCache();
+        if (isLocked(c)) return { ok: false, code: 'locked', error: '请先解锁' };
+        const rev = c.rev || 0;
+        const key = c.key || (await getKey(c));
+        const client = syncClient(settings);
+        const remote = await readRemoteVault(client, key);
+        if (!remote.exists) return { ok: false, error: '远端文件不存在，本地数据未更改' };
+        if (remote.locked) return { ok: false, code: 'locked', error: '远端已加密，请先解锁；本地数据未更改' };
+        if (remote.fallback) c.notice = '部分 WebDAV 同步历史无法验证，已回退到可用版本；请保留所有远端文件并检查数据。';
+        if ((c.rev || 0) !== rev || isLocked(c)) return { ok: false, error: '读取期间本地数据已变化，请重新操作' };
+        if (!await rememberHistory('before-pull', V.serialize(c.vault))) return { ok: false, error: '无法保存拉取前快照，已停止覆盖并保留原数据' };
+        if ((c.rev || 0) !== rev || isLocked(c)) return { ok: false, error: '读取期间本地数据已变化，请重新操作' };
+        if (remote.encrypted) {
+          // History migration can yield to local edits. Do not switch cache
+          // mode or overwrite the vault until its revision is checked again.
+          await encryptPlainHistory({ encrypted: true, key, kdf: remote.envelope.kdf });
+          if ((c.rev || 0) !== rev || isLocked(c)) return { ok: false, error: '读取期间本地数据已变化，请重新操作' };
+          c.encrypted = true;
+          c.kdf = remote.envelope.kdf;
+          c.key = key;
+          c.locked = false;
+        }
+        c.vault = remote.vault;
+        c.etag = client.rotation ? null : remote.etag || null;
+        c.dirty = false;
+        c.lastError = null;
+        c.lastSyncAt = U.nowIso();
+        bumpRev(c);
+        await persist();
+        await refreshBadge();
+        return { ok: true, entries: c.vault.entries.length };
+      });
     },
 
     async 'vault:unlock'(message) {
-      return unlockVault(message);
+      return serialize(() => unlockVault(message));
     },
 
     async 'vault:lock'() {
@@ -1823,8 +2601,12 @@
         return { ok: false, error: '共享电脑模式下无法开启“本机记住”', settings: before };
       }
       const remember = !!(message && message.remember);
-      const daysRaw = Number(message && message.days);
-      const days = remember && Number.isFinite(daysRaw) && daysRaw >= 0 ? Math.min(Math.round(daysRaw), 365) : 7;
+      const suppliedDays = message && message.days;
+      const daysRaw = Number(suppliedDays);
+      if (remember && (suppliedDays === undefined || suppliedDays === null || String(suppliedDays).trim() === '' || !Number.isInteger(daysRaw) || daysRaw < 0 || daysRaw > 365)) {
+        return { ok: false, error: '请输入 0 至 365 的整数天数；0 表示永久', settings: before };
+      }
+      const days = remember ? daysRaw : 7;
       const settings = await S.saveSettings({ rememberDevice: remember, rememberDeviceDays: days });
       if (!remember) {
         await S.clearRememberedKey();
@@ -1840,6 +2622,29 @@
       return { ok: true, settings };
     },
 
+    async 'settings:saveBehavior'(message) {
+      const supplied = message && message.patch;
+      if (!supplied || typeof supplied !== 'object' || Array.isArray(supplied)) throw new Error('行为设置无效');
+      const allowed = ['autoSave', 'autoPrompt', 'autoOpenPanel', 'autoFillSingle', 'confirmPasswordChange', 'allowSubdomains', 'syncIntervalMin', 'noIfMatch', 'sharedMode', 'autoLockMinutes'];
+      const patch = {};
+      for (const name of allowed) if (Object.prototype.hasOwnProperty.call(supplied, name)) patch[name] = supplied[name];
+      // The page can be stale after another tab changes the sync source. Never
+      // grant rotation consent to a URL different from the current source.
+      const settings = await S.saveSettings(async current => {
+        if (Object.prototype.hasOwnProperty.call(supplied, 'webdavRotationConsent')) {
+          const consent = String(supplied.webdavRotationConsent || '');
+          if (consent && (!current.webdavUrl || D.normalizeUrl(current.webdavUrl) !== consent)) throw new Error('同步源已变更，请刷新设置后重新确认');
+          patch.webdavRotationConsent = consent;
+        }
+        // Validate the whole patch before removing any key. Turning shared
+        // mode off later must not resurrect a previously remembered key.
+        if (patch.sharedMode) await S.clearRememberedKey();
+        return patch;
+      });
+      await handlers['settings:changed']();
+      return { ok: true, settings };
+    },
+
     async 'settings:changed'() {
       await setupAlarm();
       await refreshBadge();
@@ -1850,7 +2655,7 @@
       }
       // 闲置分钟数 / 共享模式开关可能刚被改掉，按最新值重设检测间隔
       await syncIdleWatch();
-      if (settings.webdavUrl) {
+      if (hasSyncSource(settings)) {
         const c = await getCache();
         if (!isLocked(c)) requestSync().catch(() => undefined);
       }
@@ -1867,8 +2672,26 @@
     const type = message && message.type;
     const handler = handlers[type];
     if (!handler) return false;
+    // Content scripts run on untrusted sites. They must not invoke privileged
+    // options/popup operations such as exporting or replacing the whole vault.
+    const webSender = U.isWebUrl(sender && sender.url);
+    const extensionRoot = typeof api.runtime.getURL === 'function' ? api.runtime.getURL('') : '';
+    const extensionSender = !!(extensionRoot && sender && typeof sender.url === 'string' && sender.url.startsWith(extensionRoot));
+    // A tab sender whose frame URL is unavailable or is not HTTP(S) must not
+    // become privileged merely because the URL is missing or opaque. Do not
+    // authorize content actions against the top-level tab in its place.
+    if (sender && sender.tab && !webSender && !extensionSender) {
+      sendResponse({ ok: false, error: '无法验证页面来源' });
+      return false;
+    }
+    const contentTypes = new Set(['content:getState', 'credential:capture', 'credential:pending', 'credential:resolvePending', 'credential:used', 'credential:delete', 'site:memory', 'site:learn', 'ui:openOptions']);
+    if (webSender && !contentTypes.has(type)) {
+      sendResponse({ ok: false, error: '页面无权执行此操作' });
+      return false;
+    }
+    const securityTypes = new Set(['vault:unlock', 'vault:lock', 'vault:enableEncryption', 'vault:disableEncryption', 'vault:changeMasterPassword', 'vault:rememberDevice', 'vault:pull', 'vault:restoreHistory', 'vault:restoreBackup', 'settings:saveBehavior', 'backup:session', 'backup:unify', 'backup:encode', 'backup:decode']);
     Promise.resolve()
-      .then(() => handler(message, sender))
+      .then(() => securityTypes.has(type) ? serializeSecurity(() => handler(message, sender)) : ['credential:capture', 'credential:pending', 'credential:resolvePending'].includes(type) ? serializePending(() => handler(message, sender)) : handler(message, sender))
       .then((result) => sendResponse(result || { ok: true }))
       .catch((err) => sendResponse({ ok: false, error: errText(err) }));
     return true;
@@ -1894,6 +2717,31 @@
   });
 
   api.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === BACKUP_ALARM) {
+      api.storage.local.get('backupAutoKey').then(data => {
+        // A queued alarm may fire after auto backup was disabled. Check before
+        // backup context initialization, which can itself modify local state.
+        return data.backupAutoKey ? runBackup() : null;
+      }).then(async result => {
+        if (result && result.failures) {
+          const data = await api.storage.local.get('backupAutoKey');
+          if (data.backupAutoKey) api.alarms.create(BACKUP_ALARM, { delayInMinutes: 5 });
+        }
+      }).catch(async err => {
+        // Initialization and storage failures happen before per-source results
+        // exist, but are still failures that can be transient. Retry while auto
+        // backup remains enabled; a status-write failure must not suppress it.
+        try { await api.storage.local.set({ backupLastStatus: { at: U.nowIso(), text: '自动备份失败：' + errText(err) } }); } catch (_) { /* retry independently */ }
+        try {
+          const data = await api.storage.local.get('backupAutoKey');
+          if (data.backupAutoKey) api.alarms.create(BACKUP_ALARM, { delayInMinutes: 5 });
+        } catch (_) {
+          // State is unknown; recheck later. The alarm will not upload if the
+          // user disabled automatic backup in the meantime.
+          try { api.alarms.create(BACKUP_ALARM, { delayInMinutes: 5 }); } catch (_) { /* browser alarm unavailable */ }
+        }
+      });
+    }
     if (alarm.name === SYNC_ALARM || alarm.name === RETRY_ALARM) {
       syncNow().then((result) => {
         if (!result.ok && result.configured && !result.locked) scheduleRetry();
@@ -1906,6 +2754,9 @@
   if (api.storage && api.storage.onChanged) {
     api.storage.onChanged.addListener((changes, area) => {
       if (area === 'local' && changes.settings) {
+        if (changes.settings.newValue && changes.settings.newValue.sharedMode) {
+          S.clearRememberedKey().catch(() => undefined);
+        }
         setupAlarm().catch(() => undefined);
         refreshBadge().catch(() => undefined);
         syncIdleWatch().catch(() => undefined);
@@ -1914,6 +2765,10 @@
   }
 
   setupAlarm()
+    .then(() => S.getSettings())
+    .then(settings => settings.sharedMode ? S.clearRememberedKey() : undefined)
+    .then(() => getCache())
+    .then(c => encryptPlainHistory(c))
     .then(() => refreshBadge())
     .then(() => syncIdleWatch())
     // 脚本每次被系统唤醒都会跑到这里：主动查一次当前状态，防止状态变化

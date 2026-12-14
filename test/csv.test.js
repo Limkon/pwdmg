@@ -115,3 +115,43 @@ test('空文件不会崩', () => {
   assert.equal(out.ok, false);
   assert.equal(out.entries.length, 0);
 });
+
+test('CSV 引号未闭合时拒绝部分导入，预览不会丢失后续条目', () => {
+  const result = parse('url,username,password\nhttps://example.com,alice,pw\nhttps://bad.example,bob,"truncated');
+  assert.equal(result.ok, false);
+  assert.match(result.error, /引号未闭合/);
+  assert.deepEqual(result.entries, []);
+  // Header sniffing may intentionally inspect only a prefix of the file.
+  assert.doesNotThrow(() => parseRows('url,password\n"partial'));
+});
+
+test('CSV 中间的裸引号或闭合引号后的字符不能被静默改写为密码', () => {
+  for (const password of ['ab"cd"', '"secret"extra', '"a""b"tail']) {
+    const result = parse('url,username,password\nhttps://example.com,alice,' + password + '\n');
+    assert.equal(result.ok, false);
+    assert.match(result.error, /引号/);
+    assert.deepEqual(result.entries, []);
+  }
+  const valid = parse('url,username,password\nhttps://example.com,alice,"a""b"\n');
+  assert.equal(valid.ok, true); assert.equal(valid.entries[0].password, 'a"b');
+});
+
+test('CSV 列数多于表头或关键列重复时拒绝，避免截断或选错密码', () => {
+  for (const text of [
+    'url,username,password\nhttps://example.com,alice,secret,tail\n',
+    'url,username,password,login_password\nhttps://example.com,alice,p1,p2\n',
+    'url,login_uri,username,password\nhttps://one.example,https://two.example,alice,p1\n',
+    'Title,https://example.com,alice,secret,note,extra\n',
+  ]) {
+    const result = parse(text);
+    assert.equal(result.ok, false); assert.deepEqual(result.entries, []);
+  }
+});
+
+test('CSV 备注首尾空白及换行在解析与导入时保留', () => {
+  const Vault = require('../src/shared/vault.js');
+  const result = parse('url,username,password,notes\nhttps://example.com,alice,pw,"  first\nsecond  "\n');
+  assert.equal(result.ok, true); assert.equal(result.entries[0].notes, '  first\nsecond  ');
+  const imported = Vault.upsertMany(Vault.empty(), result.entries, { exact: true });
+  assert.equal(imported.vault.entries[0].notes, '  first\nsecond  ');
+});
