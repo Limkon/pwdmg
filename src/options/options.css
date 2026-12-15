@@ -491,6 +491,7 @@ button.mini.danger:hover {
 .backup-actions { display: grid; gap: 8px; margin-top: 16px; }
 .backup-actions .btn { width: 100%; text-align: center; }
 #backup-editor { margin: 12px 0; padding: 14px; border: 1px solid var(--line); border-radius: 10px; }
+#backup-editor .backup-field-hint { color: var(--muted); font-size: 11.5px; line-height: 1.4; }
 .storage-table-wrap { width: 100%; overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; margin: 10px 0 12px; }
 .storage-table { width: 100%; border-collapse: collapse; font-size: 12.5px; text-align: left; }
 .storage-table th, .storage-table td { padding: 10px; text-align: left; }

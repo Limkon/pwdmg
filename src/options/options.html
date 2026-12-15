@@ -118,7 +118,7 @@
           <div class="grid">
             <label><span>名称</span><input id="backup-name" maxlength="100" /></label>
             <label><span>类型</span><select id="backup-type"><option value="webdav">WebDAV</option><option value="s3">S3</option><option value="r2">Cloudflare R2</option><option value="telegram">Telegram Bot</option></select></label>
-            <label data-backup-type="webdav"><span>WebDAV 文件 HTTPS 地址（共享源填写密码库同步文件地址；配置备份使用独立 -config 文件）</span><input id="backup-url" type="url" placeholder="https://example.com/vault.json" /></label>
+            <label data-backup-type="webdav"><span>WebDAV 文件 HTTPS 地址</span><input id="backup-url" type="url" placeholder="https://example.com/vault.json" /><small class="backup-field-hint">共享源填写密码库同步文件地址；配置备份使用独立 -config 文件。</small></label>
             <label data-backup-type="webdav"><span>用户名</span><input id="backup-user" autocomplete="off" /></label>
             <label data-backup-type="webdav"><span>密码 / 应用专用密码</span><input id="backup-secret" type="password" autocomplete="new-password" /></label>
             <label data-backup-type="s3"><span>S3 Endpoint（可选，HTTPS）</span><input id="backup-endpoint" placeholder="留空使用 AWS" /></label>

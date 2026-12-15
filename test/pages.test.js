@@ -1247,6 +1247,23 @@ test('设置页：存储源名称、类型和备份状态在行内纵向居中',
   dom.window.close();
 });
 
+test('设置页：WebDAV 地址的说明不再把输入框挤低于用户名', { skip }, () => {
+  const dom = new JSDOM(read('src/options/options.html'));
+  const { window } = dom, { document } = window;
+  const style = document.createElement('style'); style.textContent = read('src/options/options.css'); document.head.appendChild(style);
+  const url = document.getElementById('backup-url');
+  const urlLabel = url.parentElement;
+  const userLabel = document.getElementById('backup-user').parentElement;
+  const help = urlLabel.querySelector('.backup-field-hint');
+  assert.equal(urlLabel.querySelector('span').textContent, 'WebDAV 文件 HTTPS 地址');
+  assert.ok(help.textContent.includes('配置备份使用独立 -config 文件'));
+  const children = Array.from(urlLabel.children);
+  assert.ok(children.indexOf(url) < children.indexOf(help));
+  assert.equal(window.getComputedStyle(help).fontSize, '11.5px');
+  assert.equal(userLabel.querySelector('span').textContent, '用户名');
+  dom.window.close();
+});
+
 test('共享电脑模式只禁用本机记住，自动提示、展开、填充可配置并保存', { skip }, async () => {
   const storage = { settings: { sharedMode: false, rememberDevice: true, rememberDeviceDays: 7, autoPrompt: true, autoOpenPanel: true, autoFillSingle: true } };
   const saved = [];
