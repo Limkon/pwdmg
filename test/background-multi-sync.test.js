@@ -15,6 +15,16 @@ async function installHistorySnapshot(fake, text, id) {
   fake.store.set('vaultHistory', [{ id, at: new Date().toISOString(), kind: 'test-restore', bytes: sealed.length, text: sealed }]);
 }
 
+async function within(promise, timeoutMs, label) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('等待超时：' + label)), timeoutMs); }),
+    ]);
+  } finally { clearTimeout(timer); }
+}
+
 test('后台内部多源：主源离线时其他源同步，恢复后合并；配置保持加密', async t => {
   const servers = await Promise.all([startWebDavServer(), startWebDavServer()]);
   t.after(async () => { await Promise.all(servers.map(s => s.close())); });
@@ -257,6 +267,89 @@ test('同步组成员操作保存为加密配置，防止过期编辑与误移�
   assert.equal(tg.ok, false); assert.match(tg.error, /不支持/);
   const removed = await fake.send({type: 'sync:setMember', id: 'b', enabled: false, key: session.key, revision: joined.revision});
   assert.equal(removed.ok, true, removed.error); assert.equal(fake.store.get('settings').syncGroupEnabled, false);
+});
+
+test('添加备份来源和加入同步组不等待慢同步；idle 恢复 active 后不迟到锁库', async t => {
+  const servers = await Promise.all([startWebDavServer(), startWebDavServer()]);
+  let releaseRemote;
+  const remoteGate = new Promise(resolve => { releaseRemote = resolve; });
+  let markFetchStarted;
+  const fetchStarted = new Promise(resolve => { markFetchStarted = resolve; });
+  let heldFirstGet = false, syncPromise;
+  const original = global.fetch;
+  global.fetch = async (url, init = {}) => {
+    const parsed = new URL(url);
+    const index = parsed.hostname === 'first.example' ? 0 : parsed.hostname === 'second.example' ? 1 : -1;
+    if (index < 0) throw new Error('unexpected host: ' + parsed.hostname);
+    const method = String(init.method || 'GET').toUpperCase();
+    if (!heldFirstGet && index === 0 && method === 'GET') {
+      heldFirstGet = true;
+      markFetchStarted();
+      await remoteGate;
+    }
+    return original(servers[index].baseUrl + parsed.pathname + parsed.search, init);
+  };
+  const fake = loadBackground();
+  t.after(async () => {
+    releaseRemote();
+    if (syncPromise) {
+      await syncPromise.catch(() => undefined);
+      await fake.send({type: 'vault:sync'}).catch(() => undefined);
+    }
+    global.fetch = original;
+    await Promise.all(servers.map(server => server.close()));
+  });
+
+  assert.equal((await fake.send({type: 'vault:enableEncryption', password: 'master-password'})).ok, true);
+  const session = await fake.send({type: 'configBackup:session'});
+  const first = {
+    id: 'first', name: 'first', type: 'webdav', enabled: true,
+    sharedSync: true, syncMember: false, syncConsent: true,
+    url: 'https://first.example/group/vault.json', username: '', secret: '',
+  };
+  const initial = await fake.send({type: 'configBackup:saveSources', sources: [first], key: session.key,
+    kdf: session.kdf, revision: session.revision});
+  assert.equal(initial.ok, true, initial.error);
+  fake.store.set('settings', {
+    syncSourceId: first.id, syncSourceName: first.name, webdavUrl: first.url,
+    webdavRotationConsent: first.url, authType: 'none', createDirs: true,
+    encryptVault: true, syncGroupEnabled: false, sharedMode: true, autoLockMinutes: 1,
+  });
+
+  syncPromise = fake.send({type: 'vault:sync'});
+  let syncSettled = false;
+  syncPromise.then(() => { syncSettled = true; }, () => { syncSettled = true; });
+  await within(fetchStarted, 2000, '慢同步开始读取远端');
+  fake.triggerIdle('idle');
+  await new Promise(resolve => setTimeout(resolve, 40));
+  fake.triggerIdle('active');
+
+  const second = {
+    id: 'second', name: 'second', type: 'webdav', enabled: true,
+    sharedSync: true, syncMember: false, syncConsent: true,
+    url: 'https://second.example/group/vault.json', username: '', secret: '',
+  };
+  const saved = await within(fake.send({type: 'configBackup:saveSources', sources: [...initial.sources, second],
+    key: session.key, kdf: session.kdf, revision: initial.revision}), 1500, '保存第二个配置备份来源');
+  assert.equal(saved.ok, true, saved.error);
+
+  const joined = await within(fake.send({type: 'sync:setMember', id: second.id, enabled: true, consent: true,
+    key: session.key, revision: saved.revision}), 1500, '把第二个来源加入同步组');
+  assert.equal(joined.ok, true, joined.error);
+  assert.equal(fake.store.get('settings').syncGroupEnabled, true);
+  assert.equal(fake.store.get('vaultCache').dirty, true, '加入成员后应持久化待同步状态');
+  assert.equal(syncSettled, false, '当前远端同步仍保持在途，成员操作不应等待它');
+
+  releaseRemote();
+  await syncPromise;
+  // Drain the follow-up group sync requested by the membership update.
+  const grouped = await within(fake.send({type: 'vault:sync'}), 5000, '新增成员的后续同步');
+  assert.equal(grouped.ok, true, grouped.error);
+  assert.equal(grouped.configured, true);
+  assert.equal(grouped.pending, false, grouped.error);
+  assert.equal(grouped.sources.find(source => source.id === second.id).ok, true);
+  assert.equal((await fake.send({type: 'vault:status'})).locked, false,
+    'active 事件后不应由排队中的旧 idle 事件迟到锁库');
 });
 
 test('通过存储源设置启用同步组后可同步所有成员', async t => {

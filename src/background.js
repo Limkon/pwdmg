@@ -77,6 +77,7 @@
   let cachePromise = null;
   let syncChain = Promise.resolve();
   let securityChain = Promise.resolve();
+  let syncSourceSetRevision = 0;
   let lockInProgress = false;
   let groupRestoreUnconfirmed = false;
   let groupRestoreCommitInProgress = false;
@@ -1196,6 +1197,7 @@
 
   // Member configuration remains encrypted with the existing backup key.
   async function performGroupSync(settings, c) {
+    const sourceSetRevisionAtStart = syncSourceSetRevision;
     if (await ensureBackupSourceSettingsReady(c)) settings = await S.getSettings();
     if (localCacheWriteUnconfirmed) throw new Error(CACHE_WRITE_UNCONFIRMED_NOTICE);
     if (groupRekeyUnconfirmed) throw new Error('多源改密日志状态未确认，请重新启动扩展后检查');
@@ -1380,7 +1382,8 @@
       const report = summarizeGroupSync(sources, result.statuses);
       const unresolved = report.failed > 0 || report.unknown > 0;
       const localChanged = (c.rev || 0) !== checkpointRev;
-      c.dirty = result.pending || unresolved || localChanged;
+      const sourceSetChanged = syncSourceSetRevision !== sourceSetRevisionAtStart;
+      c.dirty = result.pending || unresolved || localChanged || sourceSetChanged;
       c.lastSyncAt = result.ok ? U.nowIso() : c.lastSyncAt;
       c.lastError = unresolved ? report.message : null;
       if (unresolved) { consecutiveFailures += 1; scheduleRetry(); }
@@ -1388,7 +1391,7 @@
       await persist();
       if (restoring && result.ok && !result.pending) await removeLocalStorageConfirmed('syncGroupRestore', '多源恢复日志', () => { groupRestoreUnconfirmed = true; });
       await refreshBadge();
-      if (localChanged) scheduleFollowUpSync();
+      if (localChanged || sourceSetChanged) scheduleFollowUpSync();
       return { ok: result.ok, configured: true, pending: !!c.dirty, entries: c.vault.entries.length,
         lastSyncAt: c.lastSyncAt, rekeyCompleted, disableCompleted, error: c.lastError,
         syncReport: { total: report.total, succeeded: report.succeeded, failed: report.failed, unknown: report.unknown },
@@ -1408,6 +1411,7 @@
 
   /** 拉取 + （如有本地改动）上传 */
   async function performSync() {
+    const sourceSetRevisionAtStart = syncSourceSetRevision;
     const c = await getCache();
     try { await ensureBackupSourceSettingsReady(c); }
     catch (error) { return { ok: false, configured: true, pending: true, locked: isLocked(c), error: errText(error) }; }
@@ -1515,7 +1519,8 @@
       }
 
       if (vaultCommitInProgress) throw vaultCommitError();
-      if (changedMeanwhile()) {
+      const sourceSetChanged = syncSourceSetRevision !== sourceSetRevisionAtStart;
+      if (changedMeanwhile() || sourceSetChanged) {
         c.vault = V.merge(resultVault, c.vault);
         c.dirty = true;
       } else {
@@ -1713,22 +1718,79 @@
     }
   }
 
+  let idleStateRevision = 0;
+  let lastIdleState = null;
+  const idleStateWaiters = new Set();
+
+  function recordIdleState(state) {
+    lastIdleState = state;
+    idleStateRevision += 1;
+    for (const waiter of [...idleStateWaiters]) {
+      if (waiter.revision !== idleStateRevision) {
+        idleStateWaiters.delete(waiter);
+        waiter.resolve();
+      }
+    }
+    return idleStateRevision;
+  }
+
+  function waitForIdleStateChange(revision) {
+    let resolve;
+    const promise = new Promise(done => { resolve = done; });
+    const waiter = { revision, resolve };
+    if (revision !== idleStateRevision) resolve();
+    else idleStateWaiters.add(waiter);
+    return { promise, cancel: () => idleStateWaiters.delete(waiter) };
+  }
+
+  async function stillIdleAtRevision(settings, revision, fallbackState) {
+    if (revision !== idleStateRevision) return false;
+    let current = lastIdleState || fallbackState;
+    if (api.idle && typeof api.idle.queryState === 'function') {
+      current = await api.idle.queryState(idleThresholdSeconds(settings));
+    }
+    if (revision !== idleStateRevision) return false;
+    return current === 'idle' || current === 'locked';
+  }
+
   /**
-   * state 由 onStateChanged 事件带来；省略时主动查一次当前状态（脚本刚被
-   * 唤醒、想确认有没有错过事件时用）。
+   * state 由 onStateChanged 事件带来；省略时主动查一次当前状态。锁操作会
+   * 排在当前同步后执行，所以必须在真正锁定前复查闲置状态；否则慢同步期间
+   * 用户已经回来操作，旧 idle 事件仍会迟到地锁库并阻塞设置页操作。
    */
-  async function lockIfIdle(state) {
+  async function lockIfIdle(state, revision) {
     try {
       const settings = await S.getSettings();
       if (!settings || !settings.sharedMode) return;
       const c = await getCache();
       if (!c || !c.encrypted || isLocked(c)) return;
-      let current = state;
-      if (!current) {
-        if (!api.idle || typeof api.idle.queryState !== 'function') return;
-        current = await api.idle.queryState(idleThresholdSeconds(settings));
-      }
-      if (current === 'idle' || current === 'locked') await serializeSecurity(lockVault);
+      if (state && state !== 'idle' && state !== 'locked') return;
+      if (!state && (!api.idle || typeof api.idle.queryState !== 'function')) return;
+      const expectedRevision = revision === undefined ? idleStateRevision : revision;
+      if (expectedRevision !== idleStateRevision || !await stillIdleAtRevision(settings, expectedRevision, state)) return;
+
+      await serializeSecurity(async () => {
+        const latestSettings = await S.getSettings();
+        if (!latestSettings || !latestSettings.sharedMode) return;
+        const latestCache = await getCache();
+        if (!latestCache || !latestCache.encrypted || isLocked(latestCache) ||
+            !await stillIdleAtRevision(latestSettings, expectedRevision, state)) return;
+
+        const guard = { revision: expectedRevision, started: false };
+        const activity = waitForIdleStateChange(expectedRevision);
+        const lockTask = lockVault(guard);
+        // If activity invalidates a queued lock, the underlying serialized task
+        // still needs a rejection handler and will recheck the revision on entry.
+        lockTask.catch(() => undefined);
+        try {
+          await Promise.race([lockTask, activity.promise]);
+          // Once the lock has begun, let its atomic cleanup finish before another
+          // security transition is allowed to use the session key.
+          if (guard.started) await lockTask;
+        } finally {
+          activity.cancel();
+        }
+      });
     } catch (err) {
       /* ignore */
     }
@@ -1737,7 +1799,8 @@
   if (api.idle && api.idle.onStateChanged) {
     // 必须在脚本顶层同步注册：迟注册会错过唤醒 service worker 的那次状态变化
     api.idle.onStateChanged.addListener((state) => {
-      lockIfIdle(state).catch(() => undefined);
+      const revision = recordIdleState(state);
+      lockIfIdle(state, revision).catch(() => undefined);
     });
   }
 
@@ -2141,11 +2204,21 @@
     };
   }
 
-  function lockVault() { return serialize(lockVaultInternal); }
+  function lockVault(idleGuard) { return serialize(() => lockVaultInternal(idleGuard)); }
 
-  async function lockVaultInternal() {
+  async function lockVaultInternal(idleGuard) {
     const c = await getCache();
     if (!c.encrypted) return { ok: false, error: '密码库未启用加密' };
+    if (idleGuard) {
+      const settings = await S.getSettings();
+      if (!settings || !settings.sharedMode || isLocked(c) ||
+          !await stillIdleAtRevision(settings, idleGuard.revision, lastIdleState)) {
+        return { ok: false, locked: isLocked(c), cancelled: true };
+      }
+      // From this point the lock is atomic: if activity resumes during cleanup,
+      // finish clearing the session key before allowing another security action.
+      idleGuard.started = true;
+    }
     // Block new mutations before waiting for an in-flight commit. Otherwise a
     // commit can be queued behind the chain we are draining and run after the
     // lock captured its snapshot. Already-running commits may finish; queued
@@ -3613,7 +3686,9 @@
             if (groupSourceLocation(other) === location) throw new Error('同步组中已存在相同远端地址，请勿重复添加');
           }
         }
-        await serialize(async () => {
+        const memberStateChanged = !primary.syncMember || !!selected.syncMember !== !!message.enabled ||
+          (message.enabled && message.consent === true && !selected.syncConsent);
+        const updateMember = async () => {
           if (isLocked(ctx.c) || ctx.c.key !== ctx.masterKey) throw new Error('密码库已锁定或主密码已变化');
           if (syncIdentity(await S.getSettings()) !== syncIdentity(settings)) throw new Error('同步源已变化，请重新操作');
           const pending = await api.storage.local.get(['syncGroupRekey', 'syncGroupRestore', 'syncGroupDisable']);
@@ -3624,11 +3699,37 @@
           assertConfigBackupPathSeparation(sources, settings);
           const members = sources.filter(source => source.syncMember);
           const sealed = await Crypto.encryptText(JSON.stringify(sources), ctx.key, ctx.config.kdf);
-          ctx.c.dirty = true; bumpRev(ctx.c); await persist();
+          await serializeVaultMutation(async () => {
+            if (isLocked(ctx.c) || ctx.c.key !== ctx.masterKey ||
+                syncIdentity(await S.getSettings()) !== syncIdentity(settings)) throw new Error('密码库或同步源已变化，请重新操作');
+            ctx.c.dirty = true; bumpRev(ctx.c); await persist();
+          });
           const patch = { syncGroupEnabled: members.length > 1 };
           if (selected.id === primary.id && settings.syncSource && ['s3', 'r2'].includes(selected.type)) patch.syncSource = selected;
           await saveBackupSourcesAndSettings(patch, sealed, ctx.key, ctx.config.kdf);
-        });
+          if (memberStateChanged) {
+            syncSourceSetRevision += 1;
+            if (message.enabled) {
+              // A sync already in flight could otherwise persist a clean cache
+              // after the source-set transaction. Re-mark it after commit so a
+              // restart still knows the new member needs a follow-up pass.
+              await serializeVaultMutation(async () => {
+                if (isLocked(ctx.c) || ctx.c.key !== ctx.masterKey) throw new Error('密码库已锁定或主密码已变化');
+                ctx.c.dirty = true; bumpRev(ctx.c); await persist();
+              });
+            }
+          }
+        };
+        if (message.enabled) {
+          // Adding a member is monotonic: an in-flight sync captured the old
+          // member set (or may see the atomic new config), and this revision
+          // schedules a fresh pass. Do not make the options page wait for slow
+          // remote I/O; removals remain serialized so no later write targets a
+          // source after the removal action has completed.
+          await updateMember();
+        } else {
+          await serialize(updateMember);
+        }
         await setupAlarm(); await refreshBadge();
         scheduleAutoConfigBackup();
         requestSync().catch(() => undefined);
@@ -3854,9 +3955,7 @@
           delete source.resetRef;
         }
         let groupChanged = false;
-        // Keep the active shared source in sync with edits and remove its credentials on deletion.
-        // Serialize with vault operations so an edit cannot race a remote write.
-        await serialize(async () => {
+        const saveSourceChanges = async serializedForSync => {
           if (authorizedContext && (isLocked(authorizedContext.c) || authorizedContext.c.key !== authorizedContext.masterKey)) throw new Error('密码库已锁定或主密码已变化，请重新打开存储源');
           const settings = await S.getSettings();
           if (settings.syncGroupEnabled) {
@@ -3876,28 +3975,42 @@
             if (!active.sharedSync || !['webdav', 's3', 'r2'].includes(active.type)) throw new Error('同步源配置无效');
             g.PwdmgBackupProviders.validate(active);
           }
+          const oldActive = settings.syncSourceId && previous.find(source => source.id === settings.syncSourceId);
+          const activeChanged = !!settings.syncSourceId && (!active || JSON.stringify(active) !== JSON.stringify(oldActive));
+          groupChanged = !!(settings.syncGroupEnabled && JSON.stringify(previous.filter(source => source.syncMember)) !== JSON.stringify(sources.filter(source => source.syncMember)));
+          const nextGroupEnabled = !!active && sources.filter(source => source.syncMember).length > 1;
+          const groupModeChanged = !!settings.syncGroupEnabled && nextGroupEnabled !== !!settings.syncGroupEnabled;
+
+          // Adding/editing a backup-only source does not affect the source set
+          // or credentials used by an in-flight vault sync. Do not queue these
+          // local config writes behind potentially slow remote network I/O.
+          if (!serializedForSync && (groupChanged || activeChanged || groupModeChanged)) {
+            await serialize(() => saveSourceChanges(true));
+            return;
+          }
+
           const sealed = await Crypto.encryptText(JSON.stringify(sources), key, sourceKdf);
-          groupChanged = settings.syncGroupEnabled && JSON.stringify(previous.filter(source => source.syncMember)) !== JSON.stringify(sources.filter(source => source.syncMember));
           if (groupChanged) { const c = await getCache(); c.dirty = true; bumpRev(c); await persist(); }
           if (settings.syncSourceId) {
-            const oldActive = previous.find(source => source.id === settings.syncSourceId);
-            if (active && JSON.stringify(active) !== JSON.stringify(oldActive)) {
+            if (active && activeChanged) {
               const c = await getCache(); c.dirty = true; bumpRev(c); await persist();
             }
             const patch = !active ? { syncSourceId: '', syncSourceName: '', syncSource: null, webdavUrl: '', username: '', password: '', token: '' }
               : active.type === 'webdav' ? { syncSource: null, syncSourceName: String(active.name || ''), webdavUrl: active.url, authType: 'basic', username: active.username || '', password: active.secret || '', token: '' }
               : { syncSource: active, syncSourceName: String(active.name || ''), webdavUrl: '', username: '', password: '', token: '' };
-            if (settings.syncGroupEnabled) patch.syncGroupEnabled = !!active && sources.filter(source => source.syncMember).length > 1;
+            if (settings.syncGroupEnabled) patch.syncGroupEnabled = nextGroupEnabled;
             assertConfigBackupPathSeparation(sources, Object.assign({}, settings, patch));
             // The encrypted undo journal makes partial source-only or paired
             // source/settings commits recoverable, including worker interruption
-            // before read-back confirms the commit.
-            await saveBackupSourcesAndSettings(patch, sealed, key, sourceKdf);
+            // before read-back confirms the commit. Leave identical sync
+            // settings untouched for backup-only source additions/edits.
+            await saveBackupSourcesAndSettings(activeChanged || groupChanged || groupModeChanged ? patch : {}, sealed, key, sourceKdf);
           } else {
             assertConfigBackupPathSeparation(sources, settings);
             await saveBackupSourcesAndSettings({}, sealed, key, sourceKdf);
           }
-        });
+        };
+        await saveSourceChanges(false);
         scheduleAutoConfigBackup();
         if (groupChanged) requestSync().catch(() => undefined);
         return { ok: true, sources, revision: await backupSourcesRevision(sources) };
@@ -4131,7 +4244,7 @@
       sendResponse({ ok: false, error: '页面无权执行此操作' });
       return false;
     }
-    const securityTypes = new Set(['vault:unlock', 'vault:lock', 'vault:enableEncryption', 'vault:disableEncryption', 'vault:changeMasterPassword', 'vault:rememberDevice', 'vault:pull', 'vault:restoreHistory', 'settings:saveBehavior', 'configBackup:session', 'configBackup:migrateSources', 'configBackup:export', 'configBackup:decode', 'configBackup:restore', 'configBackup:run', 'configBackup:setAuto', 'configBackup:saveSources']);
+    const securityTypes = new Set(['vault:unlock', 'vault:lock', 'vault:enableEncryption', 'vault:disableEncryption', 'vault:changeMasterPassword', 'vault:rememberDevice', 'vault:pull', 'vault:restoreHistory', 'settings:saveBehavior', 'configBackup:session', 'configBackup:migrateSources', 'configBackup:export', 'configBackup:decode', 'configBackup:restore', 'configBackup:run', 'configBackup:setAuto', 'configBackup:saveSources', 'sync:setMember']);
     const safeDuringUnconfirmedWrite = new Set(['ping', 'ui:openOptions', 'vault:list', 'vault:status', 'vault:export', 'vault:lock']);
     Promise.resolve()
       .then(() => {
