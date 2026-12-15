@@ -238,6 +238,25 @@ for (const stage of ['put', 'readback']) {
   });
 }
 
+test('读取历史槽超时明确是读取未确认，不误称远端收到写入', async () => {
+  const old = global.fetch;
+  const source = { name: 'archive', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' };
+  global.fetch = async (target, options) => {
+    if (options.method === 'GET' && /-sync-history-[0-9]+[.]json$/.test(new URL(target).pathname)) {
+      throw new DOMException('signal timed out', 'TimeoutError');
+    }
+    return new Response('', { status: 404 });
+  };
+  try {
+    await assert.rejects(M.create(source, P, C, V).read(), error => {
+      assert.match(error.message, /WebDAV读取历史槽超时/);
+      assert.match(error.message, /此请求是读取操作，远端文件内容未能读取确认/);
+      assert.doesNotMatch(error.message, /远端可能已收到写入/);
+      return true;
+    });
+  } finally { global.fetch = old; }
+});
+
 test('回读响应体超时也标明阶段，未确认同步', async () => {
   const { loadBackground } = require('./helpers/background-harness');
   const old = global.fetch, dav = server();

@@ -28,6 +28,11 @@
     else delete node.dataset.state;
   }
 
+  function syncFailureText(error) {
+    const text = String(error || '未知错误');
+    return /^(多源|单源)同步结果/.test(text) ? text : '同步失败：' + text;
+  }
+
   const activeActions = new Set();
   function runAction(key, target, handler, event) {
     if (activeActions.has(key) || (target && 'disabled' in target && target.disabled)) return Promise.resolve();
@@ -372,9 +377,10 @@
       return;
     }
     if (res.ok) {
-      setResult(el('sync-status'), res.pending && res.error ? '部分来源同步成功；失败来源将自动重试：' + res.error : '同步完成 · 共 ' + (res.entries || 0) + ' 个账号' + (res.pending ? '；本地变更待同步' : ''), res.pending && res.error ? 'error' : 'ok');
+      setResult(el('sync-status'), res.pending && res.error ? res.error + '；失败来源将自动重试。' : '同步完成 · 共 ' + (res.entries || 0) + ' 个账号' + (res.pending ? '；本地变更待同步' : ''), res.pending && res.error ? 'error' : 'ok');
     } else {
-      setResult(el('sync-status'), '同步失败：' + (res.configured === false ? '尚未配置同步源，请在第 2 项为共享存储源选择「设为同步源」。' : (res.error || '未知错误')), 'error');
+      const message = res.configured === false ? '尚未配置同步源，请在第 2 项为共享存储源选择「设为同步源」。' : (res.error || '未知错误');
+      setResult(el('sync-status'), syncFailureText(message), 'error');
     }
     await refreshVault({ keepStatus: true });
   }
@@ -895,7 +901,7 @@
       } else if (!res.configured) {
         setResult(el('sync-status'), '尚未配置同步源，请在第 2 项配置。', 'error');
       } else if (res.lastError) {
-        setResult(el('sync-status'), '同步失败：' + res.lastError, 'error');
+        setResult(el('sync-status'), syncFailureText(res.lastError), 'error');
       } else {
         setResult(el('sync-status'), '同步正常', 'ok');
       }

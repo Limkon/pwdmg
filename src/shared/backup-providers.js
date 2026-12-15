@@ -79,7 +79,10 @@
       network.code = 'network';
       throw network;
     }
-    const result = new Error('WebDAV' + stage + '超时（60 秒）；远端可能已收到写入，本地未确认同步。请保留所有远端文件，检查网络或服务端后重试');
+    const message = stage === '读取历史槽' || stage === '读取旧文件'
+      ? 'WebDAV' + stage + '超时（60 秒）；此请求是读取操作，远端文件内容未能读取确认。请检查网络或服务端后重试'
+      : 'WebDAV' + stage + '超时（60 秒）；远端可能已收到写入，本地未确认同步。请保留所有远端文件，检查网络或服务端后重试';
+    const result = new Error(message);
     result.code = 'network';
     throw result;
   }
