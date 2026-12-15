@@ -101,8 +101,8 @@
   function davStage(url, method) {
     const path = new URL(url).pathname;
     if (path.includes('.probe-')) return '条件请求探测';
-    if (/-history\.lock$/.test(path)) return method === 'DELETE' ? '释放安全锁' : '访问安全锁';
-    if (/-history-\d+\.[^/]+$/.test(path)) return method === 'PUT' ? '写入历史槽' : '读取历史槽';
+    if (/(?:-sync)?-history\.lock$/.test(path)) return method === 'DELETE' ? '释放安全锁' : '访问安全锁';
+    if (/(?:-sync)?-history-\d+\.[^/]+$/.test(path)) return method === 'PUT' ? '写入历史槽' : '读取历史槽';
     return '读取旧文件';
   }
   async function davFetch(url, options, stage) {
@@ -149,23 +149,22 @@
     try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
     catch (_) { const err = new Error(description + '不是有效 UTF-8'); err.code = 'invalid-utf8'; throw err; }
   }
-  // Shared sources use distinct objects; legacy backup sources keep their old path.
-  function backupUrl(url) {
-    // WebDAV loopback-HTTP development exception applies here too; using the
-    // strict https() check made localhost backup sources impossible to save.
+  // Password-library sync and connection-config backup have disjoint remote
+  // paths. The config payload is encrypted by the caller before transport.
+  function configUrl(url) {
     const u = webdavEndpoint(url);
     const path = u.pathname;
-    if (!path || path.endsWith('/')) throw new Error('请输入主密码库文件地址');
+    if (!path || path.endsWith('/')) throw new Error('请输入 WebDAV 文件地址');
     const slash = path.lastIndexOf('/'), dot = path.lastIndexOf('.');
-    if (dot <= slash + 1 || dot === path.length - 1) throw new Error('共享 WebDAV 同步地址必须是带扩展名的文件，例如 vault.json');
-    u.pathname = path.slice(0, dot) + '-bak' + path.slice(dot);
+    if (dot <= slash + 1 || dot === path.length - 1) throw new Error('WebDAV 地址必须是带扩展名的文件，例如 vault.json');
+    u.pathname = path.slice(0, dot) + '-config' + path.slice(dot);
     return u.href;
   }
   async function s3(source, method, body, options) {
     if (method === 'PUT' && (typeof body !== 'string' || encoder.encode(body).length > limit)) throw new Error('对象内容无效或超过 10 MB，已停止写入');
     const base = endpoint(source);
     const virtual = source.type === 's3' && !source.endpoint;
-    const key = [String(source.prefix || '').replace(/^\/+|\/+$/g, ''), (source.sharedSync ? ((options && options.sync) ? 'pwdmg.json' : (source.backupGeneration === 'master' ? 'pwdmg-bak-master.json' : 'pwdmg-bak.json')) : (source.backupGeneration === 'master' ? 'pwdmg-backup-master.json' : 'pwdmg-backup.json'))].filter(Boolean).join('/');
+    const key = [String(source.prefix || '').replace(/^\/+|\/+$/g, ''), options && options.sync ? 'pwdmg.json' : 'pwdmg-config.json'].filter(Boolean).join('/');
     const encode = str => encodeURIComponent(str).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
     const objectKey = options && options.syncLock ? key.replace(/\.json$/, '-sync-history' + options.syncLock) : options && options.historySlot ? key.replace(/\.json$/, '-history-' + options.historySlot + '.json') : key;
     const path = base.pathname.replace(/\/$/, '') + '/' + (virtual ? '' : encode(source.bucket) + '/') + objectKey.split('/').map(encode).join('/');
@@ -184,7 +183,7 @@
       if (options.etag) headers['if-match'] = options.etag;
       else if (options.createOnly) headers['if-none-match'] = '*';
     }
-    if (method === 'PUT' && options && typeof options.beforeWrite === 'function') options.beforeWrite();
+    if (method === 'PUT' && options && typeof options.beforeWrite === 'function') await options.beforeWrite();
     const response = await fetchSafe(url.href, { method, headers, body: body == null ? undefined : body });
     if (options && (options.sync || options.backupObject) && method === 'GET' && response.status === 404) return { exists: false, text: '', etag: null };
     if (response.status === 412 || (options && (options.sync || options.backupObject) && response.status === 409)) {
@@ -194,29 +193,6 @@
     const etag = response.headers.get('etag');
     if (options && (options.sync || options.backupObject)) return method === 'GET' ? { exists: true, text: await readLimited(response), etag, etagWeak: /^W\//i.test(etag || '') } : { etag };
     return method === 'GET' ? { text: await readLimited(response) } : {};
-  }
-  async function writeObjectBackup(source, body, verify) {
-    validate(source);
-    if (!['s3', 'r2'].includes(source.type) || typeof verify !== 'function') throw new Error('对象备份缺少验证器');
-    if (typeof body !== 'string' || encoder.encode(body).length > limit) throw new Error('备份内容无效或超过 10 MB，已停止上传');
-    try { await verify(body); } catch (_) { throw new Error('新对象备份无法验证，未写入远端'); }
-    const current = await s3(source, 'GET', null, { backupObject: true });
-    if (current.exists) {
-      try { await verify(current.text); }
-      catch (_) { throw new Error('已有对象备份无法验证，已停止覆盖并保留原文件'); }
-    }
-    const strong = typeof current.etag === 'string' && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(current.etag);
-    const unsafe = current.exists && !strong;
-    await s3(source, 'PUT', body, {
-      backupObject: true,
-      conditional: !unsafe,
-      etag: strong ? current.etag : null,
-      createOnly: !current.exists,
-    });
-    const readback = await s3(source, 'GET', null, { backupObject: true });
-    if (!readback.exists || readback.text !== body) throw new Error('对象备份回读不一致，写入结果未确认；请保留其他备份');
-    await verify(readback.text);
-    return { warning: unsafe ? '备份对象未提供强 ETag，本次已无条件覆盖；并发可能丢失数据，中断可能损坏备份' : '' };
   }
   // Object history uses new fixed keys, never overwriting the old single
   // object. All slots are fetched before selecting a candidate; transport
@@ -247,20 +223,11 @@
     const { rows, valid } = await scanObjectHistory(source, verify);
     const fallback = rows.some(row => row.exists && !row.valid);
     if (valid.length) return { text: valid[0].text, fallback };
-    const old = await s3(source, 'GET', null, { backupObject: true });
-    if (old.exists) { await verify(old.text); return { text: old.text, legacy: true, fallback }; }
-    throw new Error(fallback ? '对象历史备份均无法验证，已保留所有文件' : '没有找到备份文件');
+    throw new Error(fallback ? '对象配置备份历史均无法验证，已保留所有文件' : '没有找到配置备份文件');
   }
   async function writeObjectRotated(source, verify, makeText, options) {
     const { rows, valid } = await scanObjectHistory(source, verify);
-    if (!valid.length && rows.some(row => row.exists)) throw new Error('对象历史备份均无法验证，已停止写入并保留所有文件');
-    if (!rows.some(row => row.exists)) {
-      const old = await s3(source, 'GET', null, { backupObject: true });
-      if (old.exists) {
-        try { await verify(old.text); } catch (_) { throw new Error('已有对象备份无法验证，已停止写入并保留原文件'); }
-        if (!options || options.legacyConsent !== true) throw new Error('已有单对象备份；请先确认旧版设备已停止，并在存储源操作中启用备份历史');
-      }
-    }
+    if (!valid.length && rows.some(row => row.exists)) throw new Error('对象配置备份历史均无法验证，已停止写入并保留所有文件');
     const strong = etag => typeof etag === 'string' && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(etag);
     // Never overwrite an invalid slot or the newest valid slot when a safe
     // older slot or an empty one can be used.
@@ -309,7 +276,7 @@
     return result.result;
   }
   function form(source, body) {
-    const f = new FormData(); f.append('chat_id', source.chatId); f.append('document', new Blob([body], { type: 'application/json' }), 'pwdmg-backup.json'); return f;
+    const f = new FormData(); f.append('chat_id', source.chatId); f.append('document', new Blob([body], { type: 'application/json' }), 'pwdmg-config.json'); return f;
   }
   async function telegram(source, action, body, options) {
     if (action === 'test') { await telegramCall(source, 'getChat', { method: 'POST', body: new URLSearchParams({ chat_id: source.chatId }) }); return {}; }
@@ -327,23 +294,25 @@
     // the message still contains that file. Send a new backup instead of
     // overwriting an unverifiable message; never delete old messages.
     const old = source.remoteRef;
-    beforeRemoteWrite(options);
+    await beforeRemoteWrite(options);
     const sent = await telegramCall(source, 'sendDocument', { method: 'POST', body: form(source, body) });
     if (!sent.document || !sent.document.file_id) throw new Error('Telegram 未返回文件 ID');
-    const result = { remoteRef: { fileId: sent.document.file_id, messageId: sent.message_id, chatId: String((sent.chat && sent.chat.id) || source.chatId) } };
+    const result = { remoteRef: { purpose: 'pwdmg-config-backup', fileId: sent.document.file_id, messageId: sent.message_id, chatId: String((sent.chat && sent.chat.id) || source.chatId) } };
     if (old && old.messageId && old.chatId) result.warning = '旧 Telegram 备份消息已保留；新备份可能产生额外消息';
     return result;
   }
   // Fixed names make history discoverable without directory listing or MOVE.
   // The old single-file backup is never modified by this protocol.
   function rotationUrls(source) {
-    const base = source.mainSync ? webdavTransport(source.url).href : source.sharedSync ? backupUrl(source.url) : webdavEndpoint(source.url).href;
+    const base = source.mainSync
+      ? webdavTransport(source.url).href
+      : configUrl(source.url);
     const u = new URL(base), dot = u.pathname.lastIndexOf('.'), slash = u.pathname.lastIndexOf('/');
     const stem = dot > slash ? u.pathname.slice(0, dot) : u.pathname;
     const ext = dot > slash ? u.pathname.slice(dot) : '.json';
-    // Sync and backup must never share a slot or a lock, even when the same
-    // account and original file are used for both purposes.
-    const suffix = source.mainSync ? '-sync-history' : source.backupGeneration === 'master' ? '-master-history' : '-history';
+    // Password-library sync and connection-config backups have disjoint files,
+    // slots, and locks, even when they use the same WebDAV account.
+    const suffix = source.mainSync ? '-sync-history' : '-history';
     const urls = [1, 2, 3].map(n => { const v = new URL(u); v.pathname = stem + suffix + '-' + n + ext; return v.href; });
     const lock = new URL(u); lock.pathname = stem + suffix + '.lock';
     return { base, slots: urls, lock: lock.href };
@@ -391,16 +360,10 @@
   }
   async function readRotated(source, verify) {
     validate(source);
-    const { auth, paths, rows } = await scanRotation(source, verify);
+    const { rows } = await scanRotation(source, verify);
     const valid = orderedVersions(rows);
     if (valid.length) return { text: valid[0].text, fallback: rows.some(x => x.exists && !x.valid) };
-    // Current-generation backups start afresh; never silently restore the
-    // pre-unification single-file backup when the new slots are missing.
-    if (source.backupGeneration !== 'master') {
-      const old = await davGet(paths.base, auth);
-      if (old.exists) { await verify(old.text); return { text: old.text, legacy: true, fallback: rows.some(x => x.exists && !x.valid) }; }
-    }
-    throw new Error(rows.some(x => x.exists) ? '无可验证的备份：文件可能损坏或备份密码不匹配；未删除任何文件' : '没有找到备份文件');
+    throw new Error(rows.some(x => x.exists) ? '没有可验证的配置备份：文件可能损坏或备份密码不匹配；未删除任何文件' : '没有找到配置备份文件');
   }
   // Internal primitive for main sync: callers must authenticate candidates
   // before treating the visible sequence as authoritative.
@@ -428,8 +391,8 @@
   function unsupportedCondition(message) {
     const error = new Error(message); error.code = 'unsupported-condition'; return error;
   }
-  function beforeRemoteWrite(options) {
-    if (options && typeof options.beforeWrite === 'function') options.beforeWrite();
+  async function beforeRemoteWrite(options) {
+    if (options && typeof options.beforeWrite === 'function') await options.beforeWrite();
   }
   function unprotectedWarning() {
     return '服务器条件操作不可用，本次已直接覆盖最新版本；多设备并发可能丢失数据，网络中断可能损坏该版本';
@@ -463,7 +426,7 @@
     const prepared = await (opts.verifyNew || verify)(body);
     if (!prepared || prepared.sequence !== sequence) throw new Error('新版本写入前校验失败，未更改历史文件');
     if ((await davGet(paths.lock, auth)).exists) throw new Error('检测到同步或备份锁，不能直接覆盖；请等待当前操作结束');
-    beforeRemoteWrite(opts);
+    await beforeRemoteWrite(opts);
     const response = await davFetch(candidate.url, { method: 'PUT', headers: { Authorization: auth, 'Content-Type': 'application/json' }, body }, '直接覆盖历史槽');
     if (!response.ok) throw new Error(davHttp('直接覆盖历史槽', response.status) + '；写入结果未确认');
     const readback = await davGet(candidate.url, auth, source.mainSync ? 32 * 1024 * 1024 : undefined, '直接覆盖后回读');
@@ -732,12 +695,12 @@
         }
       }
       if (!valid.length && rows.some(x => x.exists)) {
-        // A wrong key is indistinguishable from corruption; do not start a new
-        // sequence beside unverifiable history unless the legacy file is valid.
-        if (source.backupGeneration === 'master' && !source.mainSync) throw new Error('历史文件均无法验证，已停止备份；请检查密码或保留文件排查');
-        const legacy = await davGet(paths.base, auth, source.mainSync ? 32 * 1024 * 1024 : undefined);
-        if (!legacy.exists) throw new Error('历史文件均无法验证，已停止备份；请检查密码或保留文件排查');
-        try { await verify(legacy.text); } catch (_) { throw new Error('历史文件和旧备份均无法验证，已停止备份'); }
+        if (!source.mainSync) throw new Error('配置备份历史均无法验证，已停止备份并保留所有文件');
+        // A main-vault sync may still read its original file while adopting
+        // the dedicated sync history. Config backups have no legacy fallback.
+        const legacy = await davGet(paths.base, auth, 32 * 1024 * 1024);
+        if (!legacy.exists) throw new Error('同步历史均无法验证，已停止写入并保留所有文件');
+        try { await verify(legacy.text); } catch (_) { throw new Error('同步历史和主密码库文件均无法验证，已停止写入'); }
       }
       // Never replace the newest verified version. A server may omit or
       // weaken ETags for individual slots, so try another verified older slot
@@ -773,7 +736,7 @@
       const headers = { ...common, 'Content-Type': 'application/json' };
       if (candidate.exists) headers['If-Match'] = candidate.etag;
       else headers['If-None-Match'] = '*';
-      beforeRemoteWrite(opts);
+      await beforeRemoteWrite(opts);
       const put = await davFetch(candidate.url, { method: 'PUT', headers, body });
       if (!put.ok) throw new Error(davHttp('写入历史槽', put.status) + '，其他版本未更改');
       const readback = await davGet(candidate.url, auth, source.mainSync ? 32 * 1024 * 1024 : undefined, '写入后回读历史槽');
@@ -809,7 +772,7 @@
       return s3(source, method, body);
     }
     const auth = btoa(String.fromCharCode(...encoder.encode((source.username || '') + ':' + (source.secret || ''))));
-    const url = source.sharedSync ? backupUrl(source.url) : source.url;
+    const url = configUrl(source.url);
     if (action === 'backup') throw new Error('WebDAV 备份必须使用安全历史轮换');
     const response = await fetchSafe(url, { method, headers: { Authorization: 'Basic ' + auth, ...(body != null ? { 'Content-Type': 'application/json' } : {}) }, body: body == null ? undefined : body }, undefined, true);
     if (!response.ok && !(method === 'HEAD' && response.status === 404)) throw new Error('WebDAV 请求失败（HTTP ' + response.status + '）');
@@ -830,5 +793,5 @@
       },
     };
   }
-  return { validate, endpoint, transfer, backupUrl, createSyncClient, rotationUrls, readRotated, writeRotated, readSyncRows, writeObjectBackup, readObjectRotated, writeObjectRotated };
+  return { validate, endpoint, transfer, configUrl, createSyncClient, rotationUrls, readRotated, writeRotated, readSyncRows, readObjectRotated, writeObjectRotated };
 });

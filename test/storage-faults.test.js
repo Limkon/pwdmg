@@ -77,6 +77,13 @@ async function makeEncryptedUnlockedVault() {
   return fake;
 }
 
+async function installHistorySnapshot(fake, vault, id) {
+  const key = await C.importKey(fake.session.get('vaultKey'));
+  const kdf = fake.store.get('vaultCache').kdf;
+  const text = C.serializeEnvelope(await C.encryptText(V.serialize(vault), key, kdf));
+  fake.store.set('vaultHistory', [{ id, at: new Date().toISOString(), kind: 'test-restore', bytes: text.length, text }]);
+}
+
 function restartWorker(fake) {
   return loadBackground({ store: fake.store, session: fake.session, alarms: fake.alarms });
 }
@@ -256,21 +263,21 @@ test('备份密钥初始化: journal、数据提交和清理的写前失败/提�
       after: scenario.after, message: scenario.name,
     });
     try {
-      let result = await fake.send({ type: 'backup:session' });
+      let result = await fake.send({ type: 'configBackup:session' });
       assert.equal(result.ok, scenario.success, scenario.name + ': ' + result.error);
       assert.equal(fault.hits, 1, scenario.name + ' must hit the intended commit boundary');
       if (!result.ok) {
         if (scenario.name === 'journal write rejected') assert.equal(fake.store.has('backupMasterMigration'), false);
         else assert.ok(fake.store.get('backupMasterMigration'), scenario.name + ' must preserve the recovery journal');
         fault.restore();
-        result = await fake.send({ type: 'backup:session' });
+        result = await fake.send({ type: 'configBackup:session' });
         assert.equal(result.ok, true, scenario.name + ' retry: ' + result.error);
       }
       assert.ok(result.key);
       assert.ok(fake.store.get('encryptedBackupSources'));
       assert.ok(fake.store.get('backupMasterWrap'));
       assert.equal(fake.store.has('backupMasterMigration'), false);
-      assert.equal((await fake.send({ type: 'backup:session' })).key, result.key);
+      assert.equal((await fake.send({ type: 'configBackup:session' })).key, result.key);
     } finally { fault.restore(); }
   }
 });
@@ -282,14 +289,14 @@ test('备份初始化 payload 已提交但回读不确定时暂停当前 worker�
     verifyMatches: keys => hasKeyArg(keys, 'backupMasterWrap') && hasKeyArg(keys, 'encryptedBackupSources'),
     message: 'initialization response lost and read failed',
   });
-  const failed = await fake.send({ type: 'backup:session' });
+  const failed = await fake.send({ type: 'configBackup:session' });
   assert.equal(failed.ok, false);
   assert.ok(fault.committed);
   assert.ok(fake.store.get('backupMasterMigration'));
-  assert.equal((await fake.send({ type: 'backup:session' })).ok, false, 'unconfirmed initialization blocks the live worker');
+  assert.equal((await fake.send({ type: 'configBackup:session' })).ok, false, 'unconfirmed initialization blocks the live worker');
   fault.restore();
   const restarted = restartWorker(fake);
-  const recovered = await restarted.send({ type: 'backup:session' });
+  const recovered = await restarted.send({ type: 'configBackup:session' });
   assert.equal(recovered.ok, true, recovered.error);
   assert.equal(restarted.store.has('backupMasterMigration'), false);
   assert.ok(restarted.store.get('backupMasterWrap'));
@@ -323,7 +330,7 @@ test('备份密钥迁移: 日志/数据提交失败可重试，提交后响应�
       after: scenario.after, message: scenario.name,
     });
     try {
-      const result = await fake.send({ type: 'backup:session' });
+      const result = await fake.send({ type: 'configBackup:session' });
       assert.equal(result.ok, scenario.success, scenario.name + ': ' + result.error);
       assert.equal(fault.hits, 1, scenario.name);
       if (!scenario.success) {
@@ -334,12 +341,12 @@ test('备份密钥迁移: 日志/数据提交失败可重试，提交后响应�
           assert.ok(fake.store.get('backupMasterMigration'), 'failed data commit preserves its recovery journal');
         }
         fault.restore();
-        const recovered = await fake.send({ type: 'backup:session' });
+        const recovered = await fake.send({ type: 'configBackup:session' });
         assert.equal(recovered.ok, true, recovered.error);
       }
       assert.ok(fake.store.get('backupMasterWrap'));
       assert.equal(fake.store.has('backupMasterMigration'), false);
-      const context = await fake.send({ type: 'backup:session' });
+      const context = await fake.send({ type: 'configBackup:session' });
       assert.equal(context.ok, true, context.error);
     } finally { fault.restore(); }
   }
@@ -352,14 +359,14 @@ test('备份迁移提交后回读不确定时暂停当前 worker，重启按持�
     verifyMatches: keys => hasKeyArg(keys, 'backupLegacyConfig'),
   });
   try {
-    const failed = await fake.send({ type: 'backup:session' });
+    const failed = await fake.send({ type: 'configBackup:session' });
     assert.equal(failed.ok, false);
     assert.ok(fault.committed);
     assert.ok(fake.store.get('backupMasterMigration'));
-    assert.equal((await fake.send({ type: 'backup:session' })).ok, false, 'in-memory uncertainty blocks unsafe continuation');
+    assert.equal((await fake.send({ type: 'configBackup:session' })).ok, false, 'in-memory uncertainty blocks unsafe continuation');
   } finally { fault.restore(); }
   const restarted = restartWorker(fake);
-  const recovered = await restarted.send({ type: 'backup:session' });
+  const recovered = await restarted.send({ type: 'configBackup:session' });
   assert.equal(recovered.ok, true, recovered.error);
   assert.equal(restarted.store.has('backupMasterMigration'), false);
   assert.ok(restarted.store.get('backupMasterWrap'));
@@ -367,7 +374,7 @@ test('备份迁移提交后回读不确定时暂停当前 worker，重启按持�
 
 async function makeBackupReadyVault() {
   const fake = await makeEncryptedUnlockedVault();
-  const session = await fake.send({ type: 'backup:session' });
+  const session = await fake.send({ type: 'configBackup:session' });
   assert.equal(session.ok, true, session.error);
   return { fake, rawBackupKey: session.key, oldWrap: fake.store.get('backupMasterWrap') };
 }
@@ -388,7 +395,7 @@ test('本地主密码轮换: backupMasterPending 写失败安全中止，journal
     await fake.send({ type: 'vault:lock' });
     const restarted = restartWorker(fake);
     assert.equal((await restarted.send({ type: 'vault:unlock', password: MASTER })).ok, true);
-    const backup = await restarted.send({ type: 'backup:session' });
+    const backup = await restarted.send({ type: 'configBackup:session' });
     assert.equal(backup.ok, true, backup.error);
     assert.equal(backup.key, rawBackupKey);
     assert.equal((await restarted.send({ type: 'vault:unlock', password: NEXT_MASTER })).ok, false);
@@ -407,13 +414,13 @@ test('本地主密码轮换: backupMasterPending 写失败安全中止，journal
     assert.equal(fake.store.get('backupMasterWrap'), oldWrap, 'the old wrap remains authoritative until journal replay');
     assert.ok(fake.store.get('backupMasterMigration'));
     assert.notEqual(fake.store.get('backupMasterMigration').items.backupMasterWrap, oldWrap, 'the journal contains the new wrap for recovery');
-    assert.equal((await fake.send({ type: 'backup:session' })).ok, false, 'live worker blocks further backup work while commit is uncertain');
+    assert.equal((await fake.send({ type: 'configBackup:session' })).ok, false, 'live worker blocks further backup work while commit is uncertain');
     fault.restore();
 
     await fake.send({ type: 'vault:lock' });
     const restarted = restartWorker(fake);
     assert.equal((await restarted.send({ type: 'vault:unlock', password: NEXT_MASTER })).ok, true);
-    const recovered = await restarted.send({ type: 'backup:session' });
+    const recovered = await restarted.send({ type: 'configBackup:session' });
     assert.equal(recovered.ok, true, recovered.error);
     assert.equal(recovered.key, rawBackupKey, 'recovery preserves the random backup data key');
     assert.equal(restarted.store.has('backupMasterMigration'), false);
@@ -436,7 +443,7 @@ test('本地主密码轮换: backupMasterPending 写失败安全中止，journal
     assert.ok(fake.store.get('backupMasterPending'));
     assert.ok(fake.store.get('backupMasterMigration'));
     cleanup.restore();
-    const recovered = await fake.send({ type: 'backup:session' });
+    const recovered = await fake.send({ type: 'configBackup:session' });
     assert.equal(recovered.ok, true, recovered.error);
     assert.equal(recovered.key, rawBackupKey);
     assert.equal(fake.store.has('backupMasterPending'), false);
@@ -459,7 +466,7 @@ async function makeGroupSyncFixture(environment) {
   // unique paths across environments so late requests cannot seed the next test.
   const fixtureId = ++nextGroupFixtureId;
   const fake = await makeEncryptedUnlockedVault();
-  const session = await fake.send({ type: 'backup:session' });
+  const session = await fake.send({ type: 'configBackup:session' });
   assert.equal(session.ok, true, session.error);
   const source = {
     id: 'main', name: 'main', type: 'webdav', sharedSync: true, syncMember: true,
@@ -485,6 +492,8 @@ test('多源恢复日志清理：删除失败保留可重试状态，删除响�
   ]) {
     let { fake } = await makeGroupSyncFixture(environment);
     const selected = V.upsert(V.empty(), { url: 'https://replacement.example', username: 'replacement', password: 'pw' }).vault;
+    const snapshotId = 'replacement-' + scenario.type;
+    await installHistorySnapshot(fake, selected, snapshotId);
     let fault;
     if (scenario.type === 'before' || scenario.type === 'after') {
       fault = faultStorage(fake, {
@@ -500,7 +509,7 @@ test('多源恢复日志清理：删除失败保留可重试状态，删除响�
       });
     }
     try {
-      const restored = await fake.send({ type: 'vault:restoreBackup', text: V.serialize(selected) });
+      const restored = await fake.send({ type: 'vault:restoreHistory', id: snapshotId });
       assert.equal(restored.ok, true, scenario.name + ': ' + restored.error);
       if (scenario.type === 'uncertain') assert.equal(fault.committed, true);
       else assert.equal(fault.hits, 1);
@@ -657,11 +666,12 @@ test('多源恢复 journal: 缓存与日志已提交但回读不确定时不写�
   const { fake, server } = await makeGroupSyncFixture(environment);
   const baselineWrites = server.calls.filter(call => call.method === 'PUT').length;
   const selected = V.upsert(V.empty(), { url: 'https://replacement.example', username: 'replacement', password: 'replacement-password' }).vault;
+  await installHistorySnapshot(fake, selected, 'uncertain-restore');
   const fault = faultCommittedWriteWithUnreadableVerification(fake, {
     matches: items => hasKeyArg(items, 'syncGroupRestore'),
     verifyMatches: keys => hasKeyArg(keys, 'syncGroupRestore') || hasKeyArg(keys, 'vaultCache'),
   });
-  const failed = await fake.send({ type: 'vault:restoreBackup', text: V.serialize(selected) });
+  const failed = await fake.send({ type: 'vault:restoreHistory', id: 'uncertain-restore' });
   assert.equal(failed.ok, false);
   assert.ok(fault.committed);
   assert.ok(fake.store.get('syncGroupRestore'));

@@ -28,6 +28,7 @@
       "src/shared/vault.js",
       "src/shared/webdav.js",
       "src/shared/crypto.js",
+      "src/shared/config-backup.js",
       "src/shared/backup-providers.js",
       "src/shared/main-sync.js",
       "src/shared/multi-sync.js",

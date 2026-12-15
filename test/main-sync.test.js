@@ -350,7 +350,7 @@ test('远端使用同一密码重新派生密钥时，同步失败不锁定本�
   assert.equal((await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://site.example', username: 'alice', password: 'secret' } })).ok, true);
   assert.equal((await fake.send({ type: 'vault:sync' })).ok, true);
   assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'same-password' })).ok, true);
-  const session = await fake.send({ type: 'backup:session' }); assert.equal(session.ok, true, session.error);
+  const session = await fake.send({ type: 'configBackup:session' }); assert.equal(session.ok, true, session.error);
   await fake.send({ type: 'vault:sync' });
   const plain = (await fake.send({ type: 'vault:export' })).text;
   const kdf = C.createKdf(10000), key = await C.deriveKey('same-password', kdf);
@@ -373,7 +373,7 @@ test('远端使用同一密码重新派生密钥时，同步失败不锁定本�
   await waitFor(async () => (await fake.send({ type: 'vault:sync' })).ok, { timeout: 6000 });
   list = await fake.send({ type: 'vault:list' });
   assert.equal(list.locked, false); assert.equal(list.vault.entries[0].username, 'alice');
-  const next = await fake.send({ type: 'backup:session' }); assert.equal(next.ok, true, next.error); assert.equal(next.key, session.key);
+  const next = await fake.send({ type: 'configBackup:session' }); assert.equal(next.ok, true, next.error); assert.equal(next.key, session.key);
 });
 
 test('远端不同密码时同步不锁本地或覆盖文件，重新解锁不会假报成功', async t => {
