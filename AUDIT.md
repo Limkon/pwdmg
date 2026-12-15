@@ -133,7 +133,7 @@
 - **中：账号变化时读取自动备份开关失败可能丢掉唯一触发机会。** 无法确认时延迟检查并重试；过期闹钟在启动备份上下文前重新核对开关，关闭后不初始化或上传。
 
 - **高：密码库在其他页面或闲置时锁定，已打开的弹窗/设置页可能继续显示或复制旧密码。** 后台密钥清除后立即通知扩展页面和内容脚本，页面清空已显示和编辑中的敏感内容，并作废较早的加载响应；通知和浏览器事件行为仍需真实浏览器验证。
-- **中：发布工具仍可递增用户要求固定的版本，也允许跳过测试打 tag。** 强制 `1.9.0`，检查 lockfile 的顶层及根包版本；拒绝递增、跳过测试打 tag、混用 pack-only/tag，以及版本文件有未提交改动时打 tag。现有 tag 不覆盖。
+- **中：发布工具仍可递增用户要求固定的版本，也允许跳过测试打 tag。** 现固定 `1.10.0`，检查 lockfile 的顶层及根包版本；拒绝递增、跳过测试打 tag、混用 pack-only/tag，以及版本文件有未提交改动时打 tag。现有 tag 不覆盖。
 
 - **高：账号的 host 与 origin/URL 指向不同站点时，单看 host 可能向错误站点提供密码。** 填充匹配要求所有有效来源字段都与页面主机匹配，非 HTTP(S) 或不可解析的来源字段不自动填充；异常记录仍保留，可手动核对修正。
 - **中：损坏的账号字段可能被强制转为字符串或截断后当作有效数据。** 外部密码库严格解析拒绝无效字段类型、使用次数及最近使用时间，避免静默改写凭据。
@@ -207,7 +207,7 @@
   2. `src/shared/backup-providers.js` 与 `src/shared/webdav.js` 的无流式读取现 fail closed，拒绝完整 `arrayBuffer()` 回退；剩余问题是 Chrome/Firefox 及各 provider 是否在实际响应中提供支持的流，需在真实浏览器/服务环境验证，不得把不支持流式读取的响应退回到不受限分配。
 - **内容脚本扫描待办已完成：**`src/content/content.js` 对 light DOM 与 open shadow roots 共用 256 节点/6ms 协作式分片预算，并加入大型页面末尾 shadow root 与 CSS-only 掩码变化测试；完整 `test/content.test.js` 已通过。预算限制单片耗时，不限制超大页面的累计节点数或扫描总时长。
 - **PR 状态（合并前复核，2026-12-13）：**本轮复用现有 [PR #25](https://github.com/Limkon/pwdmg/pull/25)，head 为 `arena/4b2c73f2-pwdmg`，目标为 `main`；合并前 GitHub 报告 `OPEN`、`MERGEABLE`、`CLEAN`，未报告 checks。用户要求随后合并；未另建 PR。
-- **正式发布状态：未就绪，且未发布。** 合并 PR 只整合源码，不会自动创建 Release。`v1.9.0` tag 不得重用；新版本号须由用户决定。当前版本检查/发布脚本把版本固定为 `1.9.0`，因此针对新版本的 `npm run release -- <版本> --tag` 目前会被版本保护拒绝；获批版本后还需先有意更新版本保护及 `package.json`、lockfile、两个 manifest 的版本，再验证、打新 tag 并推送该 tag，届时 GitHub Actions 才会运行 Release job。不要在此之前打 tag、创建 Release 或上架商店。
+- **正式发布流程与边界：**`v1.9.0` tag/Release 已存在，不能重用。维护者已批准 `v1.10.0`；本版本更新须先经 PR 合并到 `main`，再从合并后的干净提交运行 `npm run release -- 1.10.0 --tag` 并推送 tag，GitHub Actions 才会创建 Release。商店上架仍是独立步骤，不在本次操作范围内。
 - **剩余外部验证：**用户报告 Chromium 扩展 E2E 16/16、协议 mock 29/29 已通过（本 sandbox 未独立复跑）；Firefox E2E 按用户决定后续验证。真实 WebDAV/S3/R2/Telegram 服务兼容性、GitHub Actions 手动运行/失败重跑及真实 tag Release 流程仍未验证；请按本文“七类外部限制及用户验证步骤”使用隔离测试配置文件、虚构凭据和一次性存储验证。不要在生产密码库上做故障注入，也不要共享真实凭据。
 
 - **远端条件写入准备期间本地提交变为不确定：**调用端在进入轮换协议前检查了缓存提交状态，但 WebDAV/S3/R2 提供程序还会执行条件能力探测、加锁、读槽和签名等异步准备；本地写入可能在预检查之后、实际槽 PUT 之前变成无法确认。现在将同步写入前置检查传入提供程序，并紧邻实际 fetch 再验证本地提交/缓存状态；条件写入和明确授权的无条件回退均覆盖，检查失败会停止数据槽写入并清理本次锁。新回归暂停槽扫描、模拟本地写入及读回均失败，确认轮换槽没有 PUT。尚无法撤回检查之后已经发出的网络请求，真实服务条件语义仍待验证。
@@ -220,4 +220,4 @@
 - **页面与备份 UI 异步状态复核：**继续检查 `options.js`、`popup.js` 和 `backup.js` 的锁定、重复点击、过期响应和跨页面状态。远端备份读取已有 open-epoch 防护；本地文件恢复新增主密码状态 epoch，在解密等待期间锁定会取消预览/恢复。`options.js` 与 popup 现在在 `vaultCache`/设置跨页面变化时重读后台状态，旧加载被 epoch 丢弃；锁定时先清除已显示密码、密码编辑框和剪贴板回退 textarea 内容。搜索限制 200 字符，列表限制为设置页 1000 条、popup 200 条。定向测试发现同一共享 UI 锁会阻止用户紧接着执行下一步，以及通用去重会吞掉快速行为设置开关；改为按操作键去重，并让行为设置请求保持串行落盘、最新响应胜出。新增 jsdom 回归覆盖文件解密期间锁定、弹窗/设置页锁定清理，以及跨页面 vaultCache 刷新。
 - **此前工作区验证记录（2026-12-13；本轮修复前）：**`npm run verify` 检查 46 个 JS、3 个 JSON，478/478 测试通过；Chrome/Firefox 构建各 24 个文件（157.4 KB / 157.5 KB）。`npm audit` 为 0 个已知漏洞，`npm run version:check` 确认 `v1.9.0`。这只是历史基线，已由下方修复后的完整验证取代。
 - **本轮安全发现整改与复核的历史记录（2026-12-13）：**按窄范围核对 `background.js` 的缓存提交/回滚、多源恢复 journal/checkpoint、同步失败处理和闹钟重试，并审阅内容脚本表单推断、open shadow DOM、可信事件、填充重试、SPA 导航及 MutationObserver。修复 WebDAV 主同步/备份/设置保存的明文传输边界，并增加实际请求入口校验；修复 `.github/workflows/release.yml` 的 Action SHA、job 权限和 checkout 凭据设置。对应源码、行号和测试名见“已修复的问题”。该阶段未运行 GitHub Actions、完整真实浏览器集成或真实云服务，也未提交、推送、打 tag、创建 Release 或商店上架；后续工作区验证和现有 PR 状态见本节最新记录。
-- **本轮最终验证（2026-12-13，当前工作区）：**`npm ci` 安装 28 个依赖包后，`npm run verify` 静态检查通过（47 个 JS、3 个 JSON），510/510 测试通过、0 跳过；Chrome/Firefox 构建成功，各 24 个文件（164.8 KB / 164.9 KB）。全量验证前的初次运行因干净 checkout 未安装 `jsdom`，出现 7 个 `MODULE_NOT_FOUND`、70 个测试跳过；安装锁定依赖后完整重跑通过。`npm audit --audit-level=low` 报告 0 个漏洞；`npm run version:check` 确认 `v1.9.0`；`git diff --check` 通过。用户另报告 Chromium 扩展 E2E 16/16、协议 mock 29/29（未在此 sandbox 独立重跑）；Firefox 后续验证。真实 WebDAV/S3/R2/Telegram 服务与 GitHub Actions 仍未验证。
+- **本轮最终验证（2026-12-13，当前工作区）：**`npm ci` 安装 28 个依赖包后，`npm run verify` 静态检查通过（47 个 JS、3 个 JSON），510/510 测试通过、0 跳过；Chrome/Firefox 构建成功，各 24 个文件（164.8 KB / 164.9 KB）。全量验证前的初次运行因干净 checkout 未安装 `jsdom`，出现 7 个 `MODULE_NOT_FOUND`、70 个测试跳过；安装锁定依赖后完整重跑通过。`npm audit --audit-level=low` 报告 0 个漏洞；`npm run version:check` 确认 `v1.10.0`；`git diff --check` 通过。用户另报告 Chromium 扩展 E2E 16/16、协议 mock 29/29（未在此 sandbox 独立重跑）；Firefox 后续验证。真实 WebDAV/S3/R2/Telegram 服务与 GitHub Actions 仍未验证。
