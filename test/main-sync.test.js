@@ -206,6 +206,7 @@ for (const stage of ['put', 'readback']) {
     const paths = P.rotationUrls(source);
     const fake = loadBackground();
     await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://site.example', username: 'alice', password: 'secret' } });
+    await new Promise(resolve => setTimeout(resolve, 25));
     fake.store.set('settings', { webdavUrl: url, webdavRotationConsent: url, authType: 'none', createDirs: false });
     let slotWritten = false, injected = false;
     global.fetch = async (target, options) => {
@@ -244,6 +245,7 @@ test('回读响应体超时也标明阶段，未确认同步', async () => {
   const source = { name: 'main', type: 'webdav', mainSync: true, url };
   const paths = P.rotationUrls(source), fake = loadBackground();
   await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://site.example', username: 'alice', password: 'secret' } });
+  await new Promise(resolve => setTimeout(resolve, 25));
   fake.store.set('settings', { webdavUrl: url, webdavRotationConsent: url, authType: 'none', createDirs: false });
   let written = false, injected = false;
   global.fetch = async (target, options) => {

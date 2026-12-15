@@ -110,7 +110,6 @@
     const readLimit = Number.isSafeInteger(maxBytes) && maxBytes > 0 ? maxBytes : limit;
     const description = label || '备份文件';
     function tooLarge() { const err = new Error(description + '过大'); err.code = 'too-large'; return err; }
-    function unsafeLength() { const err = new Error(description + '缺少可信的 Content-Length，无法安全限制响应大小'); err.code = 'unsafe-size'; return err; }
     async function cancelBody() {
       try {
         if (response.body && typeof response.body.cancel === 'function') await response.body.cancel();
@@ -126,18 +125,13 @@
       throw tooLarge();
     }
     if (!response.body || typeof response.body.getReader !== 'function') {
-      // arrayBuffer() has no incremental cancellation or byte limit. Only use
-      // this compatibility path when the server declares a bounded size; still
-      // validate the actual byte length before decoding or changing caller state.
-      if (declaredLength === null) {
-        await cancelBody();
-        throw unsafeLength();
-      }
-      if (typeof response.arrayBuffer !== 'function') throw new Error('无法安全读取备份字节');
-      const bytes = await response.arrayBuffer();
-      if (bytes.byteLength > readLimit) throw tooLarge();
-      try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
-      catch (_) { const err = new Error(description + '不是有效 UTF-8'); err.code = 'invalid-utf8'; throw err; }
+      // arrayBuffer() allocates the complete body before a size check. A
+      // Content-Length header is only a hint and can be absent or incorrect,
+      // so no-stream responses fail closed instead of risking unbounded memory.
+      await cancelBody();
+      const err = new Error(description + '无法安全限制响应大小：当前环境不支持流式读取');
+      err.code = 'unsafe-size';
+      throw err;
     }
     const reader = response.body.getReader(), chunks = [];
     let size = 0;

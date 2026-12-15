@@ -358,7 +358,10 @@
   }
 
   async function readTextLimited(res, limit, timeoutMs) {
-    if (Number(res.headers.get('content-length')) > limit) throw new WebDavError('远端响应过大', { code: 'size' });
+    if (Number(res.headers.get('content-length')) > limit) {
+      try { if (res.body && typeof res.body.cancel === 'function') await res.body.cancel(); } catch (_) { /* body may be locked or unavailable */ }
+      throw new WebDavError('远端响应过大', { code: 'size' });
+    }
     let reader = null;
     let timer;
     const timeout = new Promise((_, reject) => {
@@ -369,11 +372,11 @@
     });
     const read = async () => {
       if (!res.body || typeof res.body.getReader !== 'function') {
-        if (typeof res.arrayBuffer !== 'function') throw new WebDavError('无法安全读取远端字节', { code: 'read' });
-        const bytes = await res.arrayBuffer();
-        if (bytes.byteLength > limit) throw new WebDavError('远端响应过大', { code: 'size' });
-        try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
-        catch (_) { throw new WebDavError('远端文件不是有效 UTF-8', { code: 'invalid-utf8' }); }
+        // A non-streaming read allocates the complete response before checking
+        // its size. Content-Length can be missing or incorrect, so fail closed
+        // rather than relying on a post-allocation byte-count check.
+        try { if (res.body && typeof res.body.cancel === 'function') await res.body.cancel(); } catch (_) { /* body may be unavailable */ }
+        throw new WebDavError('无法安全限制远端响应大小：当前环境不支持流式读取', { code: 'unsafe-size' });
       }
       reader = res.body.getReader();
       const chunks = [];

@@ -164,12 +164,13 @@
     validator.call(g.PwdmgWebdav, String(changes.webdavUrl).trim());
   }
 
-  function saveSettings(patch, additionalData) {
+  function saveSettings(patch, additionalData, options) {
     const run = settingsQueue.then(async () => {
       const current = await getSettings();
       const changes = typeof patch === 'function' ? await patch(current) : patch;
-      validateWebdavSettingsChange(changes);
+      if (!(options && options.restorePreviouslyStoredValue === true)) validateWebdavSettingsChange(changes);
       const next = normalizeSettings(Object.assign({}, current, changes || {}));
+      if (options && typeof options.beforeCommit === 'function') await options.beforeCommit({ current, changes: changes || {}, next });
       if (api) await setLocalVerified(Object.assign({}, additionalData || {}, { [SETTINGS_KEY]: next }), '设置');
       return next;
     });
@@ -178,6 +179,13 @@
       () => undefined
     );
     return run;
+  }
+
+  // A recovery journal may need to restore a previously persisted legacy URL
+  // that the current write policy would reject. Keep restoration serialized
+  // and normalized, but do not validate the old value as a new user edit.
+  function restoreSettings(patch, additionalData) {
+    return saveSettings(patch, additionalData, { restorePreviouslyStoredValue: true });
   }
 
   /* ---------------------------------------------------------------- *
@@ -507,6 +515,7 @@
     normalizeSettings,
     getSettings,
     saveSettings,
+    restoreSettings,
     emptyVault,
     readCacheRecord,
     writeCacheRecord,

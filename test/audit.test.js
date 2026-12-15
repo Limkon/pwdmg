@@ -255,6 +255,9 @@ test('同步写入中断前保存远端快照，旧文件不被截断', async t 
   const remote = Vault.serialize({ version: 1, entries: [{ id: 'remote-1', host: 'remote.example', url: 'https://remote.example', username: 'remote', password: 'old-secret' }], tombstones: {} });
   server.seed('/vault.json', remote);
   await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://local.example', username: 'local', password: 'local-secret' } });
+  // Let the mutation's fire-and-forget sync observe the initial unconfigured
+  // state before this test installs its WebDAV settings.
+  await new Promise(resolve => setTimeout(resolve, 25));
   fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', webdavRotationConsent: server.baseUrl + '/vault.json', authType: 'none', createDirs: false });
   const oldFetch = global.fetch;
   global.fetch = async (url, init) => {
@@ -295,6 +298,7 @@ test('WebDAV 返回成功但历史槽内容被截断时，不报告同步成功'
   const server = await startWebDavServer(); t.after(() => server.close());
   const fake = loadBackground();
   await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://local.example', username: 'local', password: 'local-secret' } });
+  await new Promise(resolve => setTimeout(resolve, 25));
   fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', webdavRotationConsent: server.baseUrl + '/vault.json', authType: 'none', createDirs: false });
   const old = Vault.serialize({ entries: [{ id: 'r', host: 'remote.example', url: 'https://remote.example', username: 'remote', password: 'old-secret' }], tombstones: {} });
   server.seed('/vault.json', old);
@@ -1047,14 +1051,18 @@ test('缺少或不可信的框架地址不能被视为扩展页面执行特权�
   assert.equal(trustedWithoutUrl.ok, true); assert.match(trustedWithoutUrl.text, /secret/);
 });
 
-test('WebDAV 流读取及无流回退均拒绝无效 UTF-8，避免静默更改凭据', async () => {
+test('WebDAV 流读取拒绝无效 UTF-8；无流回退不分配不受限的 arrayBuffer', async () => {
   const original = global.fetch;
   const bytes = Uint8Array.from([123, 34, 112, 34, 58, 34, 0xff, 34, 125]);
   try {
     global.fetch = async () => new Response(bytes);
     await assert.rejects(Webdav.createClient({ url: 'https://example.com/vault.json' }).read(), /有效 UTF-8/);
-    global.fetch = async () => ({ ok: true, status: 200, body: null, headers: new Headers(), arrayBuffer: async () => bytes.buffer });
-    await assert.rejects(Webdav.createClient({ url: 'https://example.com/vault.json' }).read(), /有效 UTF-8/);
+    let arrayBufferCalls = 0;
+    for (const headers of [new Headers(), new Headers({ 'content-length': '2' })]) {
+      global.fetch = async () => ({ ok: true, status: 200, body: null, headers, arrayBuffer: async () => { arrayBufferCalls++; return bytes.buffer; } });
+      await assert.rejects(Webdav.createClient({ url: 'https://example.com/vault.json' }).read(), error => error.code === 'unsafe-size');
+    }
+    assert.equal(arrayBufferCalls, 0, '缺失或不可信 Content-Length 不得放行完整响应分配');
   } finally { global.fetch = original; }
 });
 
@@ -1232,6 +1240,7 @@ test('远端拉取的本地提交失败会回滚替换并保留已确认缓存',
   const server = await startWebDavServer(); t.after(() => server.close());
   const fake = loadBackground();
   await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://local.example', username: 'alice', password: 'local-secret' } });
+  await new Promise(resolve => setTimeout(resolve, 25));
   fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', authType: 'none' });
   server.seed('/vault.json', Vault.serialize(Vault.upsert(Vault.empty(), { url: 'https://remote.example', username: 'remote', password: 'remote-secret' }).vault));
   const durableBefore = JSON.parse(JSON.stringify(fake.store.get('vaultCache')));
@@ -1327,6 +1336,7 @@ test('实际同步槽 PUT 前再次检查不确定的本地提交', async t => {
   const server = await startWebDavServer(); t.after(() => server.close());
   const fake = loadBackground();
   await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://sync-race.example', username: 'alice', password: 'confirmed-secret' } });
+  await new Promise(resolve => setTimeout(resolve, 25));
   fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', webdavRotationConsent: server.baseUrl + '/vault.json', authType: 'none' });
   const originalFetch = global.fetch;
   let slotReads = 0, paused = false, releasePause;
@@ -1518,6 +1528,10 @@ test('WebDAV 设置保存只允许 HTTPS 或指定 loopback HTTP', async () => {
   await store.saveSettings({ webdavUrl: 'https://dav.example/vault.json' });
   await store.saveSettings({ webdavUrl: 'http://127.0.0.1:8080/vault.json' });
   assert.equal(fake.store.get('settings').webdavUrl, 'http://127.0.0.1:8080/vault.json');
+  await store.restoreSettings({ webdavUrl: 'http://legacy.example/vault.json' });
+  assert.equal(fake.store.get('settings').webdavUrl, 'http://legacy.example/vault.json', 'transaction recovery may restore a previously stored legacy value');
+  await assert.rejects(store.saveSettings({ webdavUrl: 'http://attacker.example/vault.json' }), /HTTPS/);
+  assert.equal(fake.store.get('settings').webdavUrl, 'http://legacy.example/vault.json', 'normal settings writes still reject remote HTTP');
 });
 
 test('后台保存存储源时拒绝远端 HTTP WebDAV，只保留显式本机开发例外', async () => {

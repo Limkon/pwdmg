@@ -10,6 +10,7 @@ const M = require('../src/shared/main-sync');
 
 const MASTER = 'master-password';
 const NEXT_MASTER = 'next-master-password';
+let nextGroupFixtureId = 0;
 
 function hasKeyArg(arg, key) {
   const keys = typeof arg === 'string' ? [arg] : Array.isArray(arg) ? arg : Object.keys(arg || {});
@@ -238,6 +239,62 @@ test('本地改密: storage.session 与 vaultCache 提交失败会回滚旧密�
   }
 });
 
+test('备份密钥初始化: journal、数据提交和清理的写前失败/提交后响应丢失均可恢复', async () => {
+  const writePayload = items => hasKeyArg(items, 'backupMasterWrap') && hasKeyArg(items, 'encryptedBackupSources');
+  const scenarios = [
+    { name: 'journal write rejected', method: 'set', matches: items => hasKeyArg(items, 'backupMasterMigration'), after: false, success: false },
+    { name: 'journal response lost after commit', method: 'set', matches: items => hasKeyArg(items, 'backupMasterMigration'), after: true, success: true },
+    { name: 'payload write rejected with journal retained', method: 'set', matches: writePayload, after: false, success: false },
+    { name: 'payload response lost after commit', method: 'set', matches: writePayload, after: true, success: true },
+    { name: 'journal cleanup rejected', method: 'remove', matches: keys => hasKeyArg(keys, 'backupMasterMigration'), after: false, success: false },
+    { name: 'journal cleanup response lost after commit', method: 'remove', matches: keys => hasKeyArg(keys, 'backupMasterMigration'), after: true, success: true },
+  ];
+  for (const scenario of scenarios) {
+    const fake = await makeEncryptedUnlockedVault();
+    const fault = faultStorage(fake, {
+      area: 'local', method: scenario.method, matches: scenario.matches,
+      after: scenario.after, message: scenario.name,
+    });
+    try {
+      let result = await fake.send({ type: 'backup:session' });
+      assert.equal(result.ok, scenario.success, scenario.name + ': ' + result.error);
+      assert.equal(fault.hits, 1, scenario.name + ' must hit the intended commit boundary');
+      if (!result.ok) {
+        if (scenario.name === 'journal write rejected') assert.equal(fake.store.has('backupMasterMigration'), false);
+        else assert.ok(fake.store.get('backupMasterMigration'), scenario.name + ' must preserve the recovery journal');
+        fault.restore();
+        result = await fake.send({ type: 'backup:session' });
+        assert.equal(result.ok, true, scenario.name + ' retry: ' + result.error);
+      }
+      assert.ok(result.key);
+      assert.ok(fake.store.get('encryptedBackupSources'));
+      assert.ok(fake.store.get('backupMasterWrap'));
+      assert.equal(fake.store.has('backupMasterMigration'), false);
+      assert.equal((await fake.send({ type: 'backup:session' })).key, result.key);
+    } finally { fault.restore(); }
+  }
+});
+
+test('备份初始化 payload 已提交但回读不确定时暂停当前 worker，重启按 journal 恢复', async () => {
+  const fake = await makeEncryptedUnlockedVault();
+  const fault = faultCommittedWriteWithUnreadableVerification(fake, {
+    matches: items => hasKeyArg(items, 'backupMasterWrap') && hasKeyArg(items, 'encryptedBackupSources'),
+    verifyMatches: keys => hasKeyArg(keys, 'backupMasterWrap') && hasKeyArg(keys, 'encryptedBackupSources'),
+    message: 'initialization response lost and read failed',
+  });
+  const failed = await fake.send({ type: 'backup:session' });
+  assert.equal(failed.ok, false);
+  assert.ok(fault.committed);
+  assert.ok(fake.store.get('backupMasterMigration'));
+  assert.equal((await fake.send({ type: 'backup:session' })).ok, false, 'unconfirmed initialization blocks the live worker');
+  fault.restore();
+  const restarted = restartWorker(fake);
+  const recovered = await restarted.send({ type: 'backup:session' });
+  assert.equal(recovered.ok, true, recovered.error);
+  assert.equal(restarted.store.has('backupMasterMigration'), false);
+  assert.ok(restarted.store.get('backupMasterWrap'));
+});
+
 async function makeLegacyBackupMigrationFixture() {
   const fake = await makeEncryptedUnlockedVault();
   const legacyKdf = C.createKdf(10000);
@@ -366,6 +423,25 @@ test('本地主密码轮换: backupMasterPending 写失败安全中止，journal
     assert.equal((await restarted.send({ type: 'vault:unlock', password: MASTER })).ok, false);
     assert.equal((await restarted.send({ type: 'vault:unlock', password: NEXT_MASTER })).ok, true);
   }
+
+  {
+    const { fake, rawBackupKey } = await makeBackupReadyVault();
+    const cleanup = faultStorage(fake, {
+      area: 'local', method: 'remove', matches: keys => hasKeyArg(keys, 'backupMasterPending'),
+      after: false, message: 'pending wrap cleanup rejected',
+    });
+    const changed = await fake.send({ type: 'vault:changeMasterPassword', oldPassword: MASTER, newPassword: NEXT_MASTER });
+    assert.equal(changed.ok, true, changed.error);
+    assert.equal(cleanup.hits, 1);
+    assert.ok(fake.store.get('backupMasterPending'));
+    assert.ok(fake.store.get('backupMasterMigration'));
+    cleanup.restore();
+    const recovered = await fake.send({ type: 'backup:session' });
+    assert.equal(recovered.ok, true, recovered.error);
+    assert.equal(recovered.key, rawBackupKey);
+    assert.equal(fake.store.has('backupMasterPending'), false);
+    assert.equal(fake.store.has('backupMasterMigration'), false);
+  }
 });
 
 async function makeGroupSyncEnvironment(t) {
@@ -374,12 +450,14 @@ async function makeGroupSyncEnvironment(t) {
   const oldFetch = global.fetch;
   global.fetch = (url, options) => oldFetch(server.baseUrl + new URL(url).pathname + new URL(url).search, options);
   t.after(() => { global.fetch = oldFetch; });
-  return { server, nextId: 0 };
+  return { server };
 }
 
 async function makeGroupSyncFixture(environment) {
   const { server } = environment;
-  const fixtureId = ++environment.nextId;
+  // Background requestSync runs asynchronously after some test actions; use
+  // unique paths across environments so late requests cannot seed the next test.
+  const fixtureId = ++nextGroupFixtureId;
   const fake = await makeEncryptedUnlockedVault();
   const session = await fake.send({ type: 'backup:session' });
   assert.equal(session.ok, true, session.error);
@@ -394,9 +472,63 @@ async function makeGroupSyncFixture(environment) {
     authType: 'none', createDirs: true,
   });
   const initial = await fake.send({ type: 'vault:sync' });
-  assert.equal(initial.ok, true, initial.error);
+  assert.equal(initial.ok, true, source.url + ': ' + initial.error);
   return { fake, server, source };
 }
+
+test('多源恢复日志清理：删除失败保留可重试状态，删除响应丢失或回读不确定可从持久状态恢复', async t => {
+  const environment = await makeGroupSyncEnvironment(t);
+  for (const scenario of [
+    { name: 'remove rejected before commit', type: 'before' },
+    { name: 'remove response lost after commit', type: 'after' },
+    { name: 'remove committed but verification read fails', type: 'uncertain' },
+  ]) {
+    let { fake } = await makeGroupSyncFixture(environment);
+    const selected = V.upsert(V.empty(), { url: 'https://replacement.example', username: 'replacement', password: 'pw' }).vault;
+    let fault;
+    if (scenario.type === 'before' || scenario.type === 'after') {
+      fault = faultStorage(fake, {
+        area: 'local', method: 'remove', matches: keys => hasKeyArg(keys, 'syncGroupRestore'),
+        after: scenario.type === 'after', message: scenario.name,
+      });
+    } else {
+      fault = faultCommittedWriteWithUnreadableVerification(fake, {
+        area: 'local', method: 'remove',
+        matches: keys => hasKeyArg(keys, 'syncGroupRestore'),
+        verifyMatches: keys => hasKeyArg(keys, 'syncGroupRestore'),
+        message: scenario.name,
+      });
+    }
+    try {
+      const restored = await fake.send({ type: 'vault:restoreBackup', text: V.serialize(selected) });
+      assert.equal(restored.ok, true, scenario.name + ': ' + restored.error);
+      if (scenario.type === 'uncertain') assert.equal(fault.committed, true);
+      else assert.equal(fault.hits, 1);
+      if (scenario.type === 'before') {
+        assert.equal(restored.sync.pending, true);
+        assert.ok(fake.store.get('syncGroupRestore'), 'failed cleanup must retain the recovery journal');
+        fault.restore();
+        const retried = await fake.send({ type: 'vault:sync' });
+        assert.equal(retried.ok, true, retried.error);
+        assert.equal(retried.pending, false);
+        assert.equal(fake.store.has('syncGroupRestore'), false);
+      } else if (scenario.type === 'after') {
+        assert.equal(restored.sync.pending, false);
+        assert.equal(fake.store.has('syncGroupRestore'), false, 'exact read-back confirms committed cleanup');
+      } else {
+        assert.equal(restored.sync.pending, true, 'unreadable cleanup result is not reported complete');
+        assert.equal(fault.committed, true);
+        assert.equal(fake.store.has('syncGroupRestore'), false);
+        fault.restore();
+        fake = restartWorker(fake);
+        await fake.send({ type: 'vault:list' });
+        const resumed = await fake.send({ type: 'vault:sync' });
+        assert.equal(resumed.ok, true, resumed.error);
+        assert.deepEqual((await fake.send({ type: 'vault:list' })).vault.entries.map(entry => entry.username), ['replacement']);
+      }
+    } finally { fault.restore(); }
+  }
+});
 
 async function addRemoteGroupEntry(fake, source, username) {
   const key = await C.importKey(fake.session.get('vaultKey'));
@@ -472,6 +604,54 @@ test('多源改密 journal: 写前失败可重试，提交后响应丢失回读�
   }
 });
 
+test('多源改密日志清理：删除前失败保留日志，提交后响应丢失或读回不确定可恢复', async t => {
+  const environment = await makeGroupSyncEnvironment(t);
+  for (const scenario of [
+    { name: 'cleanup rejected before commit', type: 'before' },
+    { name: 'cleanup response lost after commit', type: 'after' },
+    { name: 'cleanup committed but verification read fails', type: 'uncertain' },
+  ]) {
+    let { fake } = await makeGroupSyncFixture(environment);
+    let fault;
+    if (scenario.type === 'before' || scenario.type === 'after') {
+      fault = faultStorage(fake, {
+        area: 'local', method: 'remove', matches: keys => hasKeyArg(keys, 'syncGroupRekey'),
+        after: scenario.type === 'after', message: scenario.name,
+      });
+    } else {
+      fault = faultCommittedWriteWithUnreadableVerification(fake, {
+        area: 'local', method: 'remove',
+        matches: keys => hasKeyArg(keys, 'syncGroupRekey'),
+        verifyMatches: keys => hasKeyArg(keys, 'syncGroupRekey'),
+        message: scenario.name,
+      });
+    }
+    try {
+      const changed = await fake.send({ type: 'vault:changeMasterPassword', oldPassword: MASTER, newPassword: NEXT_MASTER });
+      assert.equal(changed.ok, scenario.type === 'after', scenario.name + ': ' + changed.error);
+      if (scenario.type === 'uncertain') assert.equal(fault.committed, true);
+      else assert.equal(fault.hits, 1);
+      if (scenario.type === 'before') {
+        assert.equal(changed.pending, true);
+        assert.ok(fake.store.get('syncGroupRekey'), 'journal remains until cleanup is confirmed');
+        fault.restore();
+        const resumed = await fake.send({ type: 'vault:sync' });
+        assert.equal(resumed.ok, true, resumed.error);
+        assert.equal(resumed.rekeyCompleted, true);
+        assert.equal(fake.store.has('syncGroupRekey'), false);
+      } else {
+        assert.equal(fake.store.has('syncGroupRekey'), false);
+        fault.restore();
+        await fake.send({ type: 'vault:lock' });
+        fake = restartWorker(fake);
+        const unlocked = await fake.send({ type: 'vault:unlock', password: NEXT_MASTER });
+        assert.equal(unlocked.ok, true, scenario.name + ': ' + unlocked.error);
+        await assertVaultHas(fake, ['alice']);
+      }
+    } finally { fault.restore(); }
+  }
+});
+
 test('多源恢复 journal: 缓存与日志已提交但回读不确定时不写远端，重启按日志继续', async t => {
   const environment = await makeGroupSyncEnvironment(t);
   const { fake, server } = await makeGroupSyncFixture(environment);
@@ -495,6 +675,90 @@ test('多源恢复 journal: 缓存与日志已提交但回读不确定时不写�
   assert.equal(resumed.ok, true, resumed.error);
   assert.equal(restarted.store.has('syncGroupRestore'), false);
   await assertVaultHas(restarted, ['replacement']);
+});
+
+test('多源关闭加密：日志写前失败不触碰远端，会话密钥清理失败保留日志并可重试', async t => {
+  const environment = await makeGroupSyncEnvironment(t);
+  {
+    const { fake, server } = await makeGroupSyncFixture(environment);
+    const remoteWrites = server.calls.filter(call => call.method === 'PUT').length;
+    const fault = faultStorage(fake, {
+      area: 'local', method: 'set', matches: items => hasKeyArg(items, 'syncGroupDisable'),
+      after: false, message: 'disable journal rejected',
+    });
+    try {
+      const rejected = await fake.send({ type: 'vault:disableEncryption' });
+      assert.equal(rejected.ok, false);
+      assert.equal(fault.hits, 1);
+      assert.equal(fake.store.has('syncGroupDisable'), false);
+      assert.equal(fake.store.get('vaultCache').encrypted, true);
+      assert.equal(server.calls.filter(call => call.method === 'PUT').length, remoteWrites, 'no remote plaintext write begins before the disable journal commits');
+      fault.restore();
+      const completed = await fake.send({ type: 'vault:disableEncryption' });
+      assert.equal(completed.ok, true, completed.error);
+      assert.equal(completed.encrypted, false);
+      assert.equal(fake.store.get('syncGroupDisable'), null);
+    } finally { fault.restore(); }
+  }
+
+  {
+    const { fake, source, server } = await makeGroupSyncFixture(environment);
+    const fault = faultStorage(fake, {
+      area: 'session', method: 'remove', matches: keys => hasKeyArg(keys, 'vaultKey'),
+      after: false, message: 'session key cleanup rejected',
+    });
+    try {
+      const interrupted = await fake.send({ type: 'vault:disableEncryption' });
+      assert.equal(interrupted.ok, false);
+      assert.equal(interrupted.pending, true);
+      assert.ok(fake.store.get('syncGroupDisable'));
+      assert.equal(fake.store.get('vaultCache').encrypted, true);
+      const plainRemote = await M.create({...source, mainSync: true}, P, C, V).read();
+      assert.equal(plainRemote.encrypted, false, 'remote progress may be partial while the durable disable journal remains');
+      fault.restore();
+      const resumed = await fake.send({ type: 'vault:sync' });
+      assert.equal(resumed.ok, true, resumed.error);
+      assert.equal(resumed.disableCompleted, true);
+      assert.equal(fake.store.get('vaultCache').encrypted, false);
+      assert.equal(fake.store.get('syncGroupDisable'), null);
+      assert.equal(server.calls.some(call => call.method === 'PUT'), true);
+    } finally { fault.restore(); }
+  }
+
+  {
+    let { fake } = await makeGroupSyncFixture(environment);
+    const originalSet = fake.api.storage.local.set, originalGet = fake.api.storage.local.get;
+    let committed = false;
+    fake.api.storage.local.set = async items => {
+      if (!committed && Array.isArray(items.syncGroupPlainSources) && items.vaultCache && items.vaultCache.encrypted === false) {
+        await originalSet(items);
+        committed = true;
+        throw Error('disable commit response lost');
+      }
+      return originalSet(items);
+    };
+    fake.api.storage.local.get = async keys => {
+      if (committed && Array.isArray(keys) && keys.includes('syncGroupPlainSources')) throw Error('disable commit verification unavailable');
+      return originalGet(keys);
+    };
+    const uncertain = await fake.send({ type: 'vault:disableEncryption' });
+    assert.equal(uncertain.ok, false);
+    assert.equal(uncertain.pending, true);
+    assert.equal(committed, true);
+    assert.equal(fake.store.get('settings').encryptVault, false);
+    assert.equal(fake.store.get('vaultCache').encrypted, false);
+    assert.equal(fake.store.get('syncGroupDisable'), null);
+    assert.ok(Array.isArray(fake.store.get('syncGroupPlainSources')));
+    fake.api.storage.local.set = originalSet;
+    fake.api.storage.local.get = originalGet;
+    fake = restartWorker(fake);
+    const visible = await fake.send({ type: 'vault:list' });
+    assert.equal(visible.encrypted, false);
+    assert.deepEqual(visible.vault.entries.map(entry => entry.username), ['alice']);
+    const resumed = await fake.send({ type: 'vault:sync' });
+    assert.equal(resumed.ok, true, resumed.error);
+    assert.equal(resumed.pending, false);
+  }
 });
 
 test('多源 checkpoint: 缓慢 local.set 窗口中的并发本地编辑会被再次纳入提交并写入远端', async t => {

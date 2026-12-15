@@ -4,19 +4,20 @@
 
 ## 分支审计进展（持续更新）
 
-本记录按可核对的源码路径和场景记录，不以测试通过数量或代码行数换算为完成百分比。下表将仍有限制的工作归为 **7 个明确类别**；源码审阅、模拟测试、真实浏览器/服务验证分别记录，不互相替代。
+下表按 **8 个模块 × 3 项证据检查** 复核：①源码路径审阅；②对列明风险有针对性的自动化回归；③真实浏览器、服务或 CI 环境验证。**计分规则：**每项 `1` 表示在所列范围内有可复核证据，`0.5` 表示只有局部/模拟证据或覆盖不完整，`0` 表示未验证；每模块最高 3 分。分数只是证据成熟度索引，不是漏洞概率、代码覆盖率或“安全百分比”；未实测不能因测试数量多而加分。先前记录的 `16/24≈67%` 仅为初始粗略基线，本轮不将其当成最终完成度，也不把下表分值汇总成全项目完成率；各模块逐项展示范围与状态，便于复核。
 
-| 范围 | 本轮实际审阅的路径 / 测试证据 | 尚未完成的具体核查或环境验证 |
-|---|---|---|
-| `src/shared/store.js`、`src/background.js` 缓存与安全状态 | 新增 `test/storage-faults.test.js`：故障注入覆盖解锁的 local/session 读取、会话/记住密钥和缓存写入（写前失败、提交后响应丢失、回读不可用）、本地改密回滚、备份迁移/轮换 journal、多源改密/恢复 journal，以及 checkpoint 写失败和并发慢写；验证安全锁定、精确回读、重试或重启恢复 | 覆盖的是代表性提交边界而非每个 `storage.local/session.get/set/remove` 及每个安全状态转换；备份初始化/来源配置、所有备份 journal 清理分支、多源远端部分写入和关闭加密的所有提交组合仍需扩充矩阵。真实浏览器存储语义、service worker 在提交边界被终止后的恢复未验证；闹钟覆盖仍是模拟 |
-| `src/shared/vault.js`、CSV 与多设备时间语义 | 严格 ISO/日历时间、epoch 0、未来/最大时间戳、未来记录和墓碑、180 天墓碑边界、异常字段/重复 ID，以及 CSV 歧义和资源上限有测试源码 | 实际设备时钟偏差、长时间离线、墓碑跨保留期后的多设备收敛和真实大规模性能未在多台真实设备上验证；模拟用例不覆盖所有输入组合 |
-| `src/options/backup.js`、`src/shared/backup-providers.js` 备份 | 检查来源 ID/revision、开关串行化、锁定时取消读取/恢复、条件探测、历史槽、租约锁清理、响应丢失、大小/UTF-8 限制、写后回读；`test/backup.test.js` 有 WebDAV/S3/R2/Telegram 模拟案例 | 未连接真实 WebDAV/S3/R2/Telegram 服务验证其条件头、锁、超时、限流、权限和响应差异；无流回退的大小校验发生在完整 `arrayBuffer()` 读入后；租约过期仍受设备时钟偏差/暂停影响 |
-| `src/options/options.js`、`src/popup/popup.js` 多页面状态 | 检查锁定清理、旧响应 epoch、跨页面 `vaultCache` 刷新、快速开关和重复操作；`test/pages.test.js` 为 jsdom 模拟 | Chrome/Firefox 实际焦点、剪贴板、消息投递及多个页面关闭/重载顺序未做完整浏览器集成验证 |
-| `src/content/content.js` 表单与 DOM 事件 | 复核密码/用户名推断、站点选择器、open shadow DOM、可信事件、SPA 导航、锁定清理和异步刷新；扫描对 light DOM 与 open shadow roots 共用每片最多 256 节点/6ms 的协作式预算，完整 `test/content.test.js` 42/42 通过，覆盖大型页面末尾 shadow root 与 CSS-only `-webkit-text-security` 变化 | 真实站点事件/iframe 与浏览器差异未完整验证；closed shadow DOM 不可遍历；预算限制单片工作量，不限制页面累计节点数或总扫描时间。局部 Headless Chromium 冒烟仅覆盖可信点击、合成提交拒绝和锁定后拒绝填充，扩展 API 是模拟 |
-| manifests、`scripts/`、GitHub Actions 发布 | 检查权限/入口、固定版本、release/build/ZIP 校验、tag 与 Release 分离；`test/build.test.js` 覆盖版本、脏树、符号链接和 ZIP 内容/可复现性；新增 `test/audit.test.js` 的 workflow pin/权限静态防回退测试 | 工作流中 5 个第三方 Action 已按核验版本 pin 到完整 SHA；默认无权限，build 仅 `contents: read`，只有 tag 发布 job 有 `contents: write`，checkout 关闭凭据持久化。仍未实际运行 GitHub Actions、验证失败重跑和真实 Release 发布；具体用户步骤见“七类外部限制及用户验证步骤” |
-| 真实端到端 / 服务兼容性 | 已有 Node、jsdom、模拟 HTTP/WebDAV 服务器和一次局部 Chromium 冒烟证据 | 未加载完整扩展进行 Chrome/Firefox 端到端验证，也没有真实 WebDAV、S3、R2、Telegram 服务端测试；任何模拟结果都不能证明真实网络栈、存储实现或服务条件语义 |
+| 模块 / 审阅范围 | 源码审阅（0–1） | 自动化测试（0–1） | 真实环境验证（0–1） | 小计 / 3 |
+|---|---|---|---|---:|
+| 1. 后台密码库、密钥与持久化安全（`src/background.js`、`src/shared/store.js`） | **1** — 复核缓存提交、锁定/解锁、改密、加密切换、恢复及存储源设置事务路径；非逐行形式化验证 | **1** — `test/storage-faults.test.js` 覆盖读取/写入失败、响应丢失、回读不确定、journal 清理/重启恢复；新增来源事务写前拒绝、两种部分提交回滚及重启恢复测试 | **0** — Chrome/Firefox 真正 storage 与 service worker 中断未实测 | **2 / 3** |
+| 2. 共享加密、数据模型、CSV 与时间语义（`crypto.js`、`vault.js`、`csv.js`、`util.js`） | **1** — 复核 KDF/信封、严格解析、字段/删除标记、时间戳和输入边界 | **1** — 测试覆盖无效 UTF-8、畸形信封/记录、CSV 歧义、时间/墓碑边界；本轮完整 `npm run verify` 的 508/508 测试通过 | **0** — 多设备时钟偏差、真实长期离线合并未实测 | **2 / 3** |
+| 3. 单源同步（`webdav.js`、`main-sync.js`、后台 `performSync`/写入路径） | **1** — 复核 HTTPS/重定向、条件写入、历史槽、合并与不确定本地状态门控 | **1** — 模拟 WebDAV/ETag、冲突、大小/UTF-8 和故障回归覆盖所列风险 | **0** — 真实 WebDAV 服务与浏览器网络栈未验证 | **2 / 3** |
+| 4. 多源同步与迁移（`multi-sync.js`、后台组同步/rekey/restore/disable/checkpoint） | **1** — 复核逐来源读写、失败保留、持久恢复日志及本地提交门控 | **1** — `test/background-multi-sync.test.js`、`test/storage-faults.test.js` 覆盖逐源部分失败、并发、恢复/改密/关闭加密及重启；本轮相关故障测试组 131/131 通过 | **0** — 多设备及真实 WebDAV/S3/R2 组同步未验证 | **2 / 3** |
+| 5. 备份、来源配置与 provider（`backup-providers.js`、后台来源处理、`options/backup.js`） | **1** — 复核来源 ID/revision、加密配置和活动设置事务 journal、历史槽、锁与读取上限 | **1** — `test/backup.test.js` 覆盖活动设置+来源配置写前失败、两种部分写入、恢复/重启和 config-only 回滚；WebDAV/S3/R2/Telegram 均为模拟 | **0** — 真实云服务/Telegram 兼容性未验证 | **2 / 3** |
+| 6. 设置页、弹窗与多页面状态（`options.js`、`popup.js`、`backup.js`） | **0.5** — 复核锁定清理、过期响应、跨页刷新、快开关和来源编辑的关键异步路径 | **1** — `test/pages.test.js` / `test/backup.test.js` 的 jsdom 回归覆盖已列行为 | **0** — Chrome/Firefox 实际焦点、剪贴板、消息和页面生命周期未集成验证 | **1.5 / 3** |
+| 7. 内容脚本与页面 DOM（`src/content/content.js`） | **1** — 复核表单推断、可信事件、iframe/SPA、open shadow DOM、锁定及扫描分片 | **1** — `test/content.test.js` 42/42 覆盖列明回归，完整验证时会再次执行 | **0.5** — 有 Headless Chromium 局部冒烟，但扩展 API 为模拟、未加载完整扩展 | **2.5 / 3** |
+| 8. Manifest、构建、发布与 GitHub workflow（`manifest*.json`、`scripts/`、`.github/workflows/`） | **1** — 复核权限、Action SHA、发布步骤、tag/version 和产物校验 | **1** — `test/build.test.js` / `test/audit.test.js` 有版本、ZIP、workflow 权限静态防回退检查 | **0** — GitHub Actions 实际运行、失败重跑和真实 Release 未验证 | **2 / 3** |
 
-本轮指定的安全整改已完成：WebDAV 明文 HTTP 边界、Release workflow 的 Action 固定与权限收敛，以及复核发现的 release summary shell 内联风险均已修复；本地验证结果见“验证与覆盖范围”。这不等同于全仓穷尽审计或形式化证明。上表 7 类中的本地代码覆盖/改进待办与真实浏览器、GitHub Actions、外部服务验证须分别看待；具体代码级待办和 PR/发布结论列在文末“最终交付结论”，外部验证步骤见“七类外部限制及用户验证步骤”。`npm audit` 的 0 个漏洞仅反映当前 lockfile 和检查时的漏洞数据库，不代表项目自身无漏洞。
+本轮审计补充了存储源配置/活动设置的加密撤销日志：活动设置和加密来源配置在同一提交队列内写入；日志覆盖提交前状态，写入失败时回滚，恢复仍不确定时暂停同步并在解锁后/重启后恢复。无流读取现在 fail-closed，不再先调用完整 `arrayBuffer()` 再检查大小。上述自动化证据仍不覆盖所有 storage API、全部并发组合或真实浏览器/云服务。WebDAV HTTP 边界、Release workflow 的 Action SHA/权限收敛及 shell 注入边界整改也已完成；本地和外部验证结果分开列于下文。`npm audit` 的 0 个漏洞仅反映当前 lockfile 和检查时的漏洞数据库，不代表项目自身无漏洞。
 
 **WebDAV 弱 ETag 可达性复核：**`syncClient()` 对主 WebDAV 和多源 WebDAV 客户端总会附加 `PwdmgMainSync` rotation；所有 `writeVault()` 调用使用这些客户端，rotation 分支会在通用 `client.write()` 前返回。主同步实际进入 `backup-providers.writeRotated()`：安全协议检查强 ETag 并使用条件写入，只有独立探测判定条件操作不支持时才进入已有的无条件兼容分支。因此 `webdav.js` 的 `strongTag()` 删除 `W/` 前缀及 `test/etag.test.js` 对该低层 `.write()` 的直接单元测试，不代表当前主同步的写入行为；没有发现主同步能到达该调用的路径。该低层方法若未来被独立调用仍不能把弱 ETag 当成强 ETag，须避免复用到主同步。
 
@@ -98,7 +99,7 @@
 - **高：新生成的数据只在覆盖之后验证。** WebDAV 轮换和 S3/R2 对象备份现先验证待写内容，再执行远端写入，并继续在写后回读，避免生成异常时覆盖已有有效版本。
 
 - **高：存储源验证后、实际写入前锁定或改密，旧页面仍可能更改来源或激活同步。** 在同步队列内重新检查锁定和主密钥身份；已过期的操作停止。
-- **高：编辑活动同步源时来源配置和同步设置分两次写入。** 改为在设置队列中通过一次存储调用写入两者；存储写入失败不应只提交来源配置。浏览器或操作系统异常终止的持久化原子性仍需实测。
+- **高：活动同步源配置与设置可能在部分本地写入后不一致。** `saveBackupSourcesAndSettings()` 先在 `settingsQueue` 内写入备份密钥加密的撤销 journal，再提交活动设置和加密来源配置；提交失败时精确恢复原来源字段/配置。journal 未能清理或恢复结果未确认时阻止同步，解锁后或重启后按 journal 回滚。`backup:saveSources` 的无活动源配置更新同样有 journal；`sync:setMember` 与带轮换许可的来源激活共用事务路径。故障测试覆盖写前拒绝、只落 settings、只落加密配置、提交后响应丢失、config-only 局部破坏、恢复失败后重启恢复及恢复前暂停远端同步。浏览器/操作系统异常终止与真实 storage 多键语义仍需实测。
 - **中：自动备份在准备阶段失败时可能不重试。** 只要自动备份仍开启，存储准备等错误也排入重试；状态记录写入失败不阻止调度。
 
 - **中：解密后的无效 UTF-8 可能被替换字符静默改写。** 解密正文使用严格 UTF-8 解码，非法字节视为文件损坏，避免保存被替换的密码。
@@ -117,7 +118,7 @@
 - **高：本地明文库遇到已加密的远端时，试图在没有密钥和密文的情况下保存会失败并阻塞解锁。** 保持原本地缓存不变，提示先解锁；解锁成功后合并本地记录并加密保存。解锁前已有本地明文仍然存在。
 
 - **高：来自标签页的消息如果缺少帧地址或使用不可信的非网页地址，可能误判为扩展页面而获得特权。** 消息监听器现在只接受 HTTP(S) 网页（再限制为内容消息类型）或本扩展自身 URL/ID；没有 tab 且来源 URL 不可信、未知或缺失的发送者会拒绝。Chrome manifest 只在 HTTP(S) 页面及其匹配 frame 注入内容脚本，两个 manifest 均未声明 `externally_connectable`；现有模拟回归覆盖不可信的有/无 tab sender。真实 Chrome/Firefox `MessageSender` 字段仍需端到端确认。
-- **中：WebDAV 直接读取及备份无流读取使用宽松 UTF-8 解码时，损坏字节可能被替换。** 流和无流字节读取统一严格解码，无字节读取能力时拒绝而非静默转换；无流回退的大小上限只能在整个响应读入后检查。
+- **中：WebDAV 直接读取及备份无流读取使用宽松 UTF-8 解码时，损坏字节可能被替换。** 流式字节读取使用严格 UTF-8 解码；缺少流式读取能力时在分配完整响应前 fail closed，不调用 `arrayBuffer()`，并在已知 `Content-Length` 超限时尽早取消 body。无流响应因此不能在当前环境读取；目标浏览器是否总提供受支持的流仍需实测。
 
 - **高：HTTP 页面自动记录可能覆盖同主机的 HTTPS 凭据并将记录降级为 HTTP。** 后台先按协议授权检查已有条目，拒绝覆盖并在页面提示；HTTPS 页面仍可更新原 HTTP 条目。
 - **高：内容脚本的旧确认设置或 `force` 标志可能绕过最新密码变更确认。** 后台在记录前重新读取设置，仅已验证的待确认操作可以强制更新；后台要求确认时页面不再依赖可能过期的缓存设置。
@@ -153,7 +154,7 @@
 2. **兼容模式无法保证多设备并发安全。** 明确缺少可靠条件操作时会按用户选择直接覆盖最新有效版本；多设备并发可能丢失更新，写入中断可能损坏最新版本。S3/R2 其他条件能力不足的情况仍可能停止。即使存在 ETag，也取决于服务器正确实现条件写入；显式强制覆盖本身不是跨设备事务。
 3. **站点匹配边界。** 默认严格匹配主机但仍将 `www.` 视为等价，并且不区分端口；HTTPS 凭据不会提供给 HTTP 页面；如手动开启父/子域匹配，不可信子域或公共后缀下的其他租户可能获得凭据。请仅在完全信任相关站点时启用。
 4. **本机存储的敏感数据与派生密钥。** 主 WebDAV 连接凭据以设置形式保存在扩展本地存储；“本机记住”和自动备份均按用户选择保存可用的派生密钥，本机有权读取扩展数据的主体可以使用这些材料。共享模式启用自动备份时同样有此风险；支持 `storage.local.setAccessLevel` 的浏览器会限制内容脚本直接读取本地存储；其他浏览器仍依赖其隔离机制。
-5. **资源上限仍不完全一致。** 主 WebDAV 响应体已限制大小和读取时间，本地导入文件限制 32 MB；Telegram API JSON 限制 256 KiB，Telegram 文件下载和其他备份响应限制 10 MiB。Telegram JSON 在没有流式读取能力时会停止处理；备份文件的无流式回退仍是在完整读入后检查大小。内容脚本扫描及其他输入仍未对所有资源消耗场景施加上限。
+5. **资源上限仍不完全一致。** 主 WebDAV 响应体已限制大小和读取时间，本地导入文件限制 32 MB；Telegram API JSON 限制 256 KiB，Telegram 文件下载和其他备份响应限制 10 MiB。Telegram JSON 与 WebDAV/备份响应在没有流式读取能力时均 fail closed，不会调用不受限的 `arrayBuffer()`；目标浏览器/提供程序是否稳定提供可读流仍未实测。内容脚本扫描及其他输入仍未对所有资源消耗场景施加上限。
 6. **历史快照迁移的边界。** 旧版明文快照只能在加密库解锁后迁移；文件系统或浏览器自身的旧副本、磁盘缓存不受扩展控制。快照数量和大小受限，大文件可能无法保留完整历史。
 7. **智能合并取决于时间戳与墓碑。** 客户端时钟偏差、同时间戳冲突、超过保留期的墓碑，以及多来源读取失败都可能影响结果。扫描失败的来源不会参与合并；操作前应检查预览并另存备份。
 8. **外部服务的实际兼容性尚未验证。** S3 签名、Telegram 文件引用和错误路径有模拟测试，但没有真实服务凭据、网络环境或目标浏览器的端到端验证。Telegram 换设备恢复需已有文件 ID 或手动下载文件。
@@ -173,9 +174,8 @@
 
 ## 验证与覆盖范围
 
-- `npm run verify`：静态语法检查、Node 测试和 Chrome/Firefox 打包。另使用 Node 内建覆盖率运行完整测试，并对三设备收敛运行多个固定随机种子。
-- 较早一次 2026-12-13 增量复核的 `npm run verify`：46 个 JS、3 个 JSON 静态检查通过；465/465 测试通过；Chrome 与 Firefox 构建各 153.2 KB、24 个文件。该结果已由下方当前工作区验证替代，不作为当前验证依据。
-- 上一轮（2026-12-13）工作区验证记录：`npm run verify` 检查 46 个 JS、3 个 JSON，478/478 测试通过，Chrome/Firefox 构建各 24 个文件；`test/backup.test.js` 为 94/94、`test/pages.test.js` 为 27/27；`npm audit` 为 0 个已知漏洞，`npm run version:check` 确认 `v1.9.0`，`git diff --check` 通过。该记录不代替本轮结束前重跑，真实云服务和完整真实浏览器集成未覆盖。
+- `npm run verify` 执行静态检查、全部 Node 测试和 Chrome/Firefox 构建；它不包含独立覆盖率报告或多设备随机收敛试验，这些补充检查不计入本轮最终验证。
+- 历史验证记录（2026-12-13）：较早一次 `npm run verify` 检查 46 个 JS、3 个 JSON，465/465 测试通过，Chrome/Firefox 各构建 24 个文件（153.2 KB）；再后一轮为 478/478，Chrome/Firefox 各 24 个文件（157.4 / 157.5 KB），并单独记录过 `test/backup.test.js` 94/94、`test/pages.test.js` 27/27、`npm audit` 0 漏洞、`version:check` 为 `v1.9.0` 和 `git diff --check` 通过。上述均为历史结果，当前依据见本节最后的本轮复验记录。
 - 局部真实浏览器冒烟：Headless Chromium 158，使用 `scripts/browser-smoke.cjs` 与模拟扩展 API；验证可信点击保存、合成提交拒绝、锁定后拒绝填充。没有加载真实扩展，也没有覆盖 Firefox 或服务端。脚本需另外提供 Puppeteer Core 和 Chromium，不属于默认依赖。
 - 新增回归测试覆盖加密快照、失败拉取、发送方限制、条件创建、缺失 ETag、默认域名隔离、停滞响应、共享模式、并发强制上传、锁定改密、合成事件、待确认密码清理响应丢失后的重新解锁，以及无 `Content-Length`/声明超限的 Telegram API JSON 响应取消。
 - Node 内建覆盖率报告只涵盖其能够追踪的文件；jsdom 通过 `eval` 执行的页面脚本以及外部服务/真实浏览器行为不能简单用该数字代表。覆盖率不是逐分支人工审计完成的证据。
@@ -203,10 +203,10 @@
 
 - **指定安全整改：完成。** WebDAV 非 TLS HTTP、Release workflow 的浮动 Action/过宽权限，以及复核发现的 `github.ref_name` shell 内联风险均已修复；本轮完整验证结果见“验证与覆盖范围”。这表示源码整改和自动化验证完成，不代表全仓穷尽审计、真实服务验收或形式化证明。
 - **剩余代码级验证/改进（明确保留，不应误认为已覆盖）：**
-  1. `src/background.js`、`src/shared/store.js` 新增的故障矩阵覆盖解锁、本地改密、备份迁移/轮换 journal、多源改密/恢复 journal 和 checkpoint 的代表性边界；仍需对备份初始化与来源配置、所有 journal 清理/删除边界、多源远端逐源部分写入及关闭加密的所有提交组合补齐逐操作故障注入。真实浏览器 storage 与 service worker 中止恢复仍需实机验证。
-  2. `src/shared/backup-providers.js` 无流式响应回退仍需改进体积控制，使超限响应不必先完整 `arrayBuffer()` 再拒绝；当前有 `Content-Length` 预检查，但缺失长度时完整读取后才可按字节数拒绝。
+  1. 本轮新增故障注入覆盖存储源配置/活动设置的写前失败、两种部分提交、响应丢失、回滚失败后重启恢复与恢复前暂停同步；多源改密/关闭加密及备份密钥 journal 也有代表性清理测试。仍未对每个直接 `storage.local/session.get/set/remove` 调用、所有迁移日志清理时序和每个 service worker 中断点做穷尽故障注入；真实浏览器 storage 语义须实测。
+  2. `src/shared/backup-providers.js` 与 `src/shared/webdav.js` 的无流式读取现 fail closed，拒绝完整 `arrayBuffer()` 回退；剩余问题是 Chrome/Firefox 及各 provider 是否在实际响应中提供支持的流，需在真实浏览器/服务环境验证，不得把不支持流式读取的响应退回到不受限分配。
 - **内容脚本扫描待办已完成：**`src/content/content.js` 对 light DOM 与 open shadow roots 共用 256 节点/6ms 协作式分片预算，并加入大型页面末尾 shadow root 与 CSS-only 掩码变化测试；完整 `test/content.test.js` 已通过。预算限制单片耗时，不限制超大页面的累计节点数或扫描总时长。
-- **PR 状态：**安全修复内容可供 PR 审查；本分支工作区仍有未提交改动，本轮没有创建 PR。实际在 `Limkon/pwdmg` 创建 `arena/4b2c73f2-pwdmg` → `main` 的 PR 前，需先将预期改动提交并推送到该分支。
+- **PR 状态：**PR #25 已存在，head 为 `arena/4b2c73f2-pwdmg`，目标为 `main`；本轮后续修改应提交并推送到该分支更新现有 PR，不新建 PR。PR 的最终状态与 checks 在本轮结束前重新核验并记录。
 - **正式发布状态：未就绪，且未发布。** 合并 PR 只整合源码，不会自动创建 Release。`v1.9.0` tag 不得重用；新版本号须由用户决定。当前版本检查/发布脚本把版本固定为 `1.9.0`，因此针对新版本的 `npm run release -- <版本> --tag` 目前会被版本保护拒绝；获批版本后还需先有意更新版本保护及 `package.json`、lockfile、两个 manifest 的版本，再验证、打新 tag 并推送该 tag，届时 GitHub Actions 才会运行 Release job。不要在此之前打 tag、创建 Release 或上架商店。
 - **外部验证仍未完成：**完整 Chrome/Firefox 扩展端到端、真实 WebDAV/S3/R2/Telegram 服务兼容性、GitHub Actions 手动运行/失败重跑及真实 tag Release 流程均未验证；请按本文“七类外部限制及用户验证步骤”中的隔离测试配置文件、虚构凭据和一次性存储步骤验证。不要在生产密码库上做故障注入，也不要共享真实凭据。
 
@@ -219,5 +219,5 @@
 - **远端备份提供程序：**WebDAV 先在独立探测对象验证条件创建、有效/无效 `If-Match` 和条件删除，再获取租约锁；写入前验证新内容，写入后回读校验，只有条件探测确认不可靠且调用方允许时才进入无条件回退。后台主备份/同步路径对 WebDAV 与对象历史使用固定槽；对象备份优先空槽或基于强 ETag 条件覆盖旧槽，若所有槽都已占用且缺少可用强 ETag，则再次扫描后直接覆盖最新有效槽并警告；对象同步使用独立租约锁，条件能力不支持时只有显式允许才回退。冲突、不可验证历史及一般网络错误不会被当作缺失槽。另有单对象对象备份原语，会先验证当前对象、强 ETag 条件写入并回读；缺少强 ETag 时以警告无条件覆盖。Telegram 旧消息不尝试编辑/删除；API JSON 限制 256 KiB，下载及其他备份读取仍有大小限制。以上均为源码行为，不构成对真实服务条件语义或多设备一致性的保证。
 - **页面与备份 UI 异步状态复核：**继续检查 `options.js`、`popup.js` 和 `backup.js` 的锁定、重复点击、过期响应和跨页面状态。远端备份读取已有 open-epoch 防护；本地文件恢复新增主密码状态 epoch，在解密等待期间锁定会取消预览/恢复。`options.js` 与 popup 现在在 `vaultCache`/设置跨页面变化时重读后台状态，旧加载被 epoch 丢弃；锁定时先清除已显示密码、密码编辑框和剪贴板回退 textarea 内容。搜索限制 200 字符，列表限制为设置页 1000 条、popup 200 条。定向测试发现同一共享 UI 锁会阻止用户紧接着执行下一步，以及通用去重会吞掉快速行为设置开关；改为按操作键去重，并让行为设置请求保持串行落盘、最新响应胜出。新增 jsdom 回归覆盖文件解密期间锁定、弹窗/设置页锁定清理，以及跨页面 vaultCache 刷新。
 - **此前工作区验证记录（2026-12-13；本轮修复前）：**`npm run verify` 检查 46 个 JS、3 个 JSON，478/478 测试通过；Chrome/Firefox 构建各 24 个文件（157.4 KB / 157.5 KB）。`npm audit` 为 0 个已知漏洞，`npm run version:check` 确认 `v1.9.0`。这只是历史基线，已由下方修复后的完整验证取代。
-- **本轮安全发现整改与复核（2026-12-13）：**按窄范围核对 `background.js` 的缓存提交/回滚、多源恢复 journal/checkpoint、同步失败处理和闹钟重试，并审阅内容脚本表单推断、open shadow DOM、可信事件、填充重试、SPA 导航及 MutationObserver。修复 WebDAV 主同步/备份/设置保存的明文传输边界，并增加实际请求入口校验；修复 `.github/workflows/release.yml` 的 Action SHA、job 权限和 checkout 凭据设置。对应源码、行号和测试名见“已修复的问题”。没有运行 GitHub Actions、完整真实浏览器集成或真实云服务；没有提交、推送、打 tag、创建 Release 或商店上架。
-- **本轮最终验证（2026-12-13）：**`npm run verify` 的静态检查通过（47 个 JS、3 个 JSON），500/500 测试通过、0 跳过；Chrome/Firefox 构建成功，各 24 个文件（162.2 KB / 162.3 KB）。`node --test test/content.test.js` 42/42 通过，`node --test test/storage-faults.test.js` 11/11 通过；`npm audit --audit-level=low` 报告 0 个漏洞；`npm run version:check` 确认 `v1.9.0`；`git diff --check` 通过。500 项测试含 Action pin/权限、WebDAV HTTPS/loopback、后台故障注入及内容脚本回归。真实浏览器、GitHub Actions、WebDAV/S3/R2/Telegram 外部检查仍未执行；模拟测试不等于真实网络或商店验收。
+- **本轮安全发现整改与复核的历史记录（2026-12-13）：**按窄范围核对 `background.js` 的缓存提交/回滚、多源恢复 journal/checkpoint、同步失败处理和闹钟重试，并审阅内容脚本表单推断、open shadow DOM、可信事件、填充重试、SPA 导航及 MutationObserver。修复 WebDAV 主同步/备份/设置保存的明文传输边界，并增加实际请求入口校验；修复 `.github/workflows/release.yml` 的 Action SHA、job 权限和 checkout 凭据设置。对应源码、行号和测试名见“已修复的问题”。该阶段未运行 GitHub Actions、完整真实浏览器集成或真实云服务，也未提交、推送、打 tag、创建 Release 或商店上架；后续工作区验证和现有 PR 状态见本节最新记录。
+- **本轮最终验证（2026-12-13，当前工作区）：**`npm run verify` 静态检查通过（47 个 JS、3 个 JSON），508/508 测试通过、0 跳过；Chrome/Firefox 构建成功，各 24 个文件（164.4 KB / 164.5 KB）。来源事务回归所在的存储/多源/备份组合测试为 131/131，`test/audit.test.js` 为 88/88，主同步写入/回读超时定向回归为 3/3。首次全量运行时 7 个 audit/main-sync 用例因测试夹具在异步 `requestSync()` 收敛前立即替换设置而失败；为夹具补上等待后，定向复测及完整验证均通过，未因这项测试隔离修正更改生产代码。`npm audit --audit-level=low` 报告 0 个漏洞；`npm run version:check` 确认 `v1.9.0`；`git diff --check` 通过。真实浏览器、GitHub Actions、WebDAV/S3/R2/Telegram 外部检查仍未执行；模拟测试不等于真实网络或商店验收。

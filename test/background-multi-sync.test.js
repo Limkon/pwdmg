@@ -69,6 +69,49 @@ test('后台内部多源：主源离线时其他源同步，恢复后合并；�
   }
 });
 
+test('多源逐来源写入：单个槽 PUT 失败时其他来源可提交，本地合并保留并在重试补齐', async t => {
+  const servers = await Promise.all([startWebDavServer(), startWebDavServer()]);
+  t.after(async () => { await Promise.all(servers.map(server => server.close())); });
+  const original = global.fetch; let failFirstSlot = true;
+  global.fetch = (url, init = {}) => {
+    const parsed = new URL(url), index = parsed.hostname === 'first.example' ? 0 : parsed.hostname === 'second.example' ? 1 : -1;
+    if (index < 0) throw Error('unexpected host');
+    if (index === 0 && init.method === 'PUT' && /-history-\d+\.json$/.test(parsed.pathname) && failFirstSlot) throw new TypeError('first source slot write failed');
+    return original(servers[index].baseUrl + parsed.pathname + parsed.search, init);
+  };
+  t.after(() => { global.fetch = original; });
+  const fake = loadBackground();
+  assert.equal((await fake.send({type: 'vault:enableEncryption', password: 'master-password'})).ok, true);
+  assert.equal((await fake.send({type: 'vault:saveEntry', entry: {url: 'https://local.example', username: 'local', password: 'pw'}})).ok, true);
+  const session = await fake.send({type: 'backup:session'});
+  const sources = [0, 1].map(index => ({
+    id: String(index), name: 'source-' + index, type: 'webdav', enabled: true,
+    sharedSync: true, syncMember: true, syncConsent: true,
+    url: 'https://' + (index ? 'second' : 'first') + '.example/group/vault.json',
+  }));
+  fake.store.set('encryptedBackupSources', await C.encryptText(JSON.stringify(sources), await C.importKey(session.key), session.kdf));
+  fake.store.set('settings', { syncSourceId: '0', syncSourceName: 'source-0', webdavUrl: sources[0].url,
+    webdavRotationConsent: sources[0].url, syncGroupEnabled: true, encryptVault: true, createDirs: true });
+
+  let result = await fake.send({type: 'vault:sync'});
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.pending, true, 'one confirmed successful source does not erase another source failure');
+  assert.equal(result.sources.find(source => source.id === '0').ok, false);
+  assert.equal(result.sources.find(source => source.id === '1').ok, true);
+  assert.ok(servers[1].latestSlot('/group/vault.json'), 'the healthy source commits its merged slot');
+  assert.equal(servers[0].latestSlot('/group/vault.json'), null, 'the failed source does not claim a successful write');
+  assert.deepEqual((await fake.send({type: 'vault:list'})).vault.entries.map(entry => entry.username), ['local']);
+
+  failFirstSlot = false;
+  result = await fake.send({type: 'vault:sync'});
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.pending, false);
+  for (const source of sources) {
+    const remote = await M.create({...source, mainSync: true}, P, C, V).read(await C.importKey(fake.session.get('vaultKey')));
+    assert.deepEqual(remote.vault.entries.map(entry => entry.username), ['local']);
+  }
+});
+
 test('后台内部多源：WebDAV 不可用时使用 S3 历史槽，保留失败来源并标记重试', async t => {
   const old = global.fetch, objects = new Map(); let version = 0, slotPuts = 0, loseResponse = true;
   global.fetch = async (url, options) => {

@@ -1043,6 +1043,11 @@
   }
 
   async function startGroupRestore(c, vault, settings, expectedRev) {
+    if (c.encrypted) {
+      const context = await backupMasterContext(false);
+      if (context.needsMigration) return { ok: false, error: '请先完成旧备份密码迁移，再执行多源恢复' };
+      settings = await S.getSettings();
+    }
     const state = await api.storage.local.get(['syncGroupRekey', 'syncGroupRestore', 'syncGroupDisable']);
     if (state.syncGroupRekey || state.syncGroupRestore || state.syncGroupDisable || groupRestoreUnconfirmed || groupDisableUnconfirmed || groupRekeyUnconfirmed) return { ok: false, error: '已有多源改密或恢复尚未完成，请先等待其结束' };
     if (isLocked(c) || (c.encrypted && (!c.key || !c.kdf))) return { ok: false, error: '请先解锁密码库' };
@@ -1106,6 +1111,9 @@
       if (pending.syncGroupRekey || pending.syncGroupRestore || pending.syncGroupDisable || groupRestoreUnconfirmed || groupDisableUnconfirmed || groupRekeyUnconfirmed) return { ok: false, error: '已有多源改密或恢复正在进行，请等待同步完成' };
       const ctx = await backupMasterContext(false);
       if (ctx.needsMigration) return { ok: false, error: '请先完成存储源密码迁移' };
+      const stableSettings = await S.getSettings();
+      if (syncIdentity(stableSettings) !== syncIdentity(settings)) return { ok: false, error: '存储源设置恢复后已变化，请重新检查再改密' };
+      settings = stableSettings;
       const oldKey = c.key, oldKdf = c.kdf, newKdf = Crypto.createKdf();
       const newKey = await Crypto.deriveKey(newPassword, newKdf);
       const oldRaw = await Crypto.exportKey(oldKey), newRaw = await Crypto.exportKey(newKey);
@@ -1122,8 +1130,22 @@
     }));
   }
 
+  // A persisted source-settings journal blocks synchronization until an
+  // unlocked worker has restored the previous, internally consistent pair.
+  async function ensureBackupSourceSettingsReady(c) {
+    const data = await api.storage.local.get(BACKUP_SOURCES_JOURNAL);
+    if (!data[BACKUP_SOURCES_JOURNAL]) return false;
+    if (!c || !c.encrypted || isLocked(c)) throw new Error('存储源设置恢复待处理；请先解锁主密码并重新打开备份设置');
+    const context = await backupMasterContext(false);
+    if (context.needsMigration) throw new Error('请先完成旧备份密码迁移，再恢复存储源设置');
+    const check = await api.storage.local.get(BACKUP_SOURCES_JOURNAL);
+    if (check[BACKUP_SOURCES_JOURNAL]) throw new Error('存储源设置恢复尚未确认，已暂停远端写入');
+    return true;
+  }
+
   // Member configuration remains encrypted with the existing backup key.
   async function performGroupSync(settings, c) {
+    if (await ensureBackupSourceSettingsReady(c)) settings = await S.getSettings();
     if (localCacheWriteUnconfirmed) throw new Error(CACHE_WRITE_UNCONFIRMED_NOTICE);
     if (groupRekeyUnconfirmed) throw new Error('多源改密日志状态未确认，请重新启动扩展后检查');
     if (vaultCommitInProgress) throw vaultCommitError();
@@ -1336,8 +1358,10 @@
 
   /** 拉取 + （如有本地改动）上传 */
   async function performSync() {
-    const settings = await S.getSettings();
     const c = await getCache();
+    try { await ensureBackupSourceSettingsReady(c); }
+    catch (error) { return { ok: false, configured: true, pending: true, locked: isLocked(c), error: errText(error) }; }
+    const settings = await S.getSettings();
 
     if (localCacheWriteUnconfirmed) return { ok: false, configured: hasSyncSource(settings), pending: true, error: CACHE_WRITE_UNCONFIRMED_NOTICE };
     if (vaultCommitInProgress) return { ok: false, configured: hasSyncSource(settings), pending: true, error: vaultCommitError().message, code: 'vault-commit-in-progress' };
@@ -2156,6 +2180,7 @@
   async function startGroupDisable(settings, c) {
     if (groupDisableUnconfirmed) return { ok: false, error: '关闭加密的本地提交结果未确认，请保留数据并重新启动扩展后重试' };
     const ctx = await backupMasterContext(false);
+    settings = await S.getSettings();
     let configured;
     if (!ctx.needsMigration) configured = JSON.parse(await Crypto.decryptText(ctx.config, ctx.key));
     else {
@@ -2180,12 +2205,21 @@
   function disableEncryption() { return serialize(disableEncryptionInternal); }
 
   async function disableEncryptionInternal() {
-    const settings = await S.getSettings();
     const c = await getCache();
     if (!c.encrypted) return { ok: false, error: '密码库未启用加密' };
     if (isLocked(c)) return { ok: false, code: 'locked', error: '请先解锁再关闭加密' };
     const key = c.key || (await getKey(c));
     if (!key) return { ok: false, code: 'locked', locked: true, error: '请先解锁再关闭加密' };
+    const pendingSources = await api.storage.local.get(BACKUP_SOURCES_JOURNAL);
+    if (pendingSources[BACKUP_SOURCES_JOURNAL]) {
+      try {
+        const context = await backupMasterContext(false);
+        if (context.needsMigration) throw new Error('请先完成旧备份密码迁移');
+      } catch (error) {
+        return { ok: false, error: '存储源设置恢复尚未完成，不能关闭主密码加密：' + errText(error) };
+      }
+    }
+    const settings = await S.getSettings();
     if (settings.syncGroupEnabled) return withVaultSecurityTransition(() => startGroupDisable(settings, c));
 
     return withVaultSecurityTransition(async () => {
@@ -2436,6 +2470,94 @@
     await removeLocalStorageConfirmed('backupMasterMigration', (label || '备份密钥迁移') + '日志', markUnconfirmed);
   }
 
+  const BACKUP_SOURCES_JOURNAL = 'backupSourcesJournal';
+  const BACKUP_SOURCE_SETTING_KEYS = new Set([
+    'syncSource', 'syncSourceId', 'syncSourceName', 'syncGroupEnabled',
+    'webdavUrl', 'webdavRotationConsent', 'authType', 'username', 'password',
+    'token', 'noIfMatch', 'createDirs',
+  ]);
+
+  async function recoverBackupSourcesJournal(data, key) {
+    const envelope = data && data[BACKUP_SOURCES_JOURNAL];
+    if (!envelope) return;
+    let journal;
+    try { journal = JSON.parse(await Crypto.decryptText(envelope, key)); }
+    catch (_) { throw new Error('存储源设置恢复日志无法解密，已保留所有配置；请检查主密码与本地数据'); }
+    if (!journal || journal.version !== 1 || !Array.isArray(journal.settingsKeys) ||
+        journal.settingsKeys.some(name => !BACKUP_SOURCE_SETTING_KEYS.has(name)) ||
+        !journal.previousSettings || typeof journal.previousSettings !== 'object' || Array.isArray(journal.previousSettings) ||
+        Object.keys(journal.previousSettings).some(name => !journal.settingsKeys.includes(name)) ||
+        typeof journal.previousConfigPresent !== 'boolean' ||
+        (journal.previousConfigPresent && (!journal.previousConfig || typeof journal.previousConfig !== 'object' || Array.isArray(journal.previousConfig)))) {
+      throw new Error('存储源设置恢复日志格式无效，已保留所有配置');
+    }
+    const patch = {};
+    for (const name of journal.settingsKeys) {
+      patch[name] = Object.prototype.hasOwnProperty.call(journal.previousSettings, name)
+        ? journal.previousSettings[name]
+        : S.DEFAULT_SETTINGS[name];
+    }
+    const additional = journal.previousConfigPresent ? { encryptedBackupSources: journal.previousConfig } : undefined;
+    if (Object.keys(patch).length) await S.restoreSettings(patch, additional);
+    else if (additional) await setLocalStorageConfirmed(additional, '存储源配置恢复', () => { backupMasterUnconfirmed = true; });
+    if (!journal.previousConfigPresent) await removeLocalStorageConfirmed('encryptedBackupSources', '存储源配置恢复', () => { backupMasterUnconfirmed = true; });
+    await removeLocalStorageConfirmed(BACKUP_SOURCES_JOURNAL, '存储源设置恢复日志', () => { backupMasterUnconfirmed = true; });
+    const restored = await api.storage.local.get(['settings', 'encryptedBackupSources']);
+    if (restored.settings) data.settings = restored.settings;
+    if (journal.previousConfigPresent) data.encryptedBackupSources = journal.previousConfig;
+    else delete data.encryptedBackupSources;
+    delete data[BACKUP_SOURCES_JOURNAL];
+  }
+
+  async function saveBackupSourcesAndSettings(patch, sealed, key, kdf) {
+    const settingsKeys = Object.keys(patch || {});
+    if (settingsKeys.some(name => !BACKUP_SOURCE_SETTING_KEYS.has(name))) throw new Error('存储源设置事务字段无效');
+    let sealedJournal = null;
+    const prepareJournal = async details => {
+      const currentSettings = details && details.current;
+      const previous = await api.storage.local.get('encryptedBackupSources');
+      const previousSettings = {};
+      for (const name of settingsKeys) {
+        previousSettings[name] = currentSettings && Object.prototype.hasOwnProperty.call(currentSettings, name)
+          ? currentSettings[name]
+          : S.DEFAULT_SETTINGS[name];
+      }
+      const journal = {
+        version: 1,
+        settingsKeys,
+        previousSettings,
+        previousConfigPresent: Object.prototype.hasOwnProperty.call(previous, 'encryptedBackupSources'),
+        ...(Object.prototype.hasOwnProperty.call(previous, 'encryptedBackupSources') ? { previousConfig: previous.encryptedBackupSources } : {}),
+      };
+      sealedJournal = await Crypto.encryptText(JSON.stringify(journal), key, kdf);
+      await setLocalStorageConfirmed({ [BACKUP_SOURCES_JOURNAL]: sealedJournal }, '存储源设置事务日志', () => { backupMasterUnconfirmed = true; });
+    };
+    try {
+      if (settingsKeys.length) {
+        // Capture the undo state while saveSettings holds its queue, so a
+        // concurrent behavior-setting save cannot slip between snapshot and commit.
+        await S.saveSettings(patch, { encryptedBackupSources: sealed }, { beforeCommit: prepareJournal });
+      } else {
+        await prepareJournal(null);
+        await setLocalStorageConfirmed({ encryptedBackupSources: sealed }, '备份来源设置', () => { backupMasterUnconfirmed = true; });
+      }
+    } catch (writeError) {
+      if (!sealedJournal) throw writeError;
+      try { await recoverBackupSourcesJournal({ [BACKUP_SOURCES_JOURNAL]: sealedJournal }, key); }
+      catch (restoreError) {
+        backupMasterUnconfirmed = true;
+        throw new Error('存储源设置写入失败且回滚结果未确认：' + errText(writeError) + '；恢复失败：' + errText(restoreError) + '。请重启扩展后检查');
+      }
+      throw writeError;
+    }
+    try {
+      await removeLocalStorageConfirmed(BACKUP_SOURCES_JOURNAL, '存储源设置事务日志', () => { backupMasterUnconfirmed = true; });
+    } catch (error) {
+      backupMasterUnconfirmed = true;
+      throw new Error('存储源设置已写入，但恢复日志清理结果未确认：' + errText(error) + '。请重启扩展后检查');
+    }
+  }
+
   async function commitBackupMigration(config, sources, key, wrap) {
     const migrated = migrateBackupSources(sources);
     const sealed = await Crypto.encryptText(JSON.stringify(migrated), key, config.kdf);
@@ -2449,12 +2571,12 @@
     return task;
   }
   async function backupMasterContextInternal(create) {
-    if (backupMasterUnconfirmed) throw new Error('备份密钥迁移提交结果未确认，请重新启动扩展后检查备份设置');
+    if (backupMasterUnconfirmed) throw new Error('备份或存储源设置提交结果未确认，请重新启动扩展后检查设置');
     const c = await getCache();
     if (!c.encrypted || isLocked(c)) throw new Error('请先启用并解锁主密码加密，再使用备份和存储源');
     const masterKey = c.key || await getKey(c);
     if (!masterKey || !c.kdf) throw lockedError();
-    const data = await api.storage.local.get(['encryptedBackupSources', 'backupMasterWrap', 'backupMasterPending', 'backupAutoKey', 'backupMasterMigration']);
+    const data = await api.storage.local.get(['encryptedBackupSources', 'backupMasterWrap', 'backupMasterPending', 'backupAutoKey', 'backupMasterMigration', BACKUP_SOURCES_JOURNAL]);
     if (data.backupMasterMigration) {
       const journal = data.backupMasterMigration;
       const allowed = new Set(['backupLegacyConfig', 'encryptedBackupSources', 'backupMasterWrap']);
@@ -2474,8 +2596,14 @@
     if (!data.backupMasterWrap && !data.backupMasterPending) {
       if (data.encryptedBackupSources) {
         if (data.backupAutoKey) {
+          let existingKey = null;
+          try { existingKey = await Crypto.importKey(data.backupAutoKey); } catch (_) { /* legacy password required */ }
+          if (existingKey && data[BACKUP_SOURCES_JOURNAL]) {
+            try { await recoverBackupSourcesJournal(data, existingKey); }
+            catch (error) { backupMasterUnconfirmed = true; throw new Error('存储源设置恢复失败：' + errText(error)); }
+          }
           try {
-            const existingKey = await Crypto.importKey(data.backupAutoKey);
+            if (!existingKey) throw new Error('invalid backup key');
             const existing = JSON.parse(await Crypto.decryptText(data.encryptedBackupSources, existingKey));
             if (Array.isArray(existing)) {
               const wrap = await Crypto.encryptText(data.backupAutoKey, masterKey, c.kdf);
@@ -2486,6 +2614,7 @@
         }
         return { needsMigration: true, c, masterKey, data };
       }
+      if (data[BACKUP_SOURCES_JOURNAL]) throw new Error('存储源设置恢复日志存在，但统一备份配置缺失；请保留本地数据并完成旧密码迁移');
       if (!create) throw new Error('尚未初始化统一密码');
       const raw = Crypto.bytesToBase64(Crypto.randomBytes(32));
       const key = await Crypto.importKey(raw);
@@ -2497,9 +2626,14 @@
     }
     for (const wrap of [data.backupMasterWrap, data.backupMasterPending]) {
       if (!wrap) continue;
+      let raw, key;
+      try { raw = await Crypto.decryptText(wrap, masterKey); key = await Crypto.importKey(raw); }
+      catch (_) { continue; }
+      if (data[BACKUP_SOURCES_JOURNAL]) {
+        try { await recoverBackupSourcesJournal(data, key); }
+        catch (error) { backupMasterUnconfirmed = true; throw new Error('存储源设置恢复失败：' + errText(error)); }
+      }
       try {
-        const raw = await Crypto.decryptText(wrap, masterKey);
-        const key = await Crypto.importKey(raw);
         if (!data.encryptedBackupSources) throw new Error('存储源配置缺失');
         const decoded = JSON.parse(await Crypto.decryptText(data.encryptedBackupSources, key));
         if (!Array.isArray(decoded)) throw new Error('存储源配置无效');
@@ -3226,7 +3360,7 @@
           ctx.c.dirty = true; bumpRev(ctx.c); await persist();
           const patch = { syncGroupEnabled: members.length > 1 };
           if (selected.id === primary.id && settings.syncSource && ['s3', 'r2'].includes(selected.type)) patch.syncSource = selected;
-          await S.saveSettings(patch, { encryptedBackupSources: sealed });
+          await saveBackupSourcesAndSettings(patch, sealed, ctx.key, ctx.config.kdf);
         });
         await setupAlarm(); await refreshBadge(); requestSync().catch(() => undefined);
         return { ok: true, sources, revision: await backupSourcesRevision(sources) };
@@ -3236,15 +3370,22 @@
     },
     async 'sync:activateSource'(message) {
       const task = backupChain.then(async () => {
-      const data = await api.storage.local.get(['encryptedBackupSources', 'backupMasterWrap']);
-      if (!data.encryptedBackupSources || !message.key) throw new Error('请先解锁存储源设置');
+      const data = await api.storage.local.get(['encryptedBackupSources', 'backupMasterWrap', BACKUP_SOURCES_JOURNAL]);
+      if (!message.key) throw new Error('请先解锁存储源设置');
+      const key = await Crypto.importKey(message.key);
       let authorizedContext = null;
       if (data.backupMasterWrap) {
         const ctx = await backupMasterContext(false);
         if (ctx.needsMigration || ctx.raw !== message.key) throw new Error('请先解锁主密码和存储源设置');
         authorizedContext = ctx;
+        data.encryptedBackupSources = ctx.config;
+        data.backupMasterWrap = ctx.wrap;
+        delete data[BACKUP_SOURCES_JOURNAL];
+      } else if (data[BACKUP_SOURCES_JOURNAL]) {
+        try { await recoverBackupSourcesJournal(data, key); }
+        catch (error) { backupMasterUnconfirmed = true; throw new Error('存储源设置恢复失败：' + errText(error)); }
       }
-      const key = await Crypto.importKey(message.key);
+      if (!data.encryptedBackupSources) throw new Error('请先解锁存储源设置');
       const sources = JSON.parse(await Crypto.decryptText(data.encryptedBackupSources, key));
       assertSourceIdsRequired(sources);
       await assertBackupSourcesRevision(sources, message);
@@ -3276,7 +3417,8 @@
         const extra = rotationConsentGranted
           ? { encryptedBackupSources: await Crypto.encryptText(JSON.stringify(sources), key, data.encryptedBackupSources.kdf) }
           : undefined;
-        await S.saveSettings(patch, extra);
+        if (extra) await saveBackupSourcesAndSettings(patch, extra.encryptedBackupSources, key, data.encryptedBackupSources.kdf);
+        else await S.saveSettings(patch);
       });
       await setupAlarm(); await refreshBadge();
       requestSync().catch(() => undefined);
@@ -3333,6 +3475,10 @@
         }
         if (!raw) throw new Error('旧密码不正确，原有备份和存储源未更改');
         const key = await Crypto.importKey(raw);
+        if (data[BACKUP_SOURCES_JOURNAL]) {
+          try { await recoverBackupSourcesJournal(data, key); }
+          catch (error) { backupMasterUnconfirmed = true; throw new Error('存储源设置恢复失败：' + errText(error)); }
+        }
         const decoded = JSON.parse(await Crypto.decryptText(data.encryptedBackupSources, key));
         if (!Array.isArray(decoded)) throw new Error('旧存储源配置无效，未更改任何文件');
         assertUniqueSourceIds(decoded);
@@ -3385,12 +3531,18 @@
     async 'backup:saveSources'(message) {
       const task = backupChain.then(async () => {
         const key = await Crypto.importKey(message.key);
-        const data = await api.storage.local.get(['encryptedBackupSources', 'backupMasterWrap']);
+        const data = await api.storage.local.get(['encryptedBackupSources', 'backupMasterWrap', BACKUP_SOURCES_JOURNAL]);
         let authorizedContext = null;
         if (data.backupMasterWrap) {
           const ctx = await backupMasterContext(false);
           if (ctx.needsMigration || ctx.raw !== message.key) throw new Error('请先解锁主密码和存储源设置');
           authorizedContext = ctx;
+          data.encryptedBackupSources = ctx.config;
+          data.backupMasterWrap = ctx.wrap;
+          delete data[BACKUP_SOURCES_JOURNAL];
+        } else if (data[BACKUP_SOURCES_JOURNAL]) {
+          try { await recoverBackupSourcesJournal(data, key); }
+          catch (error) { backupMasterUnconfirmed = true; throw new Error('存储源设置恢复失败：' + errText(error)); }
         }
         let previous = [];
         if (data.encryptedBackupSources) {
@@ -3468,10 +3620,11 @@
               : active.type === 'webdav' ? { syncSource: null, syncSourceName: String(active.name || ''), webdavUrl: active.url, authType: 'basic', username: active.username || '', password: active.secret || '', token: '' }
               : { syncSource: active, syncSourceName: String(active.name || ''), webdavUrl: '', username: '', password: '', token: '' };
             if (settings.syncGroupEnabled) patch.syncGroupEnabled = !!active && sources.filter(source => source.syncMember).length > 1;
-            // Update both records in one storage call, under the settings
-            // queue. A failed settings write must not commit only the source.
-            await S.saveSettings(patch, { encryptedBackupSources: sealed });
-          } else await setLocalStorageConfirmed({ encryptedBackupSources: sealed }, '备份来源设置', () => { backupMasterUnconfirmed = true; });
+            // The encrypted undo journal makes partial source-only or paired
+            // source/settings commits recoverable, including worker interruption
+            // before read-back confirms the commit.
+            await saveBackupSourcesAndSettings(patch, sealed, key, sourceKdf);
+          } else await saveBackupSourcesAndSettings({}, sealed, key, sourceKdf);
         });
         if (groupChanged) requestSync().catch(() => undefined);
         return { ok: true, sources, revision: await backupSourcesRevision(sources) };

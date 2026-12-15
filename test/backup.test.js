@@ -1516,40 +1516,151 @@ test('锁定发生在来源验证之后、写入之前时不会修改来源或�
   }
 });
 
-test('同步源设置写入失败时不会单独提交加密来源修改', async () => {
+test('同步源与活动设置事务：写前拒绝、两种部分提交均回滚，提交后响应丢失由精确回读确认', async () => {
+  for (const commitMode of ['before', 'partial-settings', 'partial-config', 'after']) {
+    const afterCommit = commitMode === 'after';
+    const fake = loadBackground();
+    assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
+    const session = await fake.send({ type: 'backup:session' });
+    const source = s3({ id: 'object', enabled: true, sharedSync: true, backupGeneration: 'master' });
+    const initial = await fake.send({ type: 'backup:saveSources', key: session.key, kdf: session.kdf, revision: session.revision, sources: [source] });
+    assert.equal(initial.ok, true);
+    fake.store.set('settings', { syncSourceId: 'object', syncSource: source, syncSourceName: source.name, encryptVault: true });
+    const current = await fake.send({ type: 'backup:session' });
+    const oldConfig = JSON.stringify(fake.store.get('encryptedBackupSources'));
+    const oldSettings = JSON.stringify(globalThis.PwdmgStore.normalizeSettings(fake.store.get('settings')));
+    const set = fake.api.storage.local.set; let injected = false;
+    fake.api.storage.local.set = async data => {
+      if (data.settings && Object.prototype.hasOwnProperty.call(data, 'encryptedBackupSources') && !injected) {
+        injected = true;
+        if (commitMode === 'after') { await set(data); throw new Error('storage response lost after commit'); }
+        if (commitMode === 'partial-settings') { await set({ settings: data.settings }); throw new Error('partial settings commit'); }
+        if (commitMode === 'partial-config') { await set({ encryptedBackupSources: data.encryptedBackupSources }); throw new Error('partial source-config commit'); }
+        throw new Error('storage denied before commit');
+      }
+      return set(data);
+    };
+    try {
+      const result = await fake.send({ type: 'backup:saveSources', key: session.key, kdf: session.kdf, revision: current.revision, sources: [{ ...source, name: 'edited' }] });
+      assert.equal(injected, true);
+      assert.equal(result.ok, afterCommit, result.error);
+      if (!afterCommit) {
+        assert.match(result.error, /写入失败/);
+        assert.equal(JSON.stringify(fake.store.get('encryptedBackupSources')), oldConfig);
+        assert.equal(JSON.stringify(globalThis.PwdmgStore.normalizeSettings(fake.store.get('settings'))), oldSettings, commitMode + ' must restore only the source fields without losing other settings');
+        assert.equal(fake.store.has('backupSourcesJournal'), false, 'a confirmed rollback clears the undo journal');
+      } else {
+        assert.equal(fake.store.get('settings').syncSourceName, 'edited');
+        const config = JSON.parse(await C.decryptText(fake.store.get('encryptedBackupSources'), await C.importKey(session.key)));
+        assert.equal(config[0].name, 'edited');
+      }
+    } finally { fake.api.storage.local.set = set; }
+  }
+});
+
+test('没有活动同步源时，来源配置单项写入失败会通过事务日志回滚', async () => {
   const fake = loadBackground();
   assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
   const session = await fake.send({ type: 'backup:session' });
-  const source = s3({ id: 'object', enabled: true, sharedSync: true, backupGeneration: 'master' });
+  const source = s3({ id: 'source', enabled: true, sharedSync: true });
   const initial = await fake.send({ type: 'backup:saveSources', key: session.key, kdf: session.kdf, revision: session.revision, sources: [source] });
-  assert.equal(initial.ok, true);
-  fake.store.set('settings', { syncSourceId: 'object', syncSource: source, syncSourceName: source.name });
+  assert.equal(initial.ok, true, initial.error);
   const oldConfig = JSON.stringify(fake.store.get('encryptedBackupSources'));
-  const oldSettings = JSON.stringify(fake.store.get('settings'));
-  const set = fake.api.storage.local.set;
-  fake.api.storage.local.set = async data => { if (data.settings) throw new Error('storage denied'); return set(data); };
+  const originalSet = fake.api.storage.local.set; let injected = false;
+  fake.api.storage.local.set = async items => {
+    if (Object.prototype.hasOwnProperty.call(items, 'encryptedBackupSources') && !Object.prototype.hasOwnProperty.call(items, 'settings') && !injected) {
+      injected = true;
+      await originalSet({ encryptedBackupSources: { damaged: true } });
+      throw new Error('partial source-config-only commit');
+    }
+    return originalSet(items);
+  };
   try {
-    const result = await fake.send({ type: 'backup:saveSources', key: session.key, kdf: session.kdf, revision: initial.revision, sources: [{ ...source, name: 'edited' }] });
-    assert.equal(result.ok, false); assert.match(result.error, /storage denied/);
+    const result = await fake.send({ type: 'backup:saveSources', key: session.key, kdf: session.kdf, revision: initial.revision, sources: [{ ...source, name: 'Edited' }] });
+    assert.equal(result.ok, false);
+    assert.match(result.error, /写入失败/);
+    assert.equal(injected, true);
     assert.equal(JSON.stringify(fake.store.get('encryptedBackupSources')), oldConfig);
-    assert.equal(JSON.stringify(fake.store.get('settings')), oldSettings);
-  } finally { fake.api.storage.local.set = set; }
+    assert.equal(fake.store.has('backupSourcesJournal'), false);
+  } finally { fake.api.storage.local.set = originalSet; }
 });
 
-test('对象备份无流读取回退拒绝无效 UTF-8', async () => {
-  const original = global.fetch;
-  const bytes = Uint8Array.from([123, 34, 112, 34, 58, 34, 0xff, 34, 125]);
-  global.fetch = async () => ({ ok: true, status: 200, body: null, headers: new Headers({ 'content-length': String(bytes.byteLength) }), arrayBuffer: async () => bytes.buffer });
-  try { await assert.rejects(P.transfer(s3(), 'restore'), /有效 UTF-8/); }
-  finally { global.fetch = original; }
+test('存储源事务回滚日志保留到重启后恢复，并在恢复前暂停同步', async () => {
+  const fake = loadBackground();
+  assert.equal((await fake.send({ type: 'vault:enableEncryption', password: 'master-password' })).ok, true);
+  const session = await fake.send({ type: 'backup:session' });
+  assert.equal(session.ok, true, session.error);
+  const source = {
+    id: 'dav', name: 'Original', type: 'webdav', url: 'https://dav.example/vault.json',
+    enabled: true, sharedSync: true, syncConsent: true, username: '', secret: '',
+  };
+  const initial = await fake.send({ type: 'backup:saveSources', key: session.key, kdf: session.kdf, revision: session.revision, sources: [source] });
+  assert.equal(initial.ok, true, initial.error);
+  fake.store.set('settings', {
+    syncSourceId: source.id, syncSourceName: source.name, syncGroupEnabled: false,
+    webdavUrl: source.url, webdavRotationConsent: '', authType: 'none', encryptVault: true,
+  });
+  const oldConfig = JSON.stringify(fake.store.get('encryptedBackupSources'));
+  const oldSettings = JSON.stringify(globalThis.PwdmgStore.normalizeSettings(fake.store.get('settings')));
+  const originalSet = fake.api.storage.local.set;
+  let commitAttempt = 0;
+  fake.api.storage.local.set = async items => {
+    if (items.settings && Object.prototype.hasOwnProperty.call(items, 'encryptedBackupSources')) {
+      commitAttempt++;
+      if (commitAttempt === 1) {
+        await originalSet({ settings: items.settings });
+        throw new Error('partial source-settings commit');
+      }
+      if (commitAttempt === 2) throw new Error('rollback storage unavailable');
+    }
+    return originalSet(items);
+  };
+  const oldFetch = global.fetch; let remoteCalls = 0;
+  global.fetch = async () => { remoteCalls++; throw new Error('remote I/O must remain blocked while the journal is unresolved'); };
+  try {
+    const attempted = await fake.send({ type: 'backup:saveSources', key: session.key, kdf: session.kdf, revision: initial.revision, sources: [{ ...source, name: 'Edited' }] });
+    assert.equal(attempted.ok, false);
+    assert.match(attempted.error, /回滚结果未确认/);
+    assert.equal(commitAttempt, 2);
+    assert.ok(fake.store.get('backupSourcesJournal'));
+    assert.notEqual(JSON.stringify(globalThis.PwdmgStore.normalizeSettings(fake.store.get('settings'))), oldSettings);
+    assert.equal(JSON.stringify(fake.store.get('encryptedBackupSources')), oldConfig);
+    const paused = await fake.send({ type: 'vault:sync' });
+    assert.equal(paused.ok, false);
+    assert.equal(paused.pending, true);
+    assert.equal(remoteCalls, 0, 'sync cannot contact a remote while active settings and encrypted sources may disagree');
+  } finally {
+    fake.api.storage.local.set = originalSet;
+    global.fetch = oldFetch;
+  }
+
+  const restarted = loadBackground({ store: fake.store, session: fake.session, alarms: fake.alarms });
+  const recovered = await restarted.send({ type: 'backup:session' });
+  assert.equal(recovered.ok, true, recovered.error);
+  assert.equal(restarted.store.has('backupSourcesJournal'), false);
+  assert.equal(JSON.stringify(restarted.store.get('encryptedBackupSources')), oldConfig);
+  assert.equal(JSON.stringify(globalThis.PwdmgStore.normalizeSettings(restarted.store.get('settings'))), oldSettings);
+  assert.equal(recovered.sources[0].name, 'Original');
 });
 
-test('无流备份响应缺少 Content-Length 时拒绝 arrayBuffer 读取', async () => {
+test('对象备份无流读取即使声明长度也拒绝 arrayBuffer 分配', async () => {
   const original = global.fetch; let arrayBufferCalls = 0;
-  global.fetch = async () => ({ ok: true, status: 200, body: null, headers: new Headers(), arrayBuffer: async () => { arrayBufferCalls++; return new TextEncoder().encode('{"encrypted":true}').buffer; } });
+  const bytes = Uint8Array.from([123, 34, 112, 34, 58, 34, 0xff, 34, 125]);
+  global.fetch = async () => ({ ok: true, status: 200, body: null, headers: new Headers({ 'content-length': String(bytes.byteLength) }), arrayBuffer: async () => { arrayBufferCalls++; return bytes.buffer; } });
   try {
     await assert.rejects(P.transfer(s3(), 'restore'), error => error.code === 'unsafe-size');
-    assert.equal(arrayBufferCalls, 0, '未声明长度时不能先分配完整响应体');
+    assert.equal(arrayBufferCalls, 0, 'Content-Length 不能替代实际流式字节上限');
+  } finally { global.fetch = original; }
+});
+
+test('无流备份响应缺少或低报 Content-Length 时拒绝 arrayBuffer 读取', async () => {
+  const original = global.fetch; let arrayBufferCalls = 0;
+  try {
+    for (const headers of [new Headers(), new Headers({ 'content-length': '2' })]) {
+      global.fetch = async () => ({ ok: true, status: 200, body: null, headers, arrayBuffer: async () => { arrayBufferCalls++; return new TextEncoder().encode('{"encrypted":true}').buffer; } });
+      await assert.rejects(P.transfer(s3(), 'restore'), error => error.code === 'unsafe-size');
+    }
+    assert.equal(arrayBufferCalls, 0, '缺失或不可信长度时不能先分配完整响应体');
   } finally { global.fetch = original; }
 });
 
@@ -1570,7 +1681,7 @@ test('无流备份响应 Content-Length 超限时先取消并拒绝，不读取�
   } finally { global.fetch = original; }
 });
 
-test('无流备份响应实际字节超过声明或上限时在解析前拒绝', async () => {
+test('无流备份响应低报 Content-Length 时 fail closed 且不分配完整响应体', async () => {
   const original = global.fetch; let arrayBufferCalls = 0;
   const oversized = new Uint8Array(10 * 1024 * 1024 + 1);
   global.fetch = async () => ({
@@ -1579,8 +1690,8 @@ test('无流备份响应实际字节超过声明或上限时在解析前拒绝',
     arrayBuffer: async () => { arrayBufferCalls++; return oversized.buffer; },
   });
   try {
-    await assert.rejects(P.transfer(s3(), 'restore'), error => error.code === 'too-large');
-    assert.equal(arrayBufferCalls, 1);
+    await assert.rejects(P.transfer(s3(), 'restore'), error => error.code === 'unsafe-size');
+    assert.equal(arrayBufferCalls, 0, '检测大小前不得申请完整且可能过大的响应体');
   } finally { global.fetch = original; }
 });
 
