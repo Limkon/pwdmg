@@ -29,6 +29,10 @@ test('后台内部多源：主源离线时其他源同步，恢复后合并；�
   let result = await fake.send({type: 'vault:sync'});
   assert.equal(result.ok, true, result.error); assert.equal(result.pending, true);
   assert.equal(result.sources.find(s => s.id === '0').ok, false);
+  assert.deepEqual(result.syncReport, { total: 2, succeeded: 1, failed: 1, unknown: 0 });
+  assert.match(result.error, /多源同步结果（共 2 个来源）：成功 1，失败 1，状态未确认 0/);
+  assert.match(result.error, /WebDAV「source0」.*first\.example.*读取失败/);
+  assert.match(result.error, /WebDAV「source1」.*second\.example.*：成功/);
   assert.ok(servers[1].latestSlot('/vault.json'));
   assert.equal(fake.alarms.has('pwdmg-retry'), true);
   assert.doesNotMatch(JSON.stringify(fake.store.get('encryptedBackupSources')), /secret-pass/);
@@ -67,6 +71,50 @@ test('后台内部多源：主源离线时其他源同步，恢复后合并；�
     const client = M.create({name: source.name, type: 'webdav', mainSync: true, url: source.url}, P, C, V);
     assert.deepEqual((await client.read(newKey)).vault.entries.map(e => e.username).sort(), ['local', 'other']);
   }
+});
+
+test('多源同步报告全部失败时指出参与来源并明确计数', async t => {
+  const original = global.fetch;
+  global.fetch = async () => { throw new TypeError('network unavailable'); };
+  t.after(() => { global.fetch = original; });
+  const fake = loadBackground();
+  assert.equal((await fake.send({type: 'vault:enableEncryption', password: 'master-password'})).ok, true);
+  const session = await fake.send({type: 'backup:session'});
+  const sources = [
+    {id: 'dav-home', name: '家用 DAV', type: 'webdav', sharedSync: true, syncMember: true, syncConsent: true, url: 'https://home.example/vault.json'},
+    {id: 'dav-office', name: '办公 DAV', type: 'webdav', sharedSync: true, syncMember: true, syncConsent: true, url: 'https://office.example/vault.json'},
+  ];
+  fake.store.set('encryptedBackupSources', await C.encryptText(JSON.stringify(sources), await C.importKey(session.key), session.kdf));
+  fake.store.set('settings', {syncSourceId: 'dav-home', syncSourceName: '家用 DAV', webdavUrl: sources[0].url,
+    webdavRotationConsent: sources[0].url, syncGroupEnabled: true, encryptVault: true});
+
+  const result = await fake.send({type: 'vault:sync'});
+  assert.equal(result.ok, false);
+  assert.equal(result.pending, true);
+  assert.deepEqual(result.syncReport, { total: 2, succeeded: 0, failed: 2, unknown: 0 });
+  assert.match(result.error, /多源同步结果（共 2 个来源）：成功 0，失败 2，状态未确认 0/);
+  assert.match(result.error, /WebDAV「家用 DAV」.*读取失败/);
+  assert.match(result.error, /WebDAV「办公 DAV」.*读取失败/);
+  assert.equal(result.sources.filter(source => source.ok).length, 0);
+  assert.equal((await fake.send({type: 'vault:list'})).lastError, result.error);
+});
+
+test('单源同步超时明确指出仅尝试的主同步源', async t => {
+  const original = global.fetch;
+  global.fetch = async (url, options) => {
+    if (options.method === 'GET') throw new DOMException('signal timed out', 'TimeoutError');
+    return new Response('', {status: 404});
+  };
+  t.after(() => { global.fetch = original; });
+  const fake = loadBackground();
+  const url = 'https://primary.example/vault.json';
+  fake.store.set('settings', {webdavUrl: url, syncSourceName: '主库 DAV', webdavRotationConsent: url, authType: 'none'});
+  const result = await fake.send({type: 'vault:sync'});
+  assert.equal(result.ok, false);
+  assert.match(result.error, /本轮仅尝试 1 个主同步源/);
+  assert.match(result.error, /WebDAV「主库 DAV」.*primary\.example/);
+  assert.match(result.error, /读取远端阶段未完成/);
+  assert.doesNotMatch(result.error, /远端可能已收到写入/);
 });
 
 test('多源逐来源写入：单个槽 PUT 失败时其他来源可提交，本地合并保留并在重试补齐', async t => {

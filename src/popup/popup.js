@@ -47,6 +47,11 @@
     setStatus(text, { error: isError });
   }
 
+  function syncFailureText(error) {
+    const text = String(error || '未知错误');
+    return /^(多源|单源)同步结果/.test(text) ? text : '同步失败：' + text;
+  }
+
   async function copyText(text) {
     try {
       await navigator.clipboard.writeText(text);
@@ -162,7 +167,7 @@
     }
     if (res.lastError) {
       banner.hidden = false;
-      text.textContent = '同步失败：' + res.lastError;
+      text.textContent = syncFailureText(res.lastError);
       action.hidden = false;
       action.textContent = '打开设置';
       action.onclick = openOptions;
@@ -193,7 +198,7 @@
       return;
     }
     if (res.lastError) {
-      setPersistentStatus('同步失败：' + res.lastError + tail, true);
+      setPersistentStatus(syncFailureText(res.lastError) + tail, true);
       return;
     }
     const parts = [];
@@ -558,10 +563,10 @@
         return;
       }
       if (res.ok) {
-        setStatus(res.pending && res.error ? '部分来源失败，将自动重试：' + res.error : '同步完成 · ' + (res.entries || 0) + ' 个账号' + (res.pending ? '；本地变更待同步' : ''), { transient: true });
+        setStatus(res.pending && res.error ? res.error + '；失败来源将自动重试。' : '同步完成 · ' + (res.entries || 0) + ' 个账号' + (res.pending ? '；本地变更待同步' : ''), { transient: true });
         await load();
       } else {
-        setStatus('同步失败：' + (res.error || '未知错误'), { error: true });
+        setStatus(syncFailureText(res.error), { error: true });
       }
     } catch (error) {
       setStatus('同步失败：' + (error && error.message ? error.message : error), { error: true });

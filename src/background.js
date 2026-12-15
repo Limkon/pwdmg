@@ -109,6 +109,58 @@
     return err.message || String(err);
   }
 
+  function syncSourceLabel(source) {
+    const type = String(source && source.type || 'webdav').toLowerCase();
+    const typeName = ({ webdav: 'WebDAV', s3: 'S3', r2: 'R2', telegram: 'Telegram' })[type] || '存储源';
+    let name = String(source && source.name || '').trim().replace(/[\r\n\u2028\u2029]+/g, ' ');
+    let host = '';
+    if (type === 'webdav') {
+      try { host = new URL(source && source.url).host; } catch (_) { /* legacy or invalid URL */ }
+    }
+    if (!name) name = host || '未命名';
+    return `${typeName}「${name}」${host && name !== host ? `（${host}）` : ''}`;
+  }
+
+  function primarySyncSourceLabel(settings) {
+    const source = settings && settings.syncSource
+      ? Object.assign({}, settings.syncSource, { name: settings.syncSource.name || settings.syncSourceName || '主同步源' })
+      : { type: 'webdav', url: settings && settings.webdavUrl, name: settings && settings.syncSourceName || '旧版主同步源' };
+    return syncSourceLabel(source);
+  }
+
+  function singleSyncFailure(settings, phase, error) {
+    return `单源同步结果：本轮仅尝试 1 个主同步源（${primarySyncSourceLabel(settings)}）；${phase}阶段未完成：${error}`;
+  }
+
+  function summarizeGroupSync(sources, statuses) {
+    const statusById = new Map((statuses || []).map(status => [status.id, status]));
+    const sourceStatuses = (sources || []).map(source => {
+      const status = statusById.get(source.id);
+      return {
+        id: source.id,
+        name: String(source.name || ''),
+        type: String(source.type || 'webdav'),
+        label: syncSourceLabel(source),
+        ok: status ? !!status.ok : null,
+        phase: status && status.phase || 'unknown',
+        error: status && !status.ok ? errText(status.error) : status ? '' : '本轮未收到该来源状态',
+      };
+    });
+    const succeeded = sourceStatuses.filter(status => status.ok === true).length;
+    const failed = sourceStatuses.filter(status => status.ok === false).length;
+    const unknown = sourceStatuses.filter(status => status.ok === null).length;
+    const total = sourceStatuses.length;
+    const phaseName = phase => phase === 'read' ? '读取' : phase === 'write' ? '写入' : '同步';
+    const details = sourceStatuses.map(status => {
+      const outcome = status.ok === true ? '成功'
+        : status.ok === false ? phaseName(status.phase) + '失败'
+          : '状态未确认';
+      return `${status.label}：${outcome}${status.error ? `（${status.error}）` : ''}`;
+    });
+    const message = `多源同步结果（共 ${total} 个来源）：成功 ${succeeded}，失败 ${failed}，状态未确认 ${unknown}。${details.join('；')}`;
+    return { total, succeeded, failed, unknown, message, sources: sourceStatuses };
+  }
+
   function lockedError(message) {
     const err = new Error(message || '密码库已加密，请先解锁');
     err.code = 'locked';
@@ -1326,23 +1378,22 @@
         } finally { lockInProgress = false; }
         notifyTabs().catch(() => undefined);
       }
-      const failures = result.statuses.filter(status => !status.ok);
+      const report = summarizeGroupSync(sources, result.statuses);
+      const unresolved = report.failed > 0 || report.unknown > 0;
       const localChanged = (c.rev || 0) !== checkpointRev;
-      c.dirty = result.pending || localChanged;
+      c.dirty = result.pending || unresolved || localChanged;
       c.lastSyncAt = result.ok ? U.nowIso() : c.lastSyncAt;
-      c.lastError = failures.length ? failures.map(status => {
-        const source = sources.find(item => item.id === status.id);
-        return (source ? source.name : status.id) + '：' + errText(status.error);
-      }).join('；') : null;
-      if (!result.ok && !c.lastError) c.lastError = '没有可用的同步源';
-      if (failures.length) { consecutiveFailures += 1; scheduleRetry(); }
+      c.lastError = unresolved ? report.message : null;
+      if (unresolved) { consecutiveFailures += 1; scheduleRetry(); }
       else consecutiveFailures = 0;
       await persist();
       if (restoring && result.ok && !result.pending) await removeLocalStorageConfirmed('syncGroupRestore', '多源恢复日志', () => { groupRestoreUnconfirmed = true; });
       await refreshBadge();
       if (localChanged) scheduleFollowUpSync();
       return { ok: result.ok, configured: true, pending: !!c.dirty, entries: c.vault.entries.length,
-        lastSyncAt: c.lastSyncAt, rekeyCompleted, disableCompleted, error: c.lastError, sources: result.statuses.map(status => ({ id: status.id, ok: status.ok, phase: status.phase, error: status.ok ? '' : errText(status.error) })) };
+        lastSyncAt: c.lastSyncAt, rekeyCompleted, disableCompleted, error: c.lastError,
+        syncReport: { total: report.total, succeeded: report.succeeded, failed: report.failed, unknown: report.unknown },
+        sources: report.sources };
     } catch (err) {
       if (err && err.code === 'vault-commit-in-progress') {
         consecutiveFailures += 1;
@@ -1381,10 +1432,12 @@
 
     const startRev = c.rev || 0;
     const changedMeanwhile = () => (c.rev || 0) !== startRev;
+    let syncPhase = '准备';
 
     try {
       const client = syncClient(settings);
       const key = c.key || (await getKey(c));
+      syncPhase = '读取远端';
       const first = await readRemoteVault(client, key);
       if (vaultCommitInProgress) throw vaultCommitError();
       if (first.fallback) c.notice = '部分同步历史无法验证，已回退到可用版本；请保留所有远端文件并检查数据。';
@@ -1399,9 +1452,11 @@
         // unlock merges it and persists the result under the remote key.
         if (c.cipher) await persist();
         await refreshBadge();
-        return { ok: false, configured: true, locked: true, error: '远端密码库已加密，请先解锁。本地已有数据在解锁合并前仍保留原状态。' };
+        return { ok: false, configured: true, locked: true,
+          error: `${primarySyncSourceLabel(settings)} 上的远端密码库已加密，请先解锁。本地已有数据在解锁合并前仍保留原状态。` };
       }
 
+      syncPhase = '合并本地数据';
       // 远端是明文、本地也没有任何加密参数：主密码加密实际上已经不存在了。
       // 继续抛“缺少加密参数”只会让密码库彻底不可用，这里降级为明文并提示。
       if (!first.encrypted && !c.kdf && !c.cipher && (settings.encryptVault || c.encrypted)) {
@@ -1448,6 +1503,7 @@
         c.vault.entries.length > 0 || Object.keys(c.vault.tombstones || {}).length > 0;
       const remoteMissing = !first.exists && localHasData;
       if (c.dirty || remoteMissing) {
+        syncPhase = '写入远端';
         const pushed = await pushMerged(client, settings, c.vault, first, {
           encrypted: c.encrypted,
           key: c.key,
@@ -1477,6 +1533,7 @@
         if (c.notice && /远端同步历史无法验证|远端密码库已重加密|本地已解锁，但远端密码库无法验证/.test(c.notice)) c.notice = '';
       }
       consecutiveFailures = 0;
+      syncPhase = '确认本地状态';
       await persist();
       await refreshBadge();
       if (c.dirty) scheduleFollowUpSync();
@@ -1505,15 +1562,15 @@
         // A remote verification failure does not invalidate the local key.
         // Preserve access to local data; never write the unverifiable remote.
         c.remoteKeyConflict = true;
-        c.lastError = '远端同步历史无法验证（可能密码不同或文件损坏），已停止同步，本地仍保持解锁。请先保留数据；可锁定后使用当前主密码重新解锁以检查远端。';
+        c.lastError = singleSyncFailure(settings, '读取远端', '远端同步历史无法验证（可能密码不同或文件损坏）；已停止写入，本地仍保持解锁。请先保留数据，可锁定后使用当前主密码重新解锁以检查远端');
         c.notice = c.lastError;
       } else {
-        c.lastError = message;
+        c.lastError = singleSyncFailure(settings, syncPhase, message);
         consecutiveFailures += 1;
       }
       await persist();
       await refreshBadge();
-      return { ok: false, configured: true, locked: code === 'locked', error: code === 'bad-key' ? c.lastError : message, code: code || 'error' };
+      return { ok: false, configured: true, locked: code === 'locked', error: code === 'locked' ? message : c.lastError, code: code || 'error' };
     }
   }
 
