@@ -148,7 +148,9 @@
   }
   // Shared sources use distinct objects; legacy backup sources keep their old path.
   function backupUrl(url) {
-    const u = https(url);
+    // WebDAV loopback-HTTP development exception applies here too; using the
+    // strict https() check made localhost backup sources impossible to save.
+    const u = webdavEndpoint(url);
     const path = u.pathname;
     if (!path || path.endsWith('/')) throw new Error('请输入主密码库文件地址');
     const slash = path.lastIndexOf('/'), dot = path.lastIndexOf('.');
@@ -332,7 +334,7 @@
   // Fixed names make history discoverable without directory listing or MOVE.
   // The old single-file backup is never modified by this protocol.
   function rotationUrls(source) {
-    const base = source.mainSync ? new URL(source.url).href : source.sharedSync ? backupUrl(source.url) : https(source.url).href;
+    const base = source.mainSync ? webdavTransport(source.url).href : source.sharedSync ? backupUrl(source.url) : webdavEndpoint(source.url).href;
     const u = new URL(base), dot = u.pathname.lastIndexOf('.'), slash = u.pathname.lastIndexOf('/');
     const stem = dot > slash ? u.pathname.slice(0, dot) : u.pathname;
     const ext = dot > slash ? u.pathname.slice(dot) : '.json';

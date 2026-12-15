@@ -1,6 +1,6 @@
 # 代码审计记录
 
-审计日期：2026-12-13（增量复核）。范围：浏览器扩展运行时代码（后台、内容脚本、弹窗、设置页、共享库）、两个 manifest、构建及发布脚本，以及现有自动化测试。依赖检查使用 `npm audit`。本记录基于源码审阅和本地测试，不是形式化验证或第三方安全认证；**不能据此断言每个逻辑分支都已被执行或所有缺陷均已发现**。已使用真实无头 Chromium 进行内容脚本的局部交互冒烟测试（扩展 API 为模拟）；完整扩展在真实浏览器中的集成以及真实 WebDAV、S3、R2、Telegram 服务端到端测试仍需进行。
+审计日期：2026-12-13（增量复核）。范围：浏览器扩展运行时代码（后台、内容脚本、弹窗、设置页、共享库）、两个 manifest、构建及发布脚本，以及现有自动化测试。依赖检查使用 `npm audit`。本记录基于源码审阅和本地测试，不是形式化验证或第三方安全认证；**不能据此断言每个逻辑分支都已被执行或所有缺陷均已发现**。此前已使用真实无头 Chromium 进行内容脚本的局部交互冒烟测试（扩展 API 为模拟）；本轮另据用户提供的本地验证记录，Chromium 扩展 E2E 16/16、协议 mock 29/29 通过（未在此 sandbox 独立复跑）。Firefox E2E 按用户决定后续验证；真实 WebDAV、S3、R2、Telegram 服务端到端测试仍需进行。
 
 ## 分支审计进展（持续更新）
 
@@ -9,12 +9,12 @@
 | 模块 / 审阅范围 | 源码审阅（0–1） | 自动化测试（0–1） | 真实环境验证（0–1） | 小计 / 3 |
 |---|---|---|---|---:|
 | 1. 后台密码库、密钥与持久化安全（`src/background.js`、`src/shared/store.js`） | **1** — 复核缓存提交、锁定/解锁、改密、加密切换、恢复及存储源设置事务路径；非逐行形式化验证 | **1** — `test/storage-faults.test.js` 覆盖读取/写入失败、响应丢失、回读不确定、journal 清理/重启恢复；新增来源事务写前拒绝、两种部分提交回滚及重启恢复测试 | **0** — Chrome/Firefox 真正 storage 与 service worker 中断未实测 | **2 / 3** |
-| 2. 共享加密、数据模型、CSV 与时间语义（`crypto.js`、`vault.js`、`csv.js`、`util.js`） | **1** — 复核 KDF/信封、严格解析、字段/删除标记、时间戳和输入边界 | **1** — 测试覆盖无效 UTF-8、畸形信封/记录、CSV 歧义、时间/墓碑边界；本轮完整 `npm run verify` 的 508/508 测试通过 | **0** — 多设备时钟偏差、真实长期离线合并未实测 | **2 / 3** |
+| 2. 共享加密、数据模型、CSV 与时间语义（`crypto.js`、`vault.js`、`csv.js`、`util.js`） | **1** — 复核 KDF/信封、严格解析、字段/删除标记、时间戳和输入边界 | **1** — 测试覆盖无效 UTF-8、畸形信封/记录、CSV 歧义、时间/墓碑边界；本轮完整 `npm run verify` 的 510/510 测试通过 | **0** — 多设备时钟偏差、真实长期离线合并未实测 | **2 / 3** |
 | 3. 单源同步（`webdav.js`、`main-sync.js`、后台 `performSync`/写入路径） | **1** — 复核 HTTPS/重定向、条件写入、历史槽、合并与不确定本地状态门控 | **1** — 模拟 WebDAV/ETag、冲突、大小/UTF-8 和故障回归覆盖所列风险 | **0** — 真实 WebDAV 服务与浏览器网络栈未验证 | **2 / 3** |
 | 4. 多源同步与迁移（`multi-sync.js`、后台组同步/rekey/restore/disable/checkpoint） | **1** — 复核逐来源读写、失败保留、持久恢复日志及本地提交门控 | **1** — `test/background-multi-sync.test.js`、`test/storage-faults.test.js` 覆盖逐源部分失败、并发、恢复/改密/关闭加密及重启；本轮相关故障测试组 131/131 通过 | **0** — 多设备及真实 WebDAV/S3/R2 组同步未验证 | **2 / 3** |
 | 5. 备份、来源配置与 provider（`backup-providers.js`、后台来源处理、`options/backup.js`） | **1** — 复核来源 ID/revision、加密配置和活动设置事务 journal、历史槽、锁与读取上限 | **1** — `test/backup.test.js` 覆盖活动设置+来源配置写前失败、两种部分写入、恢复/重启和 config-only 回滚；WebDAV/S3/R2/Telegram 均为模拟 | **0** — 真实云服务/Telegram 兼容性未验证 | **2 / 3** |
 | 6. 设置页、弹窗与多页面状态（`options.js`、`popup.js`、`backup.js`） | **0.5** — 复核锁定清理、过期响应、跨页刷新、快开关和来源编辑的关键异步路径 | **1** — `test/pages.test.js` / `test/backup.test.js` 的 jsdom 回归覆盖已列行为 | **0** — Chrome/Firefox 实际焦点、剪贴板、消息和页面生命周期未集成验证 | **1.5 / 3** |
-| 7. 内容脚本与页面 DOM（`src/content/content.js`） | **1** — 复核表单推断、可信事件、iframe/SPA、open shadow DOM、锁定及扫描分片 | **1** — `test/content.test.js` 42/42 覆盖列明回归，完整验证时会再次执行 | **0.5** — 有 Headless Chromium 局部冒烟，但扩展 API 为模拟、未加载完整扩展 | **2.5 / 3** |
+| 7. 内容脚本与页面 DOM（`src/content/content.js`） | **1** — 复核表单推断、可信事件、iframe/SPA、open shadow DOM、锁定及扫描分片 | **1** — `test/content.test.js` 42/42 覆盖列明回归，完整验证时会再次执行 | **0.5** — 用户报告 Chromium 扩展 E2E 16/16；Firefox 尚未验证，外部报告未在此 sandbox 重跑 | **2.5 / 3** |
 | 8. Manifest、构建、发布与 GitHub workflow（`manifest*.json`、`scripts/`、`.github/workflows/`） | **1** — 复核权限、Action SHA、发布步骤、tag/version 和产物校验 | **1** — `test/build.test.js` / `test/audit.test.js` 有版本、ZIP、workflow 权限静态防回退检查 | **0** — GitHub Actions 实际运行、失败重跑和真实 Release 未验证 | **2 / 3** |
 
 本轮审计补充了存储源配置/活动设置的加密撤销日志：活动设置和加密来源配置在同一提交队列内写入；日志覆盖提交前状态，写入失败时回滚，恢复仍不确定时暂停同步并在解锁后/重启后恢复。无流读取现在 fail-closed，不再先调用完整 `arrayBuffer()` 再检查大小。上述自动化证据仍不覆盖所有 storage API、全部并发组合或真实浏览器/云服务。WebDAV HTTP 边界、Release workflow 的 Action SHA/权限收敛及 shell 注入边界整改也已完成；本地和外部验证结果分开列于下文。`npm audit` 的 0 个漏洞仅反映当前 lockfile 和检查时的漏洞数据库，不代表项目自身无漏洞。
@@ -167,16 +167,16 @@
 1. **浏览器本地存储与 service worker 生命周期（对应缓存/安全状态类别）。** 在独立 Chrome 和 Firefox 测试配置文件载入构建产物，创建虚构条目；依次启用加密、锁定/解锁、改密、重启浏览器和重新打开扩展，核对条目仍可解密且锁定后界面无密码。若需验证存储失败/提交边界，使用只含虚构数据的隔离开发副本与故障注入，不要直接修改日常配置文件；记录 service worker 被停止后操作的返回状态及重启恢复结果。
 2. **多设备时间偏差与离线合并（对应密码库/CSV/时间语义类别）。** 使用两个或更多测试配置文件，插入、修改、离线删除虚构条目后逐台联网同步；再于可还原的虚拟机中改变系统时钟制造偏差，确认重复同步后的条目和删除状态一致，并恢复正确时钟。额外测试超过 180 天墓碑的场景；不要为此调整日常使用设备的时钟。
 3. **真实 WebDAV、S3/R2 与 Telegram 服务协议（对应备份提供程序类别）。** 为每种服务建立一次性测试目录、bucket 或 bot/chat，仅上传虚构库；分别执行连接检查、备份、恢复和历史轮换，检查服务端实际条件头/ETag、锁、权限、限流响应及下载结果。WebDAV 和对象存储必须使用 HTTPS；验证明文 HTTP 不会被允许。不要用真实密码库验证服务兼容性。
-4. **Chrome/Firefox 页面与浏览器 API（对应弹窗/设置页类别）。** 在两个浏览器中分别测试弹窗和设置页同时打开、键盘焦点、剪贴板复制、锁定通知、旧页面/快速开关、关闭页面后异步响应等流程；每次切换浏览器都重新载入对应构建产物，并确认两端锁定界面均清空敏感内容。
+4. **Firefox 页面与浏览器 API（对应弹窗/设置页类别）。** 用户报告的 Chromium 扩展 E2E 为 16/16；Firefox 尚未验证。后续在 Firefox 中测试弹窗和设置页同时打开、键盘焦点、剪贴板复制、锁定通知、旧页面/快速开关、关闭页面后异步响应等流程，并确认锁定界面清空敏感内容。
 5. **真实站点 DOM、iframe、SPA 与 shadow DOM（对应内容脚本类别）。** 先用本地/预发布测试站点和虚构凭据覆盖普通登录表单、重渲染、SPA 导航、同源/跨域 iframe、open/closed shadow DOM 和密码框掩码；确认自动提示/填充边界与错误信息符合预期。不要在生产账号或真实登录页面上注入测试密码。
 6. **GitHub Actions 权限与失败重跑（对应 workflow 类别）。** 当本分支可在 GitHub 上运行后，从 Actions 手动运行“打包发布”并选择该分支；确认 build 成功、构建产物存在、Release job 被跳过且没有新 Release。检查 workflow 权限配置为 build 只读、Release 写权限仅在推送 tag 时生效；如需验证失败重跑，请使用不含敏感数据的测试变更。只有获批的新版本 tag 推送后才验证真实 Release job，不要重用 `v1.9.0`。
-7. **完整打包扩展的端到端链路及商店材料（对应集成/发布类别）。** 分别将 `dist/chrome`、`dist/firefox` 载入干净的目标浏览器，用虚构数据走完新增、锁定、同步、备份与恢复；按 SHA256 校验 ZIP。正式发布前再核对商店权限、数据流和隐私问卷与实际实现一致；这一步不等于已获商店审核或批准。
+7. **Firefox 打包扩展 E2E 与商店材料（对应集成/发布类别）。** 用户报告 Chromium 扩展 E2E 16/16；Firefox 后续在干净配置文件中载入 `dist/firefox`，用虚构数据走完新增、锁定、同步、备份与恢复，并按 SHA256 校验 ZIP。正式发布前再核对商店权限、数据流和隐私问卷与实际实现一致；这一步不等于已获商店审核或批准。
 
 ## 验证与覆盖范围
 
 - `npm run verify` 执行静态检查、全部 Node 测试和 Chrome/Firefox 构建；它不包含独立覆盖率报告或多设备随机收敛试验，这些补充检查不计入本轮最终验证。
 - 历史验证记录（2026-12-13）：较早一次 `npm run verify` 检查 46 个 JS、3 个 JSON，465/465 测试通过，Chrome/Firefox 各构建 24 个文件（153.2 KB）；再后一轮为 478/478，Chrome/Firefox 各 24 个文件（157.4 / 157.5 KB），并单独记录过 `test/backup.test.js` 94/94、`test/pages.test.js` 27/27、`npm audit` 0 漏洞、`version:check` 为 `v1.9.0` 和 `git diff --check` 通过。上述均为历史结果，当前依据见本节最后的本轮复验记录。
-- 局部真实浏览器冒烟：Headless Chromium 158，使用 `scripts/browser-smoke.cjs` 与模拟扩展 API；验证可信点击保存、合成提交拒绝、锁定后拒绝填充。没有加载真实扩展，也没有覆盖 Firefox 或服务端。脚本需另外提供 Puppeteer Core 和 Chromium，不属于默认依赖。
+- 局部真实浏览器冒烟：Headless Chromium 158，使用 `scripts/browser-smoke.cjs` 与模拟扩展 API；验证可信点击保存、合成提交拒绝、锁定后拒绝填充。另据用户提供，本地 Chromium 扩展 E2E 16/16、协议 mock 29/29 通过；此报告未在本 sandbox 独立重跑，Firefox 与真实服务端仍未验证。脚本需另外提供 Puppeteer Core 和 Chromium，不属于默认依赖。
 - 新增回归测试覆盖加密快照、失败拉取、发送方限制、条件创建、缺失 ETag、默认域名隔离、停滞响应、共享模式、并发强制上传、锁定改密、合成事件、待确认密码清理响应丢失后的重新解锁，以及无 `Content-Length`/声明超限的 Telegram API JSON 响应取消。
 - Node 内建覆盖率报告只涵盖其能够追踪的文件；jsdom 通过 `eval` 执行的页面脚本以及外部服务/真实浏览器行为不能简单用该数字代表。覆盖率不是逐分支人工审计完成的证据。
 
@@ -206,9 +206,9 @@
   1. 本轮新增故障注入覆盖存储源配置/活动设置的写前失败、两种部分提交、响应丢失、回滚失败后重启恢复与恢复前暂停同步；多源改密/关闭加密及备份密钥 journal 也有代表性清理测试。仍未对每个直接 `storage.local/session.get/set/remove` 调用、所有迁移日志清理时序和每个 service worker 中断点做穷尽故障注入；真实浏览器 storage 语义须实测。
   2. `src/shared/backup-providers.js` 与 `src/shared/webdav.js` 的无流式读取现 fail closed，拒绝完整 `arrayBuffer()` 回退；剩余问题是 Chrome/Firefox 及各 provider 是否在实际响应中提供支持的流，需在真实浏览器/服务环境验证，不得把不支持流式读取的响应退回到不受限分配。
 - **内容脚本扫描待办已完成：**`src/content/content.js` 对 light DOM 与 open shadow roots 共用 256 节点/6ms 协作式分片预算，并加入大型页面末尾 shadow root 与 CSS-only 掩码变化测试；完整 `test/content.test.js` 已通过。预算限制单片耗时，不限制超大页面的累计节点数或扫描总时长。
-- **PR 状态（2026-12-13 复核）：**已更新现有 [PR #25](https://github.com/Limkon/pwdmg/pull/25)，head 为 `arena/4b2c73f2-pwdmg`，目标为 `main`；GitHub 当前报告 `OPEN`、`MERGEABLE`、`CLEAN`，未报告 checks。本轮复用该 PR，未另建 PR。
+- **PR 状态（合并前复核，2026-12-13）：**本轮复用现有 [PR #25](https://github.com/Limkon/pwdmg/pull/25)，head 为 `arena/4b2c73f2-pwdmg`，目标为 `main`；合并前 GitHub 报告 `OPEN`、`MERGEABLE`、`CLEAN`，未报告 checks。用户要求随后合并；未另建 PR。
 - **正式发布状态：未就绪，且未发布。** 合并 PR 只整合源码，不会自动创建 Release。`v1.9.0` tag 不得重用；新版本号须由用户决定。当前版本检查/发布脚本把版本固定为 `1.9.0`，因此针对新版本的 `npm run release -- <版本> --tag` 目前会被版本保护拒绝；获批版本后还需先有意更新版本保护及 `package.json`、lockfile、两个 manifest 的版本，再验证、打新 tag 并推送该 tag，届时 GitHub Actions 才会运行 Release job。不要在此之前打 tag、创建 Release 或上架商店。
-- **外部验证仍未完成：**完整 Chrome/Firefox 扩展端到端、真实 WebDAV/S3/R2/Telegram 服务兼容性、GitHub Actions 手动运行/失败重跑及真实 tag Release 流程均未验证；请按本文“七类外部限制及用户验证步骤”中的隔离测试配置文件、虚构凭据和一次性存储步骤验证。不要在生产密码库上做故障注入，也不要共享真实凭据。
+- **剩余外部验证：**用户报告 Chromium 扩展 E2E 16/16、协议 mock 29/29 已通过（本 sandbox 未独立复跑）；Firefox E2E 按用户决定后续验证。真实 WebDAV/S3/R2/Telegram 服务兼容性、GitHub Actions 手动运行/失败重跑及真实 tag Release 流程仍未验证；请按本文“七类外部限制及用户验证步骤”使用隔离测试配置文件、虚构凭据和一次性存储验证。不要在生产密码库上做故障注入，也不要共享真实凭据。
 
 - **远端条件写入准备期间本地提交变为不确定：**调用端在进入轮换协议前检查了缓存提交状态，但 WebDAV/S3/R2 提供程序还会执行条件能力探测、加锁、读槽和签名等异步准备；本地写入可能在预检查之后、实际槽 PUT 之前变成无法确认。现在将同步写入前置检查传入提供程序，并紧邻实际 fetch 再验证本地提交/缓存状态；条件写入和明确授权的无条件回退均覆盖，检查失败会停止数据槽写入并清理本次锁。新回归暂停槽扫描、模拟本地写入及读回均失败，确认轮换槽没有 PUT。尚无法撤回检查之后已经发出的网络请求，真实服务条件语义仍待验证。
 
@@ -220,4 +220,4 @@
 - **页面与备份 UI 异步状态复核：**继续检查 `options.js`、`popup.js` 和 `backup.js` 的锁定、重复点击、过期响应和跨页面状态。远端备份读取已有 open-epoch 防护；本地文件恢复新增主密码状态 epoch，在解密等待期间锁定会取消预览/恢复。`options.js` 与 popup 现在在 `vaultCache`/设置跨页面变化时重读后台状态，旧加载被 epoch 丢弃；锁定时先清除已显示密码、密码编辑框和剪贴板回退 textarea 内容。搜索限制 200 字符，列表限制为设置页 1000 条、popup 200 条。定向测试发现同一共享 UI 锁会阻止用户紧接着执行下一步，以及通用去重会吞掉快速行为设置开关；改为按操作键去重，并让行为设置请求保持串行落盘、最新响应胜出。新增 jsdom 回归覆盖文件解密期间锁定、弹窗/设置页锁定清理，以及跨页面 vaultCache 刷新。
 - **此前工作区验证记录（2026-12-13；本轮修复前）：**`npm run verify` 检查 46 个 JS、3 个 JSON，478/478 测试通过；Chrome/Firefox 构建各 24 个文件（157.4 KB / 157.5 KB）。`npm audit` 为 0 个已知漏洞，`npm run version:check` 确认 `v1.9.0`。这只是历史基线，已由下方修复后的完整验证取代。
 - **本轮安全发现整改与复核的历史记录（2026-12-13）：**按窄范围核对 `background.js` 的缓存提交/回滚、多源恢复 journal/checkpoint、同步失败处理和闹钟重试，并审阅内容脚本表单推断、open shadow DOM、可信事件、填充重试、SPA 导航及 MutationObserver。修复 WebDAV 主同步/备份/设置保存的明文传输边界，并增加实际请求入口校验；修复 `.github/workflows/release.yml` 的 Action SHA、job 权限和 checkout 凭据设置。对应源码、行号和测试名见“已修复的问题”。该阶段未运行 GitHub Actions、完整真实浏览器集成或真实云服务，也未提交、推送、打 tag、创建 Release 或商店上架；后续工作区验证和现有 PR 状态见本节最新记录。
-- **本轮最终验证（2026-12-13，当前工作区）：**`npm run verify` 静态检查通过（47 个 JS、3 个 JSON），508/508 测试通过、0 跳过；Chrome/Firefox 构建成功，各 24 个文件（164.4 KB / 164.5 KB）。来源事务回归所在的存储/多源/备份组合测试为 131/131，`test/audit.test.js` 为 88/88，主同步写入/回读超时定向回归为 3/3。首次全量运行时 7 个 audit/main-sync 用例因测试夹具在异步 `requestSync()` 收敛前立即替换设置而失败；为夹具补上等待后，定向复测及完整验证均通过，未因这项测试隔离修正更改生产代码。`npm audit --audit-level=low` 报告 0 个漏洞；`npm run version:check` 确认 `v1.9.0`；`git diff --check` 通过。真实浏览器、GitHub Actions、WebDAV/S3/R2/Telegram 外部检查仍未执行；模拟测试不等于真实网络或商店验收。
+- **本轮最终验证（2026-12-13，当前工作区）：**`npm ci` 安装 28 个依赖包后，`npm run verify` 静态检查通过（47 个 JS、3 个 JSON），510/510 测试通过、0 跳过；Chrome/Firefox 构建成功，各 24 个文件（164.8 KB / 164.9 KB）。全量验证前的初次运行因干净 checkout 未安装 `jsdom`，出现 7 个 `MODULE_NOT_FOUND`、70 个测试跳过；安装锁定依赖后完整重跑通过。`npm audit --audit-level=low` 报告 0 个漏洞；`npm run version:check` 确认 `v1.9.0`；`git diff --check` 通过。用户另报告 Chromium 扩展 E2E 16/16、协议 mock 29/29（未在此 sandbox 独立重跑）；Firefox 后续验证。真实 WebDAV/S3/R2/Telegram 服务与 GitHub Actions 仍未验证。

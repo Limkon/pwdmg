@@ -645,12 +645,18 @@
   /* ------------------------------ 密码库列表 ------------------------------ */
 
   const MAX_VISIBLE_ENTRIES = 1000;
+  // Search runs on every keystroke over the whole vault; cache each entry's
+  // lowercase haystack. Entries are replaced wholesale on refresh, so the
+  // WeakMap entries for stale objects are collected automatically.
+  const filterHaystacks = new WeakMap();
   function matchesFilter(entry, query) {
     if (!query) return true;
-    return [entry.host, entry.username, entry.title, entry.notes]
-      .join(' ')
-      .toLowerCase()
-      .includes(query);
+    let haystack = filterHaystacks.get(entry);
+    if (haystack === undefined) {
+      haystack = [entry.host, entry.username, entry.title, entry.notes].join(' ').toLowerCase();
+      filterHaystacks.set(entry, haystack);
+    }
+    return haystack.includes(query);
   }
 
   function renderVault() {
@@ -663,11 +669,18 @@
     limit.hidden = entries.length <= visible.length;
     limit.textContent = limit.hidden ? '' : '当前匹配 ' + entries.length + ' 个账号；为保持页面响应，仅显示前 ' + visible.length + ' 个。请缩小搜索范围。';
     const total = state.vault.entries.length;
-    el('vault-count').textContent = String(total);
+    const locked = !!(state.encryption && state.encryption.locked);
+    el('vault-count').textContent = locked ? '–' : String(total);
     el('vault-empty').hidden = total > 0;
-    el('vault-empty').textContent = state.filter
-      ? '没有匹配「' + state.filter + '」的账号。'
-      : '密码库里还没有账号。去网站上登录一次，或在弹窗里手动添加。';
+    el('vault-empty').textContent = locked
+      ? '密码库已锁定，解锁后显示账号。'
+      : state.filter
+        ? '没有匹配「' + state.filter + '」的账号。'
+        : '密码库里还没有账号。去网站上登录一次，或在弹窗里手动添加。';
+    // Locked: do not present the empty placeholder vault as "0 accounts"
+    // (and do not surface sync/dirty state); refreshAll fills the meta line
+    // only when unlocked.
+    if (locked) el('vault-meta').textContent = '密码库已锁定';
 
     for (const entry of visible) list.appendChild(renderRow(entry));
   }
@@ -869,11 +882,12 @@
     renderVault();
     renderExportHint();
 
-    const meta = el('vault-meta');
-    const bits = ['共 ' + state.vault.entries.length + ' 个账号'];
-    bits.push(res.lastSyncAt ? '上次同步 ' + U.formatRelativeTime(res.lastSyncAt) : '尚未同步');
-    if (res.dirty) bits.push('有改动待上传');
-    meta.textContent = bits.join(' · ');
+    if (!res.locked) {
+      const bits = ['共 ' + state.vault.entries.length + ' 个账号'];
+      bits.push(res.lastSyncAt ? '上次同步 ' + U.formatRelativeTime(res.lastSyncAt) : '尚未同步');
+      if (res.dirty) bits.push('有改动待上传');
+      el('vault-meta').textContent = bits.join(' · ');
+    }
 
     if (!options || !options.keepStatus) {
       if (res.locked) {
@@ -1047,7 +1061,6 @@
       document.querySelectorAll('#vault-list .secret').forEach(node => { node.textContent = ''; });
       renderEncryption(state.encryption);
       renderVault();
-      el('vault-meta').textContent = '密码库已锁定';
       setResult(el('sync-status'), '密码库已锁定', 'error');
       window.dispatchEvent(new CustomEvent('pwdmg-master-state-changed', { detail: { encrypted: true, locked: true } }));
     });

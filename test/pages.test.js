@@ -1409,3 +1409,40 @@ test('弹窗收到密码库存储变更时重新读取其他页面的更新', { 
   await until(() => w.document.querySelectorAll('.entry').length === 3, '弹窗响应缓存变更');
   w.close();
 });
+
+test('设置页锁定态：不把空占位库显示为 0 个账号，也不暴露同步状态', { skip }, async () => {
+  const dom = bootOptions({ storage: {}, sendMessage: async message => message.type === 'vault:list'
+    ? { ok: true, encrypted: true, locked: true, configured: true, dirty: true, lastSyncAt: Date.now(),
+        vault: { version: 1, entries: [], tombstones: {} }, settings: {} }
+    : { ok: true } });
+  const d = dom.window.document;
+  try {
+    await until(() => d.getElementById('vault-meta').textContent === '密码库已锁定', '锁定态 meta');
+    assert.equal(d.getElementById('vault-count').textContent, '–');
+    assert.equal(d.getElementById('vault-empty').hidden, false);
+    assert.match(d.getElementById('vault-empty').textContent, /已锁定/);
+    assert.doesNotMatch(d.getElementById('vault-meta').textContent, /0 个账号|待上传/);
+  } finally { dom.window.close(); }
+});
+
+test('设置页搜索：按用户名/站点过滤且重复搜索结果稳定', { skip }, async () => {
+  const dom = bootOptions({ storage: {}, sendMessage: async message => message.type === 'vault:list'
+    ? { ok: true, encrypted: false, locked: false, configured: false, vault: VAULT, settings: {} }
+    : { ok: true } });
+  const w = dom.window, d = w.document;
+  try {
+    await until(() => d.querySelectorAll('#vault-list li').length === 3, '设置页加载密码库');
+    const search = d.getElementById('search');
+    const type = async (value, rows, label) => {
+      search.value = value;
+      search.dispatchEvent(new w.Event('input'));
+      await until(() => d.querySelectorAll('#vault-list li').length === rows, label);
+    };
+    await type('alice', 1, '按用户名过滤');
+    assert.match(d.getElementById('vault-list').textContent, /alice/);
+    await type('EXAMPLE', 2, '按站点过滤（大小写不敏感）');
+    await type('alice', 1, '重复搜索命中缓存结果一致');
+    await type('', 3, '清空搜索恢复全部');
+    assert.equal(d.getElementById('vault-count').textContent, '3');
+  } finally { dom.window.close(); }
+});

@@ -92,6 +92,15 @@ test('备份 WebDAV、主同步 WebDAV 与实际备份请求共用 HTTPS/loopbac
     assert.throws(() => P.validate({ ...source, url }), /HTTPS/);
     assert.throws(() => P.validate({ ...source, mainSync: true, url }), /HTTPS/);
   }
+  // The loopback exception must also hold for the derived backup/rotation
+  // URLs, otherwise a localhost source validates but cannot be saved or used.
+  assert.equal(P.backupUrl('http://127.0.0.1:8080/dav/vault.json'), 'http://127.0.0.1:8080/dav/vault-bak.json');
+  assert.equal(P.rotationUrls({ ...source, sharedSync: true, backupGeneration: 'master', url: 'http://localhost:8080/dav/vault.json' }).slots[0],
+    'http://localhost:8080/dav/vault-bak-master-history-1.json');
+  assert.equal(P.rotationUrls({ ...source, url: 'http://127.0.0.1:8080/dav/backup.json' }).lock,
+    'http://127.0.0.1:8080/dav/backup-history.lock');
+  assert.throws(() => P.backupUrl('http://192.168.1.10/dav/vault.json'), /HTTPS/);
+  assert.throws(() => P.rotationUrls({ ...source, url: 'http://dav.example/backup.json' }), /HTTPS/);
 
   const original = global.fetch, calls = [];
   global.fetch = async (url, options) => { calls.push({ url: String(url), options }); return new Response('', { status: 200 }); };
