@@ -1048,6 +1048,28 @@ function bootOptions(overrides) {
   return dom;
 }
 
+function bootBackupSettings(overrides) {
+  const { chrome, calls } = makeChrome(overrides);
+  const dom = new JSDOM(read('src/options/options.html'), {
+    url: 'https://localhost/options.html',
+    pretendToBeVisual: true,
+    runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  window.chrome = chrome;
+  window.browser = undefined;
+  window.eval(SHARED.api);
+  window.PwdmgBackupProviders = {};
+  window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  window.HTMLDialogElement.prototype.close = function () {
+    if (!this.open) return;
+    this.open = false;
+    this.dispatchEvent(new window.Event('close'));
+  };
+  window.eval(read('src/options/backup.js'));
+  return { dom, calls };
+}
+
 function rememberStatus(overrides) {
   return Object.assign(
     {
@@ -1425,6 +1447,64 @@ test('弹窗收到密码库存储变更时重新读取其他页面的更新', { 
   calls.storageListeners.forEach(listener => listener({ vaultCache: { newValue: {} } }, 'local'));
   await until(() => w.document.querySelectorAll('.entry').length === 3, '弹窗响应缓存变更');
   w.close();
+});
+
+test('设置页：验证同步密码显示进行状态、错误原因和成功结果', { skip }, async () => {
+  const source = {
+    id: 'remote-source', name: '远端 WebDAV', type: 'webdav', enabled: true,
+    sharedSync: true, syncMember: true, syncConsent: true,
+    url: 'https://dav.example/vault.json', username: '', secret: '',
+  };
+  let authorizeCount = 0, releaseFirstAuthorization, markAuthorizationStarted;
+  const firstAuthorizationStarted = new Promise(resolve => { markAuthorizationStarted = resolve; });
+  const firstAuthorization = new Promise(resolve => { releaseFirstAuthorization = resolve; });
+  const { dom } = bootBackupSettings({ storage: {}, sendMessage: async message => {
+    if (message.type === 'configBackup:session') {
+      return { ok: true, key: 'config-key', kdf: {}, revision: 'rev-1', sources: [source] };
+    }
+    if (message.type === 'sync:authorizeMember') {
+      authorizeCount++;
+      if (authorizeCount === 1) {
+        markAuthorizationStarted();
+        return firstAuthorization;
+      }
+      return { ok: true, sources: [source], revision: 'rev-2' };
+    }
+    return { ok: true };
+  } });
+  const { window } = dom, { document } = window;
+  const submitPassword = async value => {
+    await until(() => document.querySelector('dialog input[type="password"]'), '显示同步密码输入框');
+    const dialog = document.querySelector('dialog');
+    dialog.querySelector('input').value = value;
+    dialog.querySelector('form').dispatchEvent(new window.Event('submit', { bubbles: true, cancelable: true }));
+  };
+  try {
+    document.getElementById('backup-unlock').click();
+    await until(() => Array.from(document.querySelectorAll('.storage-row-actions button')).some(button => button.textContent === '验证同步密码'), '显示验证同步密码按钮');
+    await until(() => document.getElementById('backup-status').textContent.includes('通过主密码解锁'), '打开连接来源设置');
+
+    let keyButton = Array.from(document.querySelectorAll('.storage-row-actions button')).find(button => button.textContent === '验证同步密码');
+    keyButton.click();
+    await submitPassword('wrong-password');
+    await firstAuthorizationStarted;
+    assert.match(document.getElementById('backup-status').textContent, /正在验证/);
+    assert.equal(keyButton.disabled, true, '验证期间按钮应禁用，避免重复提交');
+    assert.match(document.querySelector('.backup-action-status').textContent, /正在连接来源并验证/);
+
+    releaseFirstAuthorization({ ok: false, error: '同步历史无法验证，可能密码错误或文件损坏' });
+    await until(() => document.getElementById('backup-status').textContent.includes('验证失败'), '显示验证失败原因');
+    assert.match(document.getElementById('backup-status').textContent, /可能密码错误或文件损坏/);
+    assert.match(document.querySelector('.backup-action-status').textContent, /可能密码错误或文件损坏/);
+    assert.equal(keyButton.disabled, false, '失败后应允许重试');
+
+    keyButton.click();
+    await submitPassword('correct-password');
+    await until(() => document.getElementById('backup-status').textContent.includes('验证成功'), '显示验证成功');
+    assert.equal(authorizeCount, 2);
+    assert.match(document.getElementById('backup-status').textContent, /原密码不会保存/);
+    assert.match(document.querySelector('.backup-action-status').textContent, /验证成功.*原密码不会保存/);
+  } finally { dom.window.close(); }
 });
 
 test('设置页锁定态：不把空占位库显示为 0 个账号，也不暴露同步状态', { skip }, async () => {

@@ -13,7 +13,18 @@
       throw error;
     }
   }
-  const status = text => { $('backup-status').textContent = text; };
+  const status = (text, state) => {
+    const node = $('backup-status');
+    node.textContent = text;
+    if (state) node.dataset.state = state;
+    else delete node.dataset.state;
+  };
+  function actionStatus(node, text, state) {
+    node.textContent = text;
+    node.hidden = !text;
+    if (state) node.dataset.state = state;
+    else delete node.dataset.state;
+  }
   const passwordDialogs = new Set();
   function requestPassword(message) {
     return new Promise(resolve => {
@@ -47,7 +58,7 @@
     try { await fn(); }
     catch (err) {
       if (onError) onError(err);
-      else status('操作失败：' + (err && err.message ? err.message : err));
+      else status('操作失败：' + (err && err.message ? err.message : err), 'error');
     }
     finally { activeActions.delete(actionKey); }
   }
@@ -100,6 +111,7 @@
     }
     sources.forEach((source, i) => {
       const row = document.createElement('tr');
+      row.dataset.sourceId = source.id || '';
       const types = { webdav: 'WebDAV', s3: 'S3', r2: 'Cloudflare R2', telegram: 'Telegram' };
       for (const text of [source.name, types[source.type || 'webdav'] || '', source.enabled ? '已启用' : '已停用']) {
         const cell = document.createElement('td'); cell.textContent = text; row.append(cell);
@@ -166,18 +178,50 @@
         }
         if (source.syncMember) {
           const keyButton = document.createElement('button'); keyButton.type = 'button'; keyButton.className = 'btn ghost'; keyButton.textContent = '验证同步密码';
-          keyButton.onclick = () => run(async () => {
-            requireUnlocked();
-            const epoch = openEpoch;
-            const password = await requestPassword('请输入此来源原先的主密码，用于验证并合并已有加密数据');
-            if (epoch !== openEpoch || !password) return;
-            const result = await sendMessage({ type: 'sync:authorizeMember', id: source.id, password, key: configKey, revision: configRevision });
-            if (epoch !== openEpoch) return;
-            if (!result || !result.ok) throw new Error((result && result.error) || '无法验证来源密码');
-            sources = result.sources; configRevision = result.revision; render();
-            status('来源密码验证成功，将自动读取并合并；原密码不会保存。');
-          }, 'sync-authorize-' + source.id);
-          actions.append(keyButton);
+          const keyStatus = document.createElement('span');
+          keyStatus.className = 'backup-action-status';
+          keyStatus.setAttribute('role', 'status');
+          keyStatus.setAttribute('aria-live', 'polite');
+          keyStatus.hidden = true;
+          keyButton.onclick = () => {
+            if (keyButton.disabled) return;
+            keyButton.disabled = true;
+            keyButton.textContent = '验证中…';
+            return run(async () => {
+              requireUnlocked();
+              const epoch = openEpoch;
+              actionStatus(keyStatus, '等待输入来源密码…', 'pending');
+              status('请输入“' + source.name + '”原先使用的主密码以验证同步数据。', 'pending');
+              const password = await requestPassword('请输入此来源原先的主密码，用于验证并合并已有加密数据');
+              if (epoch !== openEpoch) return;
+              if (password === null) {
+                actionStatus(keyStatus, '已取消密码验证');
+                status('已取消“' + source.name + '”的同步密码验证。');
+                return;
+              }
+              if (!password) throw new Error('密码不能为空');
+              actionStatus(keyStatus, '正在连接来源并验证同步密码，请稍候…', 'pending');
+              status('正在验证“' + source.name + '”的同步密码并读取远端数据，请稍候。', 'pending');
+              const result = await sendMessage({ type: 'sync:authorizeMember', id: source.id, password, key: configKey, revision: configRevision });
+              if (epoch !== openEpoch) return;
+              if (!result || !result.ok) throw new Error((result && result.error) || '无法验证来源密码');
+              sources = result.sources; configRevision = result.revision; render();
+              const updatedRow = Array.from($('backup-sources').querySelectorAll('tr')).find(row => row.dataset.sourceId === source.id);
+              const updatedStatus = updatedRow && updatedRow.querySelector('.backup-action-status');
+              if (updatedStatus) actionStatus(updatedStatus, '来源密码验证成功，将自动读取并合并；原密码不会保存。', 'ok');
+              status('来源密码验证成功，将自动读取并合并；原密码不会保存。', 'ok');
+            }, 'sync-authorize-' + source.id, error => {
+              const message = error && error.message ? error.message : String(error);
+              actionStatus(keyStatus, '验证失败：' + message, 'error');
+              status('来源“' + source.name + '”验证失败：' + message, 'error');
+            }).finally(() => {
+              if (keyButton.isConnected) {
+                keyButton.disabled = false;
+                keyButton.textContent = '验证同步密码';
+              }
+            });
+          };
+          actions.append(keyButton, keyStatus);
         }
       }
       for (const [title, action] of [
