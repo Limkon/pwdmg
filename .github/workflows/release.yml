@@ -1,6 +1,6 @@
 name: 打包发布
 
-# 打 tag 触发（git push origin HEAD --follow-tags），也可以手动跑一次只出产物
+# 打 tag 触发（git push origin HEAD --follow-tags），手动运行只生成产物
 on:
   push:
     tags:
@@ -11,8 +11,8 @@ on:
         description: '手动打包的原因（可选，仅做记录）'
         required: false
 
-permissions:
-  contents: write
+# 默认不授予任何 GITHUB_TOKEN 权限；各 job 显式声明所需权限。
+permissions: {}
 
 concurrency:
   group: release-${{ github.ref }}
@@ -20,15 +20,20 @@ concurrency:
 
 jobs:
   build:
-    name: 校验 → 测试 → 打包 → 发布
+    name: 校验 → 测试 → 打包
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      artifact_name: ${{ steps.repo.outputs.artifact_name }}
 
     steps:
       - name: 检出代码
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: 解析仓库信息
         id: repo
@@ -36,9 +41,10 @@ jobs:
           echo "owner=${GITHUB_REPOSITORY_OWNER}" >> "$GITHUB_OUTPUT"
           echo "name=${GITHUB_REPOSITORY##*/}" >> "$GITHUB_OUTPUT"
           echo "url=https://github.com/${GITHUB_REPOSITORY}" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=pwdmg-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
 
       - name: 准备 Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -58,9 +64,9 @@ jobs:
         run: node scripts/release.mjs --pack-only
 
       - name: 上传构建产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: ${{ steps.repo.outputs.name }}-${{ github.ref_name }}
+          name: ${{ steps.repo.outputs.artifact_name }}
           path: |
             dist/pwdmg-chrome.zip
             dist/pwdmg-firefox.zip
@@ -68,9 +74,43 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: 创建 GitHub Release（仅 tag 触发）
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+      - name: 汇总
+        env:
+          REPOSITORY_NAME: ${{ steps.repo.outputs.name }}
+          REPOSITORY_URL: ${{ steps.repo.outputs.url }}
+          RELEASE_REF_NAME: ${{ github.ref_name }}
+        run: |
+          printf '### %s %s\n\n' "$REPOSITORY_NAME" "$RELEASE_REF_NAME" >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n\n' "$REPOSITORY_URL" >> "$GITHUB_STEP_SUMMARY"
+          printf '```\n' >> "$GITHUB_STEP_SUMMARY"
+          cat dist/SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
+          printf '\n```\n' >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: 创建 GitHub Release
+    needs: build
+    # 手动 workflow_dispatch 永远只打包；只有推送 v* tag 才发布。
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+
+    steps:
+      - name: 下载已验证的构建产物
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: dist
+
+      - name: 解析仓库信息
+        id: repo
+        run: |
+          echo "name=${GITHUB_REPOSITORY##*/}" >> "$GITHUB_OUTPUT"
+          echo "url=https://github.com/${GITHUB_REPOSITORY}" >> "$GITHUB_OUTPUT"
+
+      - name: 创建 GitHub Release（仅推送 tag）
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           name: ${{ steps.repo.outputs.name }} ${{ github.ref_name }}
           tag_name: ${{ github.ref_name }}
@@ -104,13 +144,3 @@ jobs:
             dist/pwdmg-chrome.zip
             dist/pwdmg-firefox.zip
             dist/SHA256SUMS.txt
-
-      - name: 汇总
-        run: |
-          echo "### ${{ steps.repo.outputs.name }} ${{ github.ref_name }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "${{ steps.repo.outputs.url }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          cat dist/SHA256SUMS.txt >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"

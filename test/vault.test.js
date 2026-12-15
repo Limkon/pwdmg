@@ -348,6 +348,80 @@ test('严格解析拒绝无效账号时间和同 ID 不同内容，避免静默�
   assert.equal(V.parseStrict(JSON.stringify({ entries: [item, item] })).entries.length, 1);
 });
 
+test('严格解析拒绝非 ISO、非字符串及日历上不存在的时间戳', () => {
+  const item = { id: 'time', host: 'time.example', username: 'alice', password: 'secret' };
+  const invalid = [
+    { updatedAt: 123 }, { updatedAt: '123' }, { updatedAt: '2025-02-30T00:00:00.000Z' },
+    { createdAt: {} }, { createdAt: 123 }, { lastUsedAt: 123 },
+  ];
+  for (const fields of invalid) {
+    assert.throws(() => V.parseStrict(JSON.stringify({ entries: [{ ...item, ...fields }] })), /无效账号时间/);
+  }
+  for (const value of [123, {}, '2025-13-01T00:00:00.000Z']) {
+    assert.throws(() => V.parseStrict(JSON.stringify({ updatedAt: value, entries: [] })), /无效更新时间/);
+    assert.throws(() => V.parseStrict(JSON.stringify({ entries: [], tombstones: { id: value } })), /无效删除标记/);
+  }
+  assert.doesNotThrow(() => V.parseStrict(JSON.stringify({ updatedAt: '2024-02-29T23:59:59.999Z', entries: [{ ...item, updatedAt: '2024-02-29T23:59:59.999Z' }] })));
+});
+
+test('epoch 零时间戳有效，边界时刻的墓碑不会因假值判断被丢弃', () => {
+  const realNow = Date.now;
+  Date.now = () => 0;
+  try {
+    const parsed = V.parseStrict(JSON.stringify({
+      updatedAt: '1970-01-01T00:00:00.000Z',
+      entries: [{ id: 'epoch', host: 'epoch.example', url: 'https://epoch.example', username: 'u', password: 'pw', updatedAt: '1969-12-31T23:59:59.999Z' }],
+      tombstones: { epoch: '1970-01-01T00:00:00.000Z' },
+    }));
+    assert.equal(parsed.entries.length, 0);
+    assert.equal(parsed.tombstones.epoch, '1970-01-01T00:00:00.000Z');
+  } finally { Date.now = realNow; }
+});
+
+test('严格密码库解析对外部体积、账号和删除标记数量设上限', () => {
+  assert.throws(() => V.parseStrict('{"entries":[]} ' + ' '.repeat(32 * 1024 * 1024)), /超过 32 MiB/);
+  const entries = Array.from({ length: 100001 }, (_, i) => ({ id: 'id-' + i, host: 'host-' + i + '.example', password: 'pw' }));
+  assert.throws(() => V.parseStrict(JSON.stringify({ entries })), /账号数量超过 100000/);
+  const tombstones = Object.create(null);
+  for (let i = 0; i <= 100000; i++) tombstones['id-' + i] = '2026-01-01T00:00:00.000Z';
+  assert.throws(() => V.parseStrict(JSON.stringify({ entries: [], tombstones })), /删除标记超过 100000/);
+});
+
+test('时间戳最大值可读取但不能再本地递增，替换恢复在溢出时停止', () => {
+  const maximum = new Date(8640000000000000).toISOString();
+  const entryAtLimit = entry({ id: 'limit', updatedAt: maximum });
+  const vault = V.parseStrict(JSON.stringify({ entries: [entryAtLimit] }));
+  assert.throws(() => V.put(vault, { id: 'limit', password: 'new' }), /超出范围/);
+  assert.throws(() => V.remove(vault, 'limit'), /超出范围/);
+  assert.throws(() => V.replacementForSync(V.empty(), vault), /超出范围/);
+});
+
+test('墓碑在 180 天边界仍生效，超过边界后按设计过期，未来墓碑保留', () => {
+  const realNow = Date.now;
+  const now = Date.UTC(2026, 0, 1);
+  Date.now = () => now;
+  try {
+    const cutoff = now - V.TOMBSTONE_MAX_AGE;
+    const exact = new Date(cutoff).toISOString();
+    const expired = new Date(cutoff - 1).toISOString();
+    const future = new Date(now + 1000).toISOString();
+    const result = V.normalize({
+      entries: [
+        entry({ id: 'exact', host: 'exact.example', updatedAt: expired }),
+        entry({ id: 'expired', host: 'expired.example', updatedAt: expired }),
+        entry({ id: 'future', host: 'future.example', updatedAt: new Date(now - 1000).toISOString() }),
+      ],
+      tombstones: { exact, expired, future },
+    });
+    assert.deepEqual(result.entries.map(row => row.id), ['expired']);
+    assert.equal(result.tombstones.exact, exact);
+    assert.equal(result.tombstones.expired, undefined);
+    assert.equal(result.tombstones.future, future);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
 test('严格解析拒绝会被字符串化或截断的损坏账号字段', () => {
   const item = { id: 'a', host: 'example.com', username: 'alice', password: 'secret' };
   for (const change of [{ password: { value: 'secret' } }, { password: null }, { username: 42 }, { notes: [] }, { url: {} }, { useCount: -1 }, { useCount: 1.5 }, { lastUsedAt: 'not-a-date' }]) {
@@ -365,4 +439,16 @@ test('账号的 host、origin 或 URL 指向不同站点时不会向任何不匹
   assert.equal(V.find({ entries: [{ ...item, host: 'evil.example', origin: 'https://evil.example', url: 'ftp://bank.example/file' }] }, 'https://evil.example', {}).length, 0);
   const good = { ...item, host: 'example.com', origin: 'https://www.example.com', url: 'https://example.com/login' };
   assert.equal(V.find({ entries: [good] }, 'https://www.example.com/login', {}).length, 1);
+});
+
+test('替换同步为远端独有账号生成删除标记，并让恢复内容胜过远端更新', () => {
+  const before = V.upsert(V.empty(), { url: 'https://restore.example', username: 'a', password: 'old' }).vault;
+  const selected = before.entries[0];
+  const changed = V.upsert(before, { url: 'https://restore.example', username: 'a', password: 'new' }).vault;
+  const extra = V.upsert(changed, { url: 'https://extra.example', username: 'b', password: 'secret' }).vault;
+  const replacement = V.replacementForSync(before, extra);
+  const merged = V.merge(extra, replacement);
+  assert.deepEqual(merged.entries.map(entry => entry.password), ['old']);
+  assert.ok(merged.tombstones[extra.entries.find(entry => entry.id !== selected.id).id]);
+  assert.ok(Date.parse(merged.entries[0].updatedAt) > Date.parse(changed.entries.find(entry => entry.id === selected.id).updatedAt));
 });

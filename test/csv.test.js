@@ -136,16 +136,46 @@ test('CSV 中间的裸引号或闭合引号后的字符不能被静默改写为�
   assert.equal(valid.ok, true); assert.equal(valid.entries[0].password, 'a"b');
 });
 
-test('CSV 列数多于表头或关键列重复时拒绝，避免截断或选错密码', () => {
+test('CSV 列数多于表头或语义列重复时拒绝，避免截断或选错账号字段', () => {
   for (const text of [
     'url,username,password\nhttps://example.com,alice,secret,tail\n',
     'url,username,password,login_password\nhttps://example.com,alice,p1,p2\n',
     'url,login_uri,username,password\nhttps://one.example,https://two.example,alice,p1\n',
+    'url,username,login_username,password\nhttps://example.com,alice,bob,secret\n',
+    'url,username,password,note,notes\nhttps://example.com,alice,secret,a,b\n',
     'Title,https://example.com,alice,secret,note,extra\n',
   ]) {
     const result = parse(text);
     assert.equal(result.ok, false); assert.deepEqual(result.entries, []);
   }
+});
+
+test('CSV 空用户名在同一站点重复时拒绝猜测并合并', () => {
+  const one = parse('url,username,password\nhttps://example.com,,first\n');
+  assert.equal(one.ok, true);
+  const ambiguous = parse('url,username,password\nhttps://example.com,,first\nhttps://www.example.com,,second\n');
+  assert.equal(ambiguous.ok, false);
+  assert.deepEqual(ambiguous.entries, []);
+  assert.match(ambiguous.error, /多个空用户名/);
+});
+
+test('CSV URL 中的用户名或密码不会被隐藏地保存为站点地址凭据', () => {
+  const result = parse('url,username,password\nhttps://hidden:secret@example.com/login,alice,pw\n');
+  assert.equal(result.ok, false);
+  assert.equal(result.stats.skippedOther, 1);
+  assert.deepEqual(result.entries, []);
+});
+
+test('CSV 解析限制输入尺寸、行数、列数和总字段数', () => {
+  assert.throws(() => parseRows('x'.repeat(32 * 1024 * 1024 + 1)), /安全解析上限/);
+  assert.equal(parseRows('x\n'.repeat(100000)).length, 100000);
+  assert.throws(() => parseRows('x\n'.repeat(100001)), /行数过多/);
+  assert.throws(() => parseRows(Array(257).fill('x').join(',')), /列数过多/);
+  const row = Array(256).fill('').join(',');
+  assert.throws(() => parseRows(Array(4000).fill(row).join('\n')), /字段总数过多/);
+  const rejected = parse(Array(4000).fill(row).join('\n'));
+  assert.equal(rejected.ok, false);
+  assert.deepEqual(rejected.entries, []);
 });
 
 test('CSV 备注首尾空白及换行在解析与导入时保留', () => {

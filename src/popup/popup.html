@@ -57,6 +57,7 @@
           id="filter-input"
           class="filter-input"
           type="text"
+          maxlength="200"
           autocomplete="off"
           spellcheck="false"
           placeholder="按用户名筛选…"
@@ -65,6 +66,7 @@
       </div>
 
       <ul id="entries" class="entries" hidden></ul>
+      <p id="entry-limit" class="muted" hidden></p>
 
       <div id="empty" class="empty" hidden>
         <p>这个站点还没有保存的账号。</p>
@@ -95,7 +97,7 @@
     </form>
 
     <footer class="bottom">
-      <div id="status" class="status">加载中…</div>
+      <div id="status" class="status" role="status">加载中…</div>
       <div class="bottom-actions">
         <button id="lock-btn" class="link" type="button" hidden>锁定</button>
         <button id="options-btn" class="link" type="button">设置</button>

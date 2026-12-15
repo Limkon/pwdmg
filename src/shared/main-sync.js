@@ -99,6 +99,7 @@
         allowUnsafeFallback: true,
         verifyNew: verify(mode.encrypted ? mode.key : null),
         checkRows: newerUnknown,
+        beforeWrite: mode && mode.beforeWrite,
         async canReplace(row, valid) {
           const retired = valid[0].verified.retired;
           return retired.includes(await crypto.syncChecksum(row.text));

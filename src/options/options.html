@@ -27,7 +27,7 @@
           启用后，同步存储源上的密码库文件和浏览器本地缓存都会用主密码派生的 AES-GCM 密钥加密。
           主密码不会上传、也不会被保存，<b>忘记后无法找回</b>（只能靠导出的明文备份）。
         </p>
-        <p id="enc-status" class="result">检查中…</p>
+        <p id="enc-status" class="result" role="status">检查中…</p>
 
         <div id="enc-remember" hidden>
           <div class="remember-row">
@@ -42,8 +42,8 @@
             </label>
           </div>
           <p class="hint">默认 7 天，每次解锁刷新有效期；<b>0 表示永久</b>（直到手动锁定或关闭开关）。仅保存从主密码派生的 AES 密钥，主密码永不存储。</p>
-          <p id="enc-remember-status" class="result">检查中…</p>
-          <span id="enc-remember-msg" class="result"></span>
+          <p id="enc-remember-status" class="result" role="status">检查中…</p>
+          <span id="enc-remember-msg" class="result" role="status"></span>
         </div>
 
         <div id="enc-enable" hidden>
@@ -59,7 +59,7 @@
           </div>
           <div class="row">
             <button id="enc-enable-btn" class="btn primary" type="button">启用加密</button>
-            <span id="enc-enable-msg" class="result"></span>
+            <span id="enc-enable-msg" class="result" role="status"></span>
           </div>
         </div>
 
@@ -72,7 +72,7 @@
           </div>
           <div class="row">
             <button id="enc-unlock-btn" class="btn primary" type="button">解锁</button>
-            <span id="enc-unlock-msg" class="result"></span>
+            <span id="enc-unlock-msg" class="result" role="status"></span>
           </div>
         </div>
 
@@ -95,7 +95,7 @@
             </div>
             <div class="row">
               <button id="enc-change-btn" class="btn primary" type="button">修改主密码</button>
-              <span id="enc-change-msg" class="result"></span>
+              <span id="enc-change-msg" class="result" role="status"></span>
             </div>
           </details>
         </div>
@@ -107,7 +107,7 @@
         <p class="hint">备份和主密码库共用主密码。请先在第 1 项启用并解锁主密码；存储源配置使用加密密钥保存在本机，同步凭据另存于本机扩展设置。旧备份仍保留，恢复时可能需要当时的密码。</p>
         <div class="row wrap"><button id="backup-unlock" class="btn" type="button">使用已解锁的主密码打开存储源</button><button id="backup-lock" class="btn ghost" type="button">关闭存储源设置</button></div>
         <h3>存储源</h3>
-        <p class="hint">新增 WebDAV、S3、R2 共享源后点击「设为同步源」。WebDAV 备份使用三个独立历史槽位，旧备份文件保留；服务器条件操作不可靠时会直接覆盖最新有效版本；多设备并发可能丢失数据，中断可能损坏该版本。Telegram 仅支持备份。</p>
+        <p class="hint">先将一个 WebDAV、S3、R2 共享源设为同步源，再将其他来源加入同步组；失败的来源会自动重试。现有加密来源须能用当前库密钥验证，不可验证时不会覆盖。WebDAV 备份使用三个独立历史槽位，旧备份文件保留；服务器条件操作不可靠时会直接覆盖最新有效版本；多设备并发可能丢失数据，中断可能损坏该版本。Telegram 仅支持备份。</p>
         <div class="storage-table-wrap">
           <table class="storage-table">
             <thead><tr><th scope="col">名称</th><th scope="col">类型</th><th scope="col">备份状态</th><th scope="col">操作</th></tr></thead>
@@ -241,7 +241,7 @@
             仅适用于 S3 / R2；WebDAV 安全多槽同步始终要求可靠的条件请求。</span
           >
         </label>
-        <p id="sync-status" class="result"></p>
+        <p id="sync-status" class="result" role="status"></p>
         <p id="notice-bar" class="result" hidden>
           <span id="notice-text"></span>
           <button id="notice-dismiss" class="btn ghost" type="button">知道了</button>
@@ -251,8 +251,9 @@
 
       <section class="card">
         <h2>5 · 密码库 <span id="vault-count" class="pill"></span></h2>
-        <input id="search" class="search" type="search" placeholder="搜索网站或用户名…" />
+        <input id="search" class="search" type="search" maxlength="200" placeholder="搜索网站或用户名…" autocomplete="off" />
         <ul id="vault-list" class="vault"></ul>
+        <p id="vault-list-limit" class="hint" hidden></p>
         <p id="vault-empty" class="hint" hidden>密码库里还没有账号。</p>
       </section>
 

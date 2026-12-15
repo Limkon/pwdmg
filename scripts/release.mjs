@@ -4,10 +4,9 @@
  *
  * 用法：
  *   npm run release                      用当前版本号打包（不改文件、不碰 git）
- *   npm run release -- --tag             校验测试后提交版本文件并打现有版本 tag（tag 不得已存在）
+ *   npm run release -- --tag             校验测试后提交版本文件并创建当前版本 tag（必须干净工作区，tag 不得已存在）
  *   npm run release -- --pack-only       只打包（CI 用：不改版本、不碰 git）
- *   npm run release -- --skip-test       跳过测试（不推荐）
- *   npm run release -- --allow-dirty     允许工作区有未提交的改动
+ *   npm run release -- --skip-test       跳过测试（不推荐；不能与 --tag 一起用）
  *
  * 产物：
  *   dist/chrome/、dist/firefox/              可直接「加载已解压的扩展程序」
@@ -29,6 +28,12 @@ import {
 
 const DIST = path.join(ROOT, 'dist');
 const ARTIFACTS = ['pwdmg-chrome.zip', 'pwdmg-firefox.zip'];
+const VERSION_FILES = [
+  'package.json',
+  'package-lock.json',
+  'manifests/manifest.chrome.json',
+  'manifests/manifest.firefox.json',
+];
 
 /* ------------------------------------------------------------------ *
  * 参数
@@ -41,7 +46,6 @@ function parseArgs(argv) {
     tag: false,
     packOnly: false,
     skipTest: false,
-    allowDirty: false,
     help: false,
   };
 
@@ -50,7 +54,7 @@ function parseArgs(argv) {
     if (arg === '--tag') options.tag = true;
     else if (arg === '--pack-only') options.packOnly = true;
     else if (arg === '--skip-test') options.skipTest = true;
-    else if (arg === '--allow-dirty') options.allowDirty = true;
+    else if (arg === '--allow-dirty') throw new Error('--allow-dirty 已移除：打 tag 必须使用干净工作区');
     else if (arg === '--help' || arg === '-h') options.help = true;
     else if (arg === '--bump') options.bump = argv[++i] || '';
     else if (arg.startsWith('--bump=')) options.bump = arg.slice('--bump='.length);
@@ -81,6 +85,17 @@ function isDirty() {
     return git(['status', '--porcelain']).trim() !== '';
   } catch (err) {
     throw new Error('无法检查 Git 工作区状态：' + err.message);
+  }
+}
+
+function assertReleaseTreeUnchangedExceptVersions() {
+  const staged = git(['diff', '--cached', '--name-only']).trim();
+  const changed = git(['diff', '--name-only']).trim().split('\n').filter(Boolean);
+  const untracked = git(['ls-files', '--others', '--exclude-standard']).trim().split('\n').filter(Boolean);
+  const allowed = new Set(VERSION_FILES);
+  const unexpected = [...new Set([...changed, ...untracked])].filter(file => !allowed.has(file));
+  if (staged || unexpected.length) {
+    throw new Error('打包或测试期间工作区发生额外变化，未创建 tag：' + (unexpected.join(', ') || '暂存区非空'));
   }
 }
 
@@ -149,17 +164,10 @@ function main() {
     log(`发布 pwdmg v${target}（当前 v${current.package}）\n`);
   }
 
-  // 打 tag 要求工作区干净，避免把无关改动一起提交
-  if (options.tag && !options.allowDirty && isDirty()) {
-    throw new Error('工作区有未提交的改动。先提交，或者加 --allow-dirty 只提交版本号文件');
-  }
-
-  // Never include unrelated staged changes in a release commit, even with --allow-dirty.
-  if (options.tag && git(['diff', '--cached', '--name-only']).trim()) {
-    throw new Error('暂存区不是空的，请先处理已暂存的改动再打 tag');
-  }
-  if (options.tag && git(['status', '--porcelain', '--', 'package.json', 'package-lock.json', 'manifests/manifest.chrome.json', 'manifests/manifest.firefox.json']).trim()) {
-    throw new Error('版本文件含未提交改动，无法保证只提交版本号；请先处理后再打 tag');
+  // Building from a dirty tree and tagging HEAD would publish artifacts that
+  // do not correspond to the tagged commit. Always require a clean tree.
+  if (options.tag && isDirty()) {
+    throw new Error('打 tag 要求工作区和暂存区完全干净；请先提交全部源码、文档和测试改动');
   }
   if (options.tag && git(['tag', '--list', 'v' + target]).trim()) {
     throw new Error('tag v' + target + ' 已存在，不会自动删除或替换');
@@ -216,13 +224,8 @@ function main() {
   }
 
   if (options.tag) {
-    const files = [
-      'package.json',
-      'package-lock.json',
-      'manifests/manifest.chrome.json',
-      'manifests/manifest.firefox.json',
-    ];
-    git(['add', ...files]);
+    assertReleaseTreeUnchangedExceptVersions();
+    git(['add', ...VERSION_FILES]);
     const staged = git(['diff', '--cached', '--name-only']).trim();
     if (staged) {
       git(['commit', '-m', `chore(release): v${target}`]);

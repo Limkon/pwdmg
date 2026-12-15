@@ -142,6 +142,37 @@ test('发布参数不允许递增固定版本或在打 tag 时跳过测试', () 
   assert.deepEqual(versionFiles.map(file => fs.readFileSync(path.join(ROOT, file), 'utf8')), before);
 });
 
+test('打 tag 必须使用干净工作区，不能用 --allow-dirty 生成与 tag 不一致的产物', () => {
+  const { execFileSync, spawnSync } = require('node:child_process');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pwdmg-release-clean-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'scripts/lib'), { recursive: true });
+    fs.mkdirSync(path.join(tmp, 'manifests'), { recursive: true });
+    fs.copyFileSync(path.join(ROOT, 'scripts/release.mjs'), path.join(tmp, 'scripts/release.mjs'));
+    fs.copyFileSync(path.join(ROOT, 'scripts/lib/version.mjs'), path.join(tmp, 'scripts/lib/version.mjs'));
+    fs.writeFileSync(path.join(tmp, 'package.json'), JSON.stringify({ name: 'pwdmg', version: '1.9.0' }));
+    fs.writeFileSync(path.join(tmp, 'package-lock.json'), JSON.stringify({ version: '1.9.0', packages: { '': { name: 'pwdmg', version: '1.9.0' } } }));
+    for (const name of ['manifest.chrome.json', 'manifest.firefox.json']) {
+      fs.writeFileSync(path.join(tmp, 'manifests', name), JSON.stringify({ version: '1.9.0' }));
+    }
+    execFileSync('git', ['init', '--quiet'], { cwd: tmp });
+    execFileSync('git', ['add', '.'], { cwd: tmp });
+    execFileSync('git', ['-c', 'user.name=Audit Test', '-c', 'user.email=audit@example.invalid', 'commit', '--quiet', '-m', 'baseline'], { cwd: tmp });
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tmp, encoding: 'utf8' }).trim();
+    fs.mkdirSync(path.join(tmp, 'src'));
+    fs.writeFileSync(path.join(tmp, 'src', 'uncommitted.js'), '/* uncommitted release source */');
+
+    const dirty = spawnSync(process.execPath, ['scripts/release.mjs', '--tag'], { cwd: tmp, encoding: 'utf8' });
+    assert.notEqual(dirty.status, 0);
+    assert.match(dirty.stderr, /干净/);
+    const bypass = spawnSync(process.execPath, ['scripts/release.mjs', '--tag', '--allow-dirty'], { cwd: tmp, encoding: 'utf8' });
+    assert.notEqual(bypass.status, 0);
+    assert.match(bypass.stderr, /--allow-dirty 已移除/);
+    assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: tmp, encoding: 'utf8' }).trim(), head);
+    assert.equal(execFileSync('git', ['tag', '--list'], { cwd: tmp, encoding: 'utf8' }).trim(), '');
+  } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
+});
+
 test('版本检查包含锁文件根版本并拒绝不同于固定版本', () => {
   const { spawnSync } = require('node:child_process');
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pwdmg-version-'));

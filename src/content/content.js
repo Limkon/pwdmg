@@ -202,13 +202,13 @@
    * 表现就是「点填充后密码框消失，但没有填入密码」。
    *
    * 这里在 window 的捕获阶段（比页面注册在 document 上的监听器都早）把落进覆盖层的
-   * 事件拦下来：页面完全收不到这次点击，弹层就不会被关；动作在按下瞬间执行，
-   * 此时目标输入框一定还在，而且防止默认行为后焦点也不会离开密码框。
+   * 事件拦下来：页面完全收不到这次交互，弹层就不会被关。鼠标 / 手写笔在按下时执行动作；
+   * 触摸要等 click 才执行，避免把滚动误判为点按。按下与 click 按手势配对去重，不用时间窗
+   * 吞掉紧接着的独立点按；同时防止默认焦点行为影响密码框。
    * ------------------------------------------------------------------ */
 
   const pressAction = new WeakMap(); // Element -> fn(ev)
-  const pressAt = new WeakMap(); // Element -> 由按下触发的时间戳
-  const PRESS_DEDUPE = 800;
+  const pressSequence = new WeakMap(); // Element -> 尚未消费的 pointer / touch 手势类型
   const PRESS_TYPES = ['pointerdown', 'mousedown', 'touchstart', 'click'];
 
   function bindPress(el, action) {
@@ -244,7 +244,6 @@
     if (!ev.isTrusted) return;
     const action = pressAction.get(target);
     if (!action) return;
-    pressAt.set(target, Date.now());
     try {
       action(ev);
     } catch (err) {
@@ -261,8 +260,6 @@
       ev.stopPropagation();
 
       const target = pressableFrom(ev);
-      const last = target ? pressAt.get(target) || 0 : 0;
-      const justPressed = Date.now() - last < PRESS_DEDUPE;
 
       // 面板 / 确认卡片内部：input 还是让它们正常同步；其它一律按点击控件处理
       if (!target) {
@@ -275,22 +272,47 @@
 
       if (ev.type === 'click') {
         ev.preventDefault();
-        if (justPressed) return; // 按下阶段已经执行过，别填两次
-        activatePress(target, ev); // 键盘 Enter / 空格产生的 click
+        if (!ev.isTrusted) return;
+        const sequence = pressSequence.get(target);
+        pressSequence.delete(target);
+        if ((sequence === 'pointer' || sequence === 'mouse') && ev.detail !== 0) return;
+        activatePress(target, ev); // 触摸、键盘或辅助技术产生的 click
         return;
       }
 
       if (ev.type === 'touchstart') {
-        // 不 preventDefault：手指按下还不能判断是点击还是滚动列表，
-        // 真正的动作交给随后的 click（action 未执行，pressAt 仍为旧值）
+        // 不 preventDefault：手指按下还不能判断是点击还是滚动列表；
+        // 记录触摸手势，只有后续 click 才执行动作。
+        if (!ev.isTrusted) return;
+        pressSequence.set(target, 'touch');
         return;
       }
 
-      if (ev.type === 'pointerdown' && ev.pointerType === 'touch') return;
+      if (ev.type === 'pointerdown' && ev.pointerType === 'touch') {
+        // 不 preventDefault：触摸滚动必须保持浏览器默认行为。
+        if (!ev.isTrusted) return;
+        pressSequence.set(target, 'touch');
+        return;
+      }
 
-      // 鼠标按下：先执行动作（此时输入框一定还在），并阻止焦点离开密码框
-      ev.preventDefault();
-      if (!justPressed) activatePress(target, ev);
+      if (ev.type === 'pointerdown') {
+        // 每次新的鼠标 / 手写笔按下都开始新序列，不能用上次动作的时间窗去重。
+        ev.preventDefault();
+        if (!ev.isTrusted) return;
+        pressSequence.set(target, 'pointer');
+        activatePress(target, ev);
+        return;
+      }
+
+      if (ev.type === 'mousedown') {
+        // 鼠标按下：先执行动作（此时输入框一定还在），并阻止焦点离开密码框。
+        ev.preventDefault();
+        if (!ev.isTrusted) return;
+        const sequence = pressSequence.get(target);
+        if (sequence === 'pointer' || sequence === 'touch') return; // pointerdown / 触摸的兼容鼠标事件
+        pressSequence.set(target, 'mouse');
+        activatePress(target, ev);
+      }
     };
 
     for (const type of PRESS_TYPES) {
@@ -543,20 +565,6 @@
     return '';
   }
 
-  /** 按选择器找回输入框（穿透 shadow DOM，失败返回 null） */
-  function findBySelector(selector) {
-    if (!selector) return null;
-    try {
-      for (const el of walkElements(document)) {
-        if (el.tagName !== 'INPUT') continue;
-        if (el.matches(selector) && isVisible(el)) return el;
-      }
-    } catch (err) {
-      /* 选择器写坏了就当没记住 */
-    }
-    return null;
-  }
-
   /** 页面文案里的状态关键词（登录 / 注册 / 下一步…） */
   function pageMarkers() {
     const body = document.body;
@@ -627,8 +635,7 @@
       siteMemory.markers = Array.isArray(res.memory.markers) ? res.memory.markers : [];
       siteMemory.loaded = true;
       // 拿到线索后立刻重新识别一次（首屏可能已经错过）
-      syncButtons();
-      maybeAutoPrompt();
+      syncButtons().then(() => maybeAutoPrompt()).catch(() => undefined);
     });
   }
 
@@ -663,8 +670,6 @@
    *  - 用 class 标记 role（如 class="password-input"）。
    * 这些框如果认不出来，页面上就永远不会有图标与面板。
    */
-  const passwordGuess = new WeakMap(); // el -> { sig, result }（避免每秒对整页文本框刷 getComputedStyle）
-
   function isPasswordInput(el) {
     if (!el || el.tagName !== 'INPUT') return false;
     const type = String(el.type || '').toLowerCase();
@@ -675,23 +680,19 @@
     const hint = [el.name, el.id, el.className, el.getAttribute('data-type'), el.getAttribute('placeholder')]
       .join(' ')
       .toLowerCase();
-    const sig = type + '|' + ac + '|' + hint;
-    const cached = passwordGuess.get(el);
-    if (cached && cached.sig === sig) return cached.result;
-
     const hintSays = /password|passwd|pwd|密码/.test(hint) && !/username|account|e-?mail|用户|账号/.test(hint);
-    let result = hintSays || ac === 'current-password';
-    if (!result) {
-      try {
-        const style = window.getComputedStyle(el);
-        const security = style && (style.webkitTextSecurity || style.getPropertyValue('-webkit-text-security'));
-        result = !!security && String(security).trim() !== '' && String(security).trim() !== 'none';
-      } catch (err) {
-        result = false;
-      }
+    if (hintSays || ac === 'current-password') return true;
+
+    // CSS-only masks can appear/disappear when a stylesheet or ancestor class
+    // changes without mutating the input itself. Re-read this computed property
+    // on every bounded scan instead of caching a stale negative result.
+    try {
+      const style = window.getComputedStyle(el);
+      const security = style && (style.webkitTextSecurity || style.getPropertyValue('-webkit-text-security'));
+      return !!security && String(security).trim() !== '' && String(security).trim() !== 'none';
+    } catch (err) {
+      return false;
     }
-    passwordGuess.set(el, { sig, result });
-    return result;
   }
 
   function isVisible(el) {
@@ -710,52 +711,116 @@
     return String(el.getAttribute('autocomplete') || '').toLowerCase();
   }
 
-  /**
-   * 收集 scope 内的全部元素（穿透 open shadow DOM）。
-   * mail.com 这类 SPA / web-component 页面把密码框渲染进 Shadow DOM：
-   * document.querySelectorAll 看不见，MutationObserver 也不会报 shadow 内部的变更，
-   * 所以全局查询全部走这个函数。closed shadow DOM 本质不可访问，不属于此处理范畴。
-   */
-  function* walkElements(scope) {
-    if (!scope || !scope.querySelectorAll) return;
-    for (const el of Array.from(scope.querySelectorAll('*'))) {
-      yield el;
-      if (el.shadowRoot) yield* walkElements(el.shadowRoot);
+  // The same cooperative budget is used for light DOM, open shadow roots, and
+  // input analysis. Each slice yields to the browser before doing more work.
+  const DOM_SCAN_MAX_NODES_PER_SLICE = 256;
+  const DOM_SCAN_MAX_SLICE_MS = 6;
+
+  function scanClock() {
+    return window.performance && typeof window.performance.now === 'function' ? window.performance.now() : Date.now();
+  }
+
+  function yieldDomScan() {
+    return new Promise(resolve => {
+      if (typeof window.requestIdleCallback === 'function') {
+        window.requestIdleCallback(() => resolve(), { timeout: 50 });
+      } else {
+        window.setTimeout(resolve, 0);
+      }
+    });
+  }
+
+  function createDomScanBudget() {
+    let nodes = 0, started = scanClock();
+    return {
+      step() {
+        nodes++;
+        if (nodes < DOM_SCAN_MAX_NODES_PER_SLICE && scanClock() - started < DOM_SCAN_MAX_SLICE_MS) return null;
+        return yieldDomScan().then(() => { nodes = 0; started = scanClock(); });
+      },
+    };
+  }
+
+  function createElementWalker(scope) {
+    const owner = scope && (scope.ownerDocument || (scope.nodeType === 9 ? scope : document));
+    if (!scope || !owner || typeof owner.createTreeWalker !== 'function') return null;
+    const showElement = window.NodeFilter ? window.NodeFilter.SHOW_ELEMENT : 1;
+    return owner.createTreeWalker(scope, showElement);
+  }
+
+  /** Visit the open composed tree without materializing querySelectorAll('*'). */
+  async function visitOpenElements(scope, visit, budget) {
+    const first = createElementWalker(scope);
+    if (!first) return;
+    const stack = [first];
+    while (stack.length) {
+      const walker = stack[stack.length - 1];
+      const el = walker.nextNode();
+      if (!el) { stack.pop(); continue; }
+      if (el.shadowRoot) {
+        const shadowWalker = createElementWalker(el.shadowRoot);
+        if (shadowWalker) stack.push(shadowWalker);
+      }
+      visit(el);
+      const pause = budget.step();
+      if (pause) await pause;
     }
   }
 
-  function passwordFieldsIn(scope) {
-    if (!scope || !scope.querySelectorAll) return [];
-    const out = [];
-    for (const el of walkElements(scope)) {
-      if (isPasswordInput(el) && isVisible(el)) {
-        out.push(el);
+  function composedContains(scope, el) {
+    let node = el;
+    while (node) {
+      if (node === scope) return true;
+      if (node.parentElement) node = node.parentElement;
+      else {
+        const root = typeof node.getRootNode === 'function' ? node.getRootNode() : null;
+        node = root && root.host ? root.host : null;
       }
     }
-    return out;
+    return false;
+  }
+
+  function selectorMatches(el, selector) {
+    if (!selector || !el || typeof el.matches !== 'function') return false;
+    try { return el.matches(selector); } catch (_) { return false; }
+  }
+
+  async function collectInputData(scope, budget) {
+    const work = budget || createDomScanBudget();
+    const inputs = [];
+    await visitOpenElements(scope, el => { if (el.tagName === 'INPUT') inputs.push(el); }, work);
+    const visibleInputs = [], passwords = [], passwordSet = new Set(), order = new Map();
+    for (let index = 0; index < inputs.length; index++) {
+      const el = inputs[index];
+      order.set(el, index);
+      try {
+        if (isVisible(el)) {
+          visibleInputs.push(el);
+          if (isPasswordInput(el)) { passwords.push(el); passwordSet.add(el); }
+        }
+      } catch (_) { /* detached or hostile custom DOM nodes are not fill targets */ }
+      const pause = work.step();
+      if (pause) await pause;
+    }
+    return { inputs, visibleInputs, passwords, passwordSet, order, budget: work };
+  }
+
+  async function passwordFieldsIn(scope, data) {
+    const inputData = data || await collectInputData(scope);
+    const result = [];
+    for (const el of inputData.passwords) {
+      if (composedContains(scope, el)) result.push(el);
+      const pause = inputData.budget.step();
+      if (pause) await pause;
+    }
+    return result;
   }
 
   function scoreUsernameCandidate(el) {
     const type = String(el.type || 'text').toLowerCase();
     const rejected = [
-      'password',
-      'hidden',
-      'checkbox',
-      'radio',
-      'submit',
-      'button',
-      'reset',
-      'search',
-      'file',
-      'image',
-      'color',
-      'range',
-      'date',
-      'datetime-local',
-      'month',
-      'week',
-      'time',
-      'number',
+      'password', 'hidden', 'checkbox', 'radio', 'submit', 'button', 'reset', 'search', 'file', 'image',
+      'color', 'range', 'date', 'datetime-local', 'month', 'week', 'time', 'number',
     ];
     if (rejected.includes(type)) return -Infinity;
 
@@ -774,25 +839,22 @@
     return score;
   }
 
-  function findUsernameInput(passEl, scope) {
+  async function findUsernameInput(passEl, scope, data) {
     const inputs = [];
-    for (const el of walkElements(scope)) {
-      if (el.tagName !== 'INPUT') continue;
-      if (el === passEl) continue;
-      if (isVisible(el)) inputs.push(el);
+    for (const el of data.visibleInputs) {
+      if (el !== passEl && !data.passwordSet.has(el) && composedContains(scope, el)) inputs.push(el);
+      const pause = data.budget.step();
+      if (pause) await pause;
     }
-    const before = inputs.filter(
-      (el) => el.compareDocumentPosition(passEl) & Node.DOCUMENT_POSITION_FOLLOWING
-    );
+    const passIndex = data.order.get(passEl);
+    const before = inputs.filter(el => Number.isFinite(passIndex) && data.order.get(el) < passIndex);
     const candidates = before.length ? before : inputs;
-    let best = null;
-    let bestScore = -Infinity;
+    let best = null, bestScore = -Infinity;
     for (const el of candidates) {
       const score = scoreUsernameCandidate(el);
-      if (score > bestScore) {
-        bestScore = score;
-        best = el;
-      }
+      if (score > bestScore) { bestScore = score; best = el; }
+      const pause = data.budget.step();
+      if (pause) await pause;
     }
     return bestScore >= 1 ? best : null;
   }
@@ -812,25 +874,30 @@
     return null;
   }
 
-  /** 本页「记住的」密码框（用于多表单时优先选它） */
-  function rememberedPasswordInput() {
-    if (!siteMemory.loaded || !siteMemory.pass) return null;
-    return findBySelector(siteMemory.pass);
-  }
-
-  function analyzeForm(container, passEl) {
+  async function analyzeForm(container, passEl, data) {
     if (!container) return null;
-    const passes = passwordFieldsIn(container);
+    const passes = [];
+    for (const candidate of data.passwords) {
+      if (composedContains(container, candidate)) passes.push(candidate);
+      const pause = data.budget.step();
+      if (pause) await pause;
+    }
     if (!passes.length || !passes.includes(passEl)) return null;
     const isNew = passes.length > 1 || passes.some((el) => autoCompleteOf(el) === 'new-password');
 
-    // 记住的选择器优先：同一站点下次渲染出的登录框直接命中
+    // Learned selectors are matched against the inputs already visited in this
+    // scan, avoiding a second unbounded traversal of the same subtree.
     let userEl = null;
     if (!isNew && siteMemory.loaded && siteMemory.user) {
-      const remembered = findBySelector(siteMemory.user);
-      if (remembered && container.contains(remembered) && !isPasswordInput(remembered)) userEl = remembered;
+      for (const candidate of data.visibleInputs) {
+        if (composedContains(container, candidate) && !data.passwordSet.has(candidate) && selectorMatches(candidate, siteMemory.user)) {
+          userEl = candidate; break;
+        }
+        const pause = data.budget.step();
+        if (pause) await pause;
+      }
     }
-    if (!userEl) userEl = isNew ? null : findUsernameInput(passEl, container);
+    if (!userEl && !isNew) userEl = await findUsernameInput(passEl, container, data);
 
     return {
       formEl: container,
@@ -844,30 +911,27 @@
     };
   }
 
-  function scanForms() {
-    const result = [];
-    const seen = new Set();
-    const all = [];
-    for (const el of walkElements(document)) {
-      if (isPasswordInput(el) && isVisible(el)) all.push(el);
+  async function scanForms(scope) {
+    const root = scope || document;
+    const data = await collectInputData(root);
+    const passwords = data.passwords.slice();
+    if (siteMemory.loaded && siteMemory.pass) {
+      const rememberedIndex = passwords.findIndex(el => selectorMatches(el, siteMemory.pass));
+      if (rememberedIndex > 0) passwords.unshift(passwords.splice(rememberedIndex, 1)[0]);
     }
-
-    // 记住的密码框排在前面：同一容器里有多个密码框时，以学到的那个为准
-    const remembered = rememberedPasswordInput();
-    if (remembered) {
-      const idx = all.indexOf(remembered);
-      if (idx > 0) {
-        all.splice(idx, 1);
-        all.unshift(remembered);
-      }
-    }
-
-    for (const passEl of all) {
+    const groups = new Map();
+    for (const passEl of passwords) {
       const container = containerFor(passEl);
-      if (!container || seen.has(container)) continue;
-      seen.add(container);
-      const form = analyzeForm(container, passEl);
+      if (container && !groups.has(container)) groups.set(container, passEl);
+      const pause = data.budget.step();
+      if (pause) await pause;
+    }
+    const result = [];
+    for (const [container, passEl] of groups) {
+      const form = await analyzeForm(container, passEl, data);
       if (form) result.push(form);
+      const pause = data.budget.step();
+      if (pause) await pause;
     }
     return result;
   }
@@ -967,8 +1031,35 @@
    * 图标按钮
    * ------------------------------------------------------------------ */
 
+  let buttonSyncPromise = null;
+  let buttonSyncQueued = false;
+  let domScanEpoch = 0;
+
   function syncButtons() {
-    const forms = rankForms(scanForms());
+    if (buttonSyncPromise) {
+      buttonSyncQueued = true;
+      return buttonSyncPromise;
+    }
+    const run = (async () => {
+      let passes = 0;
+      do {
+        buttonSyncQueued = false;
+        const epoch = domScanEpoch;
+        const forms = rankForms(await scanForms());
+        if (epoch === domScanEpoch) commitScannedForms(forms);
+        passes++;
+      } while (buttonSyncQueued && passes < 2);
+    })();
+    buttonSyncPromise = run.finally(() => {
+      buttonSyncPromise = null;
+      // A continuously-mutating page gets another bounded pass on a later task;
+      // never spin an unbounded scan loop in one turn.
+      if (buttonSyncQueued) window.setTimeout(() => syncButtons(), 0);
+    });
+    return buttonSyncPromise;
+  }
+
+  function commitScannedForms(forms) {
     const reusedButtons = new Set();
     // 沿用旧对象上的按钮和“上一次填充”信息，避免重复记录
     for (const next of forms) {
@@ -999,9 +1090,7 @@
     const ui = ensureOverlay();
     for (const form of state.forms) {
       // 覆盖层重建后旧按钮在 detached 的 shadow root 里，视为未挂载
-      if (form.btn && !form.btn.isConnected) {
-        form.btn = null;
-      }
+      if (form.btn && !form.btn.isConnected) form.btn = null;
     }
     for (const form of state.forms) {
       if (form.btn || form.isNew) continue; // 注册 / 修改密码表单不挂图标
@@ -1016,6 +1105,11 @@
       bindPress(btn, (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
+        if (state.panelOpen && state.active === form) {
+          state.dismissed = true;
+          closePanel();
+          return;
+        }
         state.dismissed = false;
         openPanel(form);
       });
@@ -1240,17 +1334,12 @@
   function reacquireForm(form) {
     if (!form) return null;
     if (form.passEl && form.passEl.isConnected && isVisible(form.passEl)) return form;
-    let forms = [];
-    try {
-      forms = scanForms();
-    } catch (err) {
-      forms = [];
-    }
-    const sameNode = forms.find((f) => f.passEl === form.passEl);
-    if (sameNode) return sameNode;
-    const loginForms = forms.filter((f) => !f.isNew);
-    if (loginForms.length === 1) return loginForms[0];
-    return null;
+    return scanForms().then(forms => {
+      const sameNode = forms.find((item) => item.passEl === form.passEl);
+      if (sameNode) return sameNode;
+      const loginForms = forms.filter((item) => !item.isNew);
+      return loginForms.length === 1 ? loginForms[0] : null;
+    }).catch(() => null);
   }
 
   const FILL_ROUNDS = 10;
@@ -1273,20 +1362,22 @@
     state.lastFillAt = Date.now();
     closePanel();
 
+    const fillHref = location.href;
     let attempts = 0;
     let stableReads = 0;
     let usedSent = false;
     let lastForm = form;
 
     const scheduleTick = () => {
-      const timer = setTimeout(() => { fillTimers.delete(timer); tick(); }, FILL_INTERVAL);
+      const timer = setTimeout(() => { fillTimers.delete(timer); tick().catch(() => undefined); }, FILL_INTERVAL);
       fillTimers.add(timer);
     };
-    const tick = () => {
-      if (state.locked) return;
+    const tick = async () => {
+      if (state.locked || location.href !== fillHref) return;
       attempts += 1;
-      const target = reacquireForm(lastForm);
-      if (!target) {
+      const currentTarget = reacquireForm(lastForm);
+      const target = currentTarget && typeof currentTarget.then === 'function' ? await currentTarget : currentTarget;
+      if (!target || state.locked) {
         // 页面正在重建：等下一拍再认领，别直接放弃
         if (attempts < FILL_ROUNDS) scheduleTick();
         return;
@@ -1320,14 +1411,15 @@
       scheduleTick();
     };
 
-    tick();
+    tick().catch(() => undefined);
     learnSite(form);
 
     if (submit) {
-      const timer = setTimeout(() => {
+      const timer = setTimeout(async () => {
         fillTimers.delete(timer);
         if (state.locked) return;
-        const target = reacquireForm(lastForm);
+        let target = null;
+        try { target = await reacquireForm(lastForm); } catch (_) { target = null; }
         if (target && String(target.passEl && target.passEl.value) === password) submitForm(target);
       }, 80);
       fillTimers.add(timer);
@@ -1360,10 +1452,12 @@
       if (form.btn) form.btn.setAttribute('data-hint', '1');
       // 稍等一拍再填：登录弹层往往刚渲染完还会再重排一次节点，
       // 立刻写值容易被页面自己的初始化覆盖掉
-      pendingAutoFill = setTimeout(() => {
+      pendingAutoFill = setTimeout(async () => {
         pendingAutoFill = null;
         if (state.dismissed || state.locked || !state.settings.autoFillSingle || state.entries.length !== 1) return;
-        const target = reacquireForm(form);
+        let target = null;
+        try { target = await reacquireForm(form); } catch (_) { target = null; }
+        if (state.dismissed || state.locked || !state.settings.autoFillSingle || state.entries.length !== 1) return;
         // The user or site may have populated either field during the delay.
         // Never replace those values with an automatically selected account.
         if (!target || target.passEl.value || (target.userEl && target.userEl.value)) return;
@@ -1402,7 +1496,23 @@
   }
 
   function handleCaptureResult(res, context) {
-    if (!res || state.locked) return;
+    if (state.locked) return;
+    if (!res) {
+      showToast({
+        text: '无法确认密码是否已保存',
+        sub: '扩展后台未响应；请打开扩展检查密码库，并保留原密码。',
+        timeout: 8000,
+      });
+      return;
+    }
+    if (res.ok === false && res.error) {
+      showToast({
+        text: '无法确认密码是否已保存',
+        sub: '请打开扩展检查密码库；确认前请保留原密码。',
+        timeout: 8000,
+      });
+      return;
+    }
     if (res.saved) {
       showToast({
         text:
@@ -1545,7 +1655,11 @@
     hideAsk();
     // 真正的新密码存在后台的会话里（页面跳转也不会丢）
     const res = await sendMessage({ type: 'credential:resolvePending', accept: true, pendingToken: pending.pendingToken });
-    if (res && res.ok && res.saved) {
+    if (!res) {
+      showToast({ text: '无法确认密码更新结果', sub: '扩展后台未响应；请打开扩展检查密码库，并保留旧密码。', timeout: 8000 });
+      return;
+    }
+    if (res.ok && res.saved) {
       showToast({
         text: '已更新 ' + U.prettyHost(pending.host) + (pending.username ? ' · ' + pending.username : '') + ' 的密码',
         sub: '正在同步到 WebDAV',
@@ -1592,13 +1706,15 @@
         if (!ev.isTrusted) return;
         const target = ev.target;
         if (!(target instanceof HTMLFormElement)) return;
-        const form =
-          state.forms.find((f) => f.formEl === target) ||
-          (() => {
-            const passEl = passwordFieldsIn(target)[0];
-            return passEl ? analyzeForm(target, passEl) : null;
-          })();
-        if (form) dispatchCapture(form, 'submit');
+        (async () => {
+          let form = state.forms.find((item) => item.formEl === target);
+          if (!form) {
+            const data = await collectInputData(target);
+            const passes = await passwordFieldsIn(target, data);
+            if (passes.length) form = await analyzeForm(target, passes[0], data);
+          }
+          if (form && !state.locked) dispatchCapture(form, 'submit');
+        })().catch(() => undefined);
       },
       true
     );
@@ -1754,7 +1870,7 @@
       setTimeout(() => refresh(), 2500);
     }
 
-    syncButtons();
+    try { await syncButtons(); } catch (_) { /* keep prior forms; the periodic scan will retry */ }
     if (state.locked) {
       pendingGeneration++;
       pendingCheckedFor = '';
@@ -1786,6 +1902,8 @@
     state.dismissed = false;
     state.refreshCount = 0;
     state.lockedHintShown = false;
+    domScanEpoch++;
+    for (const form of state.forms) if (form.btn) form.btn.remove();
     state.forms = [];
     pendingCheckedFor = '';
     pendingGeneration++;
@@ -1803,9 +1921,11 @@
       onNavigate();
     }, 800);
 
-    const rescan = U.debounce(() => {
-      syncButtons();
-      if (!state.autoOpened) maybeAutoPrompt();
+    const rescan = U.debounce(async () => {
+      try {
+        await syncButtons();
+        if (!state.autoOpened) maybeAutoPrompt();
+      } catch (_) { /* a later bounded scan or navigation will retry */ }
     }, 500);
 
     try {

@@ -28,6 +28,28 @@
     else delete node.dataset.state;
   }
 
+  const activeActions = new Set();
+  function runAction(key, target, handler, event) {
+    if (activeActions.has(key) || (target && 'disabled' in target && target.disabled)) return Promise.resolve();
+    activeActions.add(key);
+    const wasDisabled = target && 'disabled' in target ? target.disabled : null;
+    if (wasDisabled !== null) target.disabled = true;
+    let result;
+    try { result = handler(event); }
+    catch (error) { result = Promise.reject(error); }
+    return Promise.resolve(result).catch(error => {
+      const id = target && target.id || '';
+      const output = id.startsWith('enc-') ? el('sync-status') : id.startsWith('opt-') ? el('behavior-hint') : el('sync-status');
+      setResult(output, '操作失败：' + (error && error.message ? error.message : error), 'error');
+    }).finally(() => {
+      activeActions.delete(key);
+      if (wasDisabled !== null && target && target.isConnected) target.disabled = wasDisabled;
+    });
+  }
+  function bindAction(node, type, key, handler) {
+    node.addEventListener(type, event => { runAction(key, event.currentTarget, handler, event); });
+  }
+
   function formatBytes(bytes) {
     if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
     if (bytes < 1024) return bytes + ' B';
@@ -42,19 +64,20 @@
     } catch (err) {
       /* 回退 */
     }
+    let ta;
     try {
-      const ta = document.createElement('textarea');
+      ta = document.createElement('textarea');
       ta.value = text;
       ta.style.position = 'fixed';
       ta.style.top = '-1000px';
       ta.style.opacity = '0';
       document.body.appendChild(ta);
       ta.select();
-      const ok = document.execCommand('copy');
-      ta.remove();
-      return ok;
+      return document.execCommand('copy');
     } catch (err) {
       return false;
+    } finally {
+      if (ta) { ta.value = ''; ta.remove(); }
     }
   }
 
@@ -130,7 +153,9 @@
     };
   }
 
+  let behaviorEpoch = 0;
   const saveBehavior = async (event) => {
+    const request = ++behaviorEpoch;
     const all = collectBehavior();
     const keys = {
       'opt-autosave': 'autoSave', 'opt-autoprompt': 'autoPrompt', 'opt-autoopen': 'autoOpenPanel',
@@ -142,11 +167,16 @@
     const patch = key ? { [key]: all[key] } : all;
     // 实时更新本地 UI 的禁用态，手感更直观
     updateSharedUi(Object.assign({}, state.settings || {}, patch));
-    const saved = await sendMessage({ type: 'settings:saveBehavior', patch });
-    if (!saved || !saved.ok || !saved.settings) {
-      setResult(el('behavior-hint'), (saved && saved.error) || '设置保存失败', 'error');
-      state.settings = await Store.getSettings();
-      fillBehavior(state.settings);
+    let saved, failure;
+    try { saved = await sendMessage({ type: 'settings:saveBehavior', patch }); }
+    catch (error) { failure = error; }
+    if (request !== behaviorEpoch) return;
+    if (failure || !saved || !saved.ok || !saved.settings) {
+      setResult(el('behavior-hint'), failure ? '设置保存失败：' + (failure.message || failure) : (saved && saved.error) || '设置保存失败', 'error');
+      try {
+        state.settings = await Store.getSettings();
+        if (request === behaviorEpoch) fillBehavior(state.settings);
+      } catch (_) { /* Keep the current controls if storage is temporarily unavailable. */ }
       return;
     }
     state.settings = saved.settings;
@@ -156,7 +186,7 @@
     hint.textContent = '已保存 · ' + new Date().toLocaleTimeString();
     // 刷新“本机记住”一行的真实状态（共享模式下已强制关闭）
     const status = await sendMessage({ type: 'vault:rememberStatus' }).catch(() => null);
-    if (status && status.ok) renderRemember(status.remember);
+    if (request === behaviorEpoch && status && status.ok) renderRemember(status.remember);
   };
 
   /* ------------------------------ 主密码加密 ------------------------------ */
@@ -257,7 +287,7 @@
     el('enc-pass1').value = '';
     el('enc-pass2').value = '';
     if (res && res.ok) {
-      setMsg('enc-enable-msg', '已启用加密 · ' + (res.entries || 0) + ' 个账号', 'ok');
+      setMsg('enc-enable-msg', '已启用加密 · ' + (res.entries || 0) + ' 个账号' + (res.warning ? '；' + res.warning : ''), res.warning ? 'warn' : 'ok');
       await refreshAll();
     } else {
       setMsg('enc-enable-msg', (res && res.error) || '启用失败', 'error');
@@ -294,7 +324,7 @@
 
   async function disableEncryption() {
     const ok = window.confirm(
-      '关闭加密后，同步源上的密码库会变回明文 JSON，任何能访问该文件的人都能看到密码。统一密码备份将暂停；再次启用后可能需要旧主密码重新关联备份设置。确定继续？'
+      '关闭加密后，同步源上的密码库会变回明文 JSON，任何能访问该文件的人都能看到密码。多源模式将把同步成员的连接凭据明文保存在本机扩展设置中；不会明文保存备份密钥。统一密码备份和存储源设置将暂停；如需修改同步成员或连接，请先重新启用加密，再次启用后可能需要旧主密码重新关联备份设置。确定继续？'
     );
     if (!ok) return;
     const res = await sendMessage({ type: 'vault:disableEncryption' });
@@ -342,7 +372,7 @@
       return;
     }
     if (res.ok) {
-      setResult(el('sync-status'), '同步完成 · 共 ' + (res.entries || 0) + ' 个账号', 'ok');
+      setResult(el('sync-status'), res.pending && res.error ? '部分来源同步成功；失败来源将自动重试：' + res.error : '同步完成 · 共 ' + (res.entries || 0) + ' 个账号' + (res.pending ? '；本地变更待同步' : ''), res.pending && res.error ? 'error' : 'ok');
     } else {
       setResult(el('sync-status'), '同步失败：' + (res.configured === false ? '尚未配置同步源，请在第 2 项为共享存储源选择「设为同步源」。' : (res.error || '未知错误')), 'error');
     }
@@ -350,11 +380,11 @@
   }
 
   async function pullRemote() {
-    const ok = window.confirm('将用 同步源上的文件覆盖本地缓存，未上传的本地改动会丢失。继续？');
+    const ok = window.confirm('将用主同步源上的文件替换本地缓存；若已启用同步组，还会将替换结果同步到其他来源。未上传的本地改动会丢失。继续？');
     if (!ok) return;
     setResult(el('sync-status'), '正在从同步源拉取…');
     const res = await sendMessage({ type: 'vault:pull' });
-    if (res && res.ok) setResult(el('sync-status'), '已从同步源重新拉取', 'ok');
+    if (res && res.ok) setResult(el('sync-status'), res.pending ? '已从主同步源拉取到本地；同步组尚未完全更新，将自动重试' + (res.error ? '：' + res.error : '') : '已从同步源重新拉取', res.pending ? 'warn' : 'ok');
     else setResult(el('sync-status'), '拉取失败：' + (res && res.error === '尚未配置 WebDAV 地址' ? '尚未配置同步源，请在第 2 项为共享存储源选择「设为同步源」。' : ((res && res.error) || '未知错误')), 'error');
     await refreshVault({ keepStatus: true });
   }
@@ -369,6 +399,13 @@
       setResult(el('sync-status'), (res && res.error) || '导出失败', 'error');
       return;
     }
+    if (res.warning) {
+      const proceed = window.confirm('本地密码库写入结果无法确认。此导出取自当前内存，可能包含尚未落盘的变更，也可能与重新启动后的数据不同；它只能作为临时恢复副本，不能证明数据已保存。建议先重启扩展并核对。仍要导出？');
+      if (!proceed) {
+        setResult(el('sync-status'), '已取消不确定状态下的导出；请重启扩展并核对密码库。', 'warn');
+        return;
+      }
+    }
     const blob = new Blob([res.text], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
@@ -378,7 +415,7 @@
     link.click();
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 5000);
-    setResult(el('sync-status'), '已导出 ' + res.entries + ' 个账号', 'ok');
+    setResult(el('sync-status'), '已导出 ' + res.entries + ' 个账号' + (res.warning ? '；此文件含未确认状态，请重启扩展后核对，不应视为已保存版本' : ''), res.warning ? 'warn' : 'ok');
     state.settings = await Store.getSettings();
     renderExportHint();
   }
@@ -511,9 +548,16 @@
     );
   }
 
+  let historyEpoch = 0;
   async function refreshHistory() {
+    const request = ++historyEpoch;
     const res = await sendMessage({ type: 'vault:history' });
-    const items = (res && res.items) || [];
+    if (request !== historyEpoch) return;
+    if (!res || !res.ok || !Array.isArray(res.items)) {
+      setResult(el('sync-status'), (res && res.error) || '无法读取本地快照，请重试', 'error');
+      return;
+    }
+    const items = res.items;
     const list = el('history-list');
     list.textContent = '';
     el('history-empty').hidden = items.length > 0;
@@ -541,7 +585,7 @@
       restore.type = 'button';
       restore.className = 'btn ghost';
       restore.textContent = '恢复';
-      restore.addEventListener('click', () => restoreHistory(item));
+      bindAction(restore, 'click', 'vault-remote-operation', () => restoreHistory(item));
 
       li.append(meta, restore);
       list.appendChild(li);
@@ -549,6 +593,7 @@
   }
 
   async function restoreHistory(item) {
+    ++historyEpoch;
     const ok = window.confirm(
       '用这份快照覆盖当前密码库并同步到已配置的存储源？\n\n快照时间：' +
         U.formatRelativeTime(item.at) +
@@ -558,8 +603,8 @@
     setResult(el('sync-status'), '正在恢复快照…');
     const res = await sendMessage({ type: 'vault:restoreHistory', id: item.id || '', at: item.at });
     if (res && res.ok) {
-      const syncNote = res.sync ? (res.sync.ok ? ' · 已同步' : ' · 待同步') : '';
-      setResult(el('sync-status'), '已恢复到 ' + res.entries + ' 个账号' + syncNote, 'ok');
+      const syncNote = res.sync ? (res.sync.pending ? ' · 部分来源待恢复，将自动重试' : res.sync.ok ? ' · 已同步' : ' · 待同步') : '';
+      setResult(el('sync-status'), '已恢复到 ' + res.entries + ' 个账号' + syncNote, res.sync && res.sync.pending ? 'warn' : 'ok');
       await refreshVault({ keepStatus: true });
       await refreshHistory();
     } else {
@@ -568,54 +613,76 @@
   }
 
   async function pushLocal() {
-    const ok = window.confirm(
-      '把本地的密码库整体覆盖到已配置的同步源？\n\n远端当前的改动会被丢弃（覆盖前会自动留一份快照）。' +
-        '远端文件损坏时用这个按钮修复。'
+    const ok = window.confirm(state.settings && state.settings.syncGroupEnabled
+      ? '把本地密码库作为替换恢复传播到整个同步组？远端独有账号会被删除，离线来源恢复后仍会继续处理。无法验证的来源不会被覆盖，不能用此操作修复无法验证的文件。请先保留独立备份。'
+      : '把本地的密码库整体覆盖到已配置的同步源？\n\n远端当前的改动会被丢弃（覆盖前会自动留一份快照）。远端文件损坏时用这个按钮修复。'
     );
     if (!ok) return;
+    ++historyEpoch;
     setResult(el('sync-status'), '正在上传本地密码库…');
     const res = await sendMessage({ type: 'vault:push' });
     if (res && res.ok) {
-      setResult(el('sync-status'), '已用本地覆盖远端（' + res.entries + ' 个账号）', 'ok');
+      setResult(el('sync-status'), '已用本地覆盖远端（' + res.entries + ' 个账号）' + (res.pending ? '；部分来源待更新，将自动重试' : ''), res.pending ? 'warn' : 'ok');
       await refreshVault({ keepStatus: true });
       await refreshHistory();
     } else {
-      setResult(el('sync-status'), '覆盖失败：' + ((res && res.error) || '未知错误'), 'error');
+      setResult(el('sync-status'), (res && res.pending ? '替换恢复尚未完成，将自动重试；请保留数据：' : '覆盖失败：') + ((res && res.error) || '未知错误'), 'error');
     }
   }
 
   async function clearHistory() {
     if (!window.confirm('清空所有本地快照？清空后就没法再用它们恢复旧版本了。')) return;
+    ++historyEpoch;
     const res = await sendMessage({ type: 'vault:clearHistory' });
     if (res && res.ok) {
       setResult(el('sync-status'), '已清空本地快照', 'ok');
       await refreshHistory();
+    } else {
+      setResult(el('sync-status'), (res && res.error) || '清空快照失败', 'error');
     }
   }
 
   /* ------------------------------ 密码库列表 ------------------------------ */
 
-  function matchesFilter(entry) {
-    const q = state.filter.trim().toLowerCase();
-    if (!q) return true;
-    return [entry.host, entry.username, entry.title, entry.notes]
-      .join(' ')
-      .toLowerCase()
-      .includes(q);
+  const MAX_VISIBLE_ENTRIES = 1000;
+  // Search runs on every keystroke over the whole vault; cache each entry's
+  // lowercase haystack. Entries are replaced wholesale on refresh, so the
+  // WeakMap entries for stale objects are collected automatically.
+  const filterHaystacks = new WeakMap();
+  function matchesFilter(entry, query) {
+    if (!query) return true;
+    let haystack = filterHaystacks.get(entry);
+    if (haystack === undefined) {
+      haystack = [entry.host, entry.username, entry.title, entry.notes].join(' ').toLowerCase();
+      filterHaystacks.set(entry, haystack);
+    }
+    return haystack.includes(query);
   }
 
   function renderVault() {
     const list = el('vault-list');
     list.textContent = '';
-    const entries = state.vault.entries.filter(matchesFilter);
+    const query = state.filter.trim().slice(0, 200).toLowerCase();
+    const entries = state.vault.entries.filter(entry => matchesFilter(entry, query));
+    const visible = entries.slice(0, MAX_VISIBLE_ENTRIES);
+    const limit = el('vault-list-limit');
+    limit.hidden = entries.length <= visible.length;
+    limit.textContent = limit.hidden ? '' : '当前匹配 ' + entries.length + ' 个账号；为保持页面响应，仅显示前 ' + visible.length + ' 个。请缩小搜索范围。';
     const total = state.vault.entries.length;
-    el('vault-count').textContent = String(total);
+    const locked = !!(state.encryption && state.encryption.locked);
+    el('vault-count').textContent = locked ? '–' : String(total);
     el('vault-empty').hidden = total > 0;
-    el('vault-empty').textContent = state.filter
-      ? '没有匹配「' + state.filter + '」的账号。'
-      : '密码库里还没有账号。去网站上登录一次，或在弹窗里手动添加。';
+    el('vault-empty').textContent = locked
+      ? '密码库已锁定，解锁后显示账号。'
+      : state.filter
+        ? '没有匹配「' + state.filter + '」的账号。'
+        : '密码库里还没有账号。去网站上登录一次，或在弹窗里手动添加。';
+    // Locked: do not present the empty placeholder vault as "0 accounts"
+    // (and do not surface sync/dirty state); refreshAll fills the meta line
+    // only when unlocked.
+    if (locked) el('vault-meta').textContent = '密码库已锁定';
 
-    for (const entry of entries) list.appendChild(renderRow(entry));
+    for (const entry of visible) list.appendChild(renderRow(entry));
   }
 
   function renderRow(entry) {
@@ -663,10 +730,14 @@
     btn.type = 'button';
     btn.className = 'mini' + (extra ? ' ' + extra : '');
     btn.textContent = label;
-    btn.addEventListener('click', (ev) => {
+    btn.addEventListener('click', async ev => {
       ev.preventDefault();
       ev.stopPropagation();
-      onClick(btn);
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try { await onClick(btn); }
+      catch (error) { setResult(el('sync-status'), '操作失败：' + (error && error.message ? error.message : error), 'error'); }
+      finally { if (btn.isConnected) btn.disabled = false; }
     });
     return btn;
   }
@@ -682,7 +753,7 @@
       }, 3000);
       return;
     }
-    deleteEntry(entry);
+    return deleteEntry(entry);
   }
 
   async function deleteEntry(entry) {
@@ -730,31 +801,35 @@
     cancel.type = 'button';
     cancel.className = 'btn ghost';
     cancel.textContent = '取消';
-    cancel.addEventListener('click', () => refreshVault());
+    bindAction(cancel, 'click', 'entry-cancel-' + entry.id, async () => refreshVault());
     const save = document.createElement('button');
     save.type = 'button';
     save.className = 'btn primary';
     save.textContent = '保存';
-    save.addEventListener('click', async () => {
-      const url = urlInput.value.trim();
-      const host = U.normalizeHost(url);
-      if (!host) {
-        setResult(el('sync-status'), '网站地址不合法', 'error');
-        return;
-      }
-      const payload = Object.assign({}, entry, {
-        url: /^https?:\/\//i.test(url) ? url : 'https://' + host,
-        host,
-        username: userInput.value.trim(),
-        password: passInput.value,
-      });
-      const res = await sendMessage({ type: 'vault:saveEntry', entry: payload, expectedUpdatedAt: entry.updatedAt });
-      if (res && res.ok) {
-        setResult(el('sync-status'), '已保存修改', 'ok');
-        await refreshVault({ keepStatus: true });
-      } else {
-        setResult(el('sync-status'), '保存失败：' + ((res && res.error) || '未知错误'), 'error');
-      }
+    bindAction(save, 'click', 'entry-save-' + entry.id, async () => {
+      const controls = [urlInput, userInput, passInput, cancel];
+      controls.forEach(node => { node.disabled = true; });
+      try {
+        const url = urlInput.value.trim();
+        const host = U.normalizeHost(url);
+        if (!host) {
+          setResult(el('sync-status'), '网站地址不合法', 'error');
+          return;
+        }
+        const payload = Object.assign({}, entry, {
+          url: /^https?:\/\//i.test(url) ? url : 'https://' + host,
+          host,
+          username: userInput.value.trim(),
+          password: passInput.value,
+        });
+        const res = await sendMessage({ type: 'vault:saveEntry', entry: payload, expectedUpdatedAt: entry.updatedAt });
+        if (res && res.ok) {
+          setResult(el('sync-status'), '已保存修改', 'ok');
+          await refreshVault({ keepStatus: true });
+        } else {
+          setResult(el('sync-status'), '保存失败：' + ((res && res.error) || '未知错误'), 'error');
+        }
+      } finally { controls.forEach(node => { if (node.isConnected) node.disabled = false; }); }
     });
     row.append(cancel, save);
 
@@ -807,11 +882,12 @@
     renderVault();
     renderExportHint();
 
-    const meta = el('vault-meta');
-    const bits = ['共 ' + state.vault.entries.length + ' 个账号'];
-    bits.push(res.lastSyncAt ? '上次同步 ' + U.formatRelativeTime(res.lastSyncAt) : '尚未同步');
-    if (res.dirty) bits.push('有改动待上传');
-    meta.textContent = bits.join(' · ');
+    if (!res.locked) {
+      const bits = ['共 ' + state.vault.entries.length + ' 个账号'];
+      bits.push(res.lastSyncAt ? '上次同步 ' + U.formatRelativeTime(res.lastSyncAt) : '尚未同步');
+      if (res.dirty) bits.push('有改动待上传');
+      el('vault-meta').textContent = bits.join(' · ');
+    }
 
     if (!options || !options.keepStatus) {
       if (res.locked) {
@@ -840,7 +916,10 @@
     } else {
       current.textContent = '当前同步源：未配置';
     }
-    if (settings.syncSourceId || settings.syncSource) {
+    if (settings.syncGroupEnabled) {
+      const members = (state.syncSourceNames || []).filter(item => item.syncMember).map(item => item.name);
+      node.textContent = members.length ? '多源同步已启用：' + members.join('、') + '；失败来源会自动重试。' : '多源同步已启用；解锁存储源后查看成员。';
+    } else if (settings.syncSourceId || settings.syncSource) {
       node.textContent = '已配置同步源；可在下方存储源列表管理或更换。';
     } else if (settings.webdavUrl) {
       node.textContent = '正在使用之前配置的 WebDAV 同步连接；原配置继续生效。可在下方添加共享存储源并设为同步源以更换。';
@@ -849,37 +928,43 @@
     }
   }
 
+  let settingsEpoch = 0;
   async function refreshAll() {
-    state.settings = await Store.getSettings();
+    const epoch = ++settingsEpoch;
+    ++behaviorEpoch;
+    ++vaultEpoch;
+    const settings = await Store.getSettings();
+    if (epoch !== settingsEpoch) return;
+    state.settings = settings;
     renderSyncSource(state.settings);
     fillBehavior(state.settings);
     await refreshVault();
   }
 
   async function init() {
-    state.settings = await Store.getSettings();
-    renderSyncSource(state.settings);
-    fillBehavior(state.settings);
-    await refreshVault();
+    await refreshAll();
     await refreshHistory();
   }
 
   /* ------------------------------ 事件 ------------------------------ */
 
+  const refreshFromExternalState = () => refreshAll().catch(error => {
+    setResult(el('sync-status'), '刷新状态失败：' + (error && error.message ? error.message : error), 'error');
+  });
   window.addEventListener('pwdmg-backup-sources-updated', event => {
     state.syncSourceNames = event.detail;
     if (state.settings) renderSyncSource(state.settings);
   });
-  window.addEventListener('pwdmg-sync-settings-changed', () => { refreshAll().catch(() => undefined); });
+  window.addEventListener('pwdmg-sync-settings-changed', refreshFromExternalState);
   el('go-storage-section').addEventListener('click', () => {
     el('storage-section').scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
-  el('notice-dismiss').addEventListener('click', dismissNotice);
-  el('btn-push').addEventListener('click', pushLocal);
-  el('btn-history').addEventListener('click', refreshHistory);
-  el('btn-clear-history').addEventListener('click', clearHistory);
-  el('enc-enable-btn').addEventListener('click', enableEncryption);
-  el('enc-unlock-btn').addEventListener('click', unlockEncryption);
+  bindAction(el('notice-dismiss'), 'click', 'clear-notice', dismissNotice);
+  bindAction(el('btn-push'), 'click', 'vault-remote-operation', pushLocal);
+  bindAction(el('btn-history'), 'click', 'history-refresh', refreshHistory);
+  bindAction(el('btn-clear-history'), 'click', 'history-clear', clearHistory);
+  bindAction(el('enc-enable-btn'), 'click', 'vault-security', enableEncryption);
+  bindAction(el('enc-unlock-btn'), 'click', 'vault-security', unlockEncryption);
   async function applyRememberDevice() {
     // 共享电脑模式下禁止操作本机记住
     if (state.settings && state.settings.sharedMode) {
@@ -921,38 +1006,38 @@
       setMsg('enc-remember-msg', (res && res.error) || '保存失败', 'error');
     }
   }
-  el('enc-remember-chk').addEventListener('change', applyRememberDevice);
-  el('enc-remember-days').addEventListener('change', applyRememberDevice);
-  el('enc-lock-btn').addEventListener('click', lockEncryption);
-  el('enc-disable-btn').addEventListener('click', disableEncryption);
-  el('enc-change-btn').addEventListener('click', changeMasterPassword);
-  el('enc-unlock-pass').addEventListener('keydown', (ev) => {
+  bindAction(el('enc-remember-chk'), 'change', 'vault-security', applyRememberDevice);
+  bindAction(el('enc-remember-days'), 'change', 'vault-security', applyRememberDevice);
+  bindAction(el('enc-lock-btn'), 'click', 'vault-security', lockEncryption);
+  bindAction(el('enc-disable-btn'), 'click', 'vault-security', disableEncryption);
+  bindAction(el('enc-change-btn'), 'click', 'vault-security', changeMasterPassword);
+  el('enc-unlock-pass').addEventListener('keydown', ev => {
     if (ev.key === 'Enter') {
       ev.preventDefault();
-      unlockEncryption();
+      runAction('vault-security', el('enc-unlock-btn'), unlockEncryption, ev);
     }
   });
-  el('btn-sync').addEventListener('click', syncNow);
-  el('btn-pull').addEventListener('click', pullRemote);
-  el('btn-export').addEventListener('click', exportVault);
-  el('file-import').addEventListener('change', async (ev) => {
+  bindAction(el('btn-sync'), 'click', 'vault-remote-operation', syncNow);
+  bindAction(el('btn-pull'), 'click', 'vault-remote-operation', pullRemote);
+  bindAction(el('btn-export'), 'click', 'vault-export', exportVault);
+  bindAction(el('file-import'), 'change', 'vault-remote-operation', async ev => {
     const file = ev.target.files && ev.target.files[0];
     ev.target.value = '';
     if (file) await importVault(file);
   });
 
-  ['opt-autosave', 'opt-autoprompt', 'opt-autoopen', 'opt-autofill', 'opt-subdomains', 'opt-confirm-change', 'opt-noifmatch', 'opt-rotation-consent'].forEach((id) => {
+  ['opt-autosave', 'opt-autoprompt', 'opt-autoopen', 'opt-autofill', 'opt-subdomains', 'opt-confirm-change', 'opt-noifmatch', 'opt-rotation-consent', 'opt-shared', 'opt-autolock', 'opt-interval'].forEach(id => {
     const node = el(id);
-    if (node) node.addEventListener('change', saveBehavior);
+    if (!node) return;
+    // Settings writes are serialized in the shared store and the epoch above
+    // discards stale responses. Do not suppress a quick second toggle: it must
+    // enqueue the latest desired value rather than leave the first one saved.
+    const onSave = event => {
+      saveBehavior(event).catch(error => setResult(el('behavior-hint'), '设置保存失败：' + (error && error.message ? error.message : error), 'error'));
+    };
+    node.addEventListener('change', onSave);
+    if (id === 'opt-autolock') node.addEventListener('blur', onSave);
   });
-  const sharedNode = el('opt-shared');
-  if (sharedNode) sharedNode.addEventListener('change', saveBehavior);
-  const lockNode = el('opt-autolock');
-  if (lockNode) {
-    lockNode.addEventListener('change', saveBehavior);
-    lockNode.addEventListener('blur', saveBehavior);
-  }
-  el('opt-interval').addEventListener('change', saveBehavior);
 
   const onSearch = U.debounce(() => {
     state.filter = el('search').value;
@@ -963,19 +1048,30 @@
   const runtime = window.PwdmgApi.api && window.PwdmgApi.api.runtime;
   if (runtime && runtime.onMessage && typeof runtime.onMessage.addListener === 'function') {
     runtime.onMessage.addListener(message => {
-      if (!message || message.type !== 'vault:locked') return;
+      if (!message) return;
+      if (message.type === 'vault:state-changed') {
+        refreshFromExternalState();
+        return;
+      }
+      if (message.type !== 'vault:locked') return;
       ++vaultEpoch;
       state.vault = Vault.empty();
       state.encryption = { encrypted: true, locked: true };
-      document.querySelectorAll('input[type="password"]').forEach(input => { input.value = ''; });
+      document.querySelectorAll('input[type="password"], #vault-list .editpanel input').forEach(input => { input.value = ''; });
+      document.querySelectorAll('#vault-list .secret').forEach(node => { node.textContent = ''; });
       renderEncryption(state.encryption);
       renderVault();
-      el('vault-meta').textContent = '密码库已锁定';
       setResult(el('sync-status'), '密码库已锁定', 'error');
       window.dispatchEvent(new CustomEvent('pwdmg-master-state-changed', { detail: { encrypted: true, locked: true } }));
     });
   }
-  window.addEventListener('pwdmg-backup-restored', () => refreshAll().catch(() => undefined));
+  const localStorageChanges = window.PwdmgApi.api && window.PwdmgApi.api.storage && window.PwdmgApi.api.storage.onChanged;
+  if (localStorageChanges && typeof localStorageChanges.addListener === 'function') {
+    localStorageChanges.addListener((changes, area) => {
+      if (area === 'local' && changes && (changes.settings || changes.vaultCache)) refreshFromExternalState();
+    });
+  }
+  window.addEventListener('pwdmg-backup-restored', refreshFromExternalState);
 
   init().catch((err) => {
     setResult(el('sync-source-status'), '初始化失败：' + (err && err.message ? err.message : err), 'error');
