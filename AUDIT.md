@@ -206,7 +206,7 @@
   1. 本轮新增故障注入覆盖存储源配置/活动设置的写前失败、两种部分提交、响应丢失、回滚失败后重启恢复与恢复前暂停同步；多源改密/关闭加密及备份密钥 journal 也有代表性清理测试。仍未对每个直接 `storage.local/session.get/set/remove` 调用、所有迁移日志清理时序和每个 service worker 中断点做穷尽故障注入；真实浏览器 storage 语义须实测。
   2. `src/shared/backup-providers.js` 与 `src/shared/webdav.js` 的无流式读取现 fail closed，拒绝完整 `arrayBuffer()` 回退；剩余问题是 Chrome/Firefox 及各 provider 是否在实际响应中提供支持的流，需在真实浏览器/服务环境验证，不得把不支持流式读取的响应退回到不受限分配。
 - **内容脚本扫描待办已完成：**`src/content/content.js` 对 light DOM 与 open shadow roots 共用 256 节点/6ms 协作式分片预算，并加入大型页面末尾 shadow root 与 CSS-only 掩码变化测试；完整 `test/content.test.js` 已通过。预算限制单片耗时，不限制超大页面的累计节点数或扫描总时长。
-- **PR 状态：**PR #25 已存在，head 为 `arena/4b2c73f2-pwdmg`，目标为 `main`；本轮后续修改应提交并推送到该分支更新现有 PR，不新建 PR。PR 的最终状态与 checks 在本轮结束前重新核验并记录。
+- **PR 状态（2026-12-13 复核）：**已更新现有 [PR #25](https://github.com/Limkon/pwdmg/pull/25)，head 为 `arena/4b2c73f2-pwdmg`，目标为 `main`；GitHub 当前报告 `OPEN`、`MERGEABLE`、`CLEAN`，未报告 checks。本轮复用该 PR，未另建 PR。
 - **正式发布状态：未就绪，且未发布。** 合并 PR 只整合源码，不会自动创建 Release。`v1.9.0` tag 不得重用；新版本号须由用户决定。当前版本检查/发布脚本把版本固定为 `1.9.0`，因此针对新版本的 `npm run release -- <版本> --tag` 目前会被版本保护拒绝；获批版本后还需先有意更新版本保护及 `package.json`、lockfile、两个 manifest 的版本，再验证、打新 tag 并推送该 tag，届时 GitHub Actions 才会运行 Release job。不要在此之前打 tag、创建 Release 或上架商店。
 - **外部验证仍未完成：**完整 Chrome/Firefox 扩展端到端、真实 WebDAV/S3/R2/Telegram 服务兼容性、GitHub Actions 手动运行/失败重跑及真实 tag Release 流程均未验证；请按本文“七类外部限制及用户验证步骤”中的隔离测试配置文件、虚构凭据和一次性存储步骤验证。不要在生产密码库上做故障注入，也不要共享真实凭据。
 
