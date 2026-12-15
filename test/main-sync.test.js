@@ -447,3 +447,250 @@ test('认证成功但密码库正文为空的历史槽不作为有效版本', as
     await assert.rejects(sync.write(result.text, valid, { encrypted: false }, null), /无法验证/);
   } finally { global.fetch = old; }
 });
+
+function objectServer() {
+  const files = new Map(), calls = []; let version = 0, loseWrite = false, ignoreCreate = false;
+  return {files, calls, loseNextWrite() { loseWrite = true; }, ignoreConditions(value) { ignoreCreate = value; },
+    seed(url, text) { files.set(url, {text, etag: '"' + (++version) + '"'}); },
+    async fetch(url, options) {
+      calls.push({url, method: options.method});
+      const file = files.get(url), h = options.headers || {};
+      if (options.method === 'GET') return file ? new Response(file.text, {headers: {etag: file.etag}}) : new Response('', {status: 404});
+      if (options.method === 'PUT') {
+        if (!ignoreCreate && ((h['if-none-match'] === '*' && file) || (h['if-match'] && (!file || file.etag !== h['if-match'])))) return new Response('', {status: 412});
+        files.set(url, {text: options.body, etag: '"' + (++version) + '"'});
+        if (loseWrite && /pwdmg-history-\d/.test(url)) { loseWrite = false; throw Error('response lost'); }
+        return new Response('', {status: 200});
+      }
+      if (options.method === 'DELETE') {
+        if (h['if-match'] && (!file || file.etag !== h['if-match'])) return new Response('', {status: 412});
+        files.delete(url); return new Response(null, {status: 204});
+      }
+      throw Error('unexpected method');
+    }};
+}
+function objectSource(type) { return {name: 'object', type, mainSync: true, sharedSync: true, bucket: 'test-bucket', region: type === 'r2' ? 'auto' : 'us-east-1', accountId: 'a'.repeat(32), accessKeyId: 'access', secretAccessKey: 'secret', prefix: 'test'}; }
+
+test('对象同步三槽：保留旧文件、轮换、损坏回退、写入不明后重读', async () => {
+  for (const type of ['s3', 'r2']) {
+    const original = global.fetch, object = objectServer(); global.fetch = object.fetch;
+    try {
+      const source = objectSource(type), sync = M.create(source, P, C, V);
+      const host = type === 's3' ? 'https://test-bucket.s3.us-east-1.amazonaws.com/test/' : 'https://' + 'a'.repeat(32) + '.r2.cloudflarestorage.com/test-bucket/test/';
+      const legacy = host + 'pwdmg.json', initial = V.serialize(V.upsert(V.empty(), {url: 'https://site.example', username: 'a', password: 'one'}).vault);
+      object.seed(legacy, initial);
+      let read = await sync.read(null); assert.equal(read.legacy, true);
+      for (let i = 0; i < 5; i++) {
+        await sync.write(read.etag, initial, {encrypted: false}, null);
+        read = await sync.read(null);
+      }
+      assert.equal(object.files.get(legacy).text, initial);
+      assert.equal(read.vault.entries[0].password, 'one');
+      const newest = [...object.files.entries()].find(([, file]) => file.text === read.text)[0];
+      object.seed(newest, 'damaged');
+      const fallback = await sync.read(null); assert.equal(fallback.fallback, true); assert.equal(fallback.vault.entries[0].password, 'one');
+      object.loseNextWrite();
+      await assert.rejects(sync.write(fallback.etag, initial, {encrypted: false}, null), /response lost/);
+      const after = await sync.read(null); assert.equal(after.vault.entries[0].password, 'one');
+      assert.equal(object.files.get(newest).text, 'damaged');
+      assert.ok(![...object.files.keys()].some(url => url.includes('.lock') || url.includes('.probe-')));
+    } finally { global.fetch = original; }
+  }
+});
+
+test('对象同步条件操作不可靠时保护锁并警告降级', async () => {
+  const original = global.fetch, object = objectServer(); global.fetch = object.fetch; object.ignoreConditions(true);
+  try {
+    const sync = M.create(objectSource('s3'), P, C, V);
+    const result = await sync.write(null, V.serialize(V.empty()), {encrypted: false}, null);
+    assert.match(result.warning, /并发可能丢失/);
+    assert.equal([...object.files.keys()].filter(url => /pwdmg-history-\d/.test(url)).length, 1);
+    assert.ok(![...object.files.keys()].some(url => /\.lock/.test(url)));
+  } finally { global.fetch = original; }
+});
+
+test('对象同步改密后保留未退役历史，并可安全复用认证的旧密钥槽', async () => {
+  const original = global.fetch, object = objectServer(); global.fetch = object.fetch;
+  try {
+    const sync = M.create(objectSource('s3'), P, C, V);
+    const kdf1 = C.createKdf(10000), kdf2 = C.createKdf(10000);
+    const key1 = await C.deriveKey('password-one', kdf1), key2 = await C.deriveKey('password-two', kdf2);
+    const text = V.serialize(V.upsert(V.empty(), {url: 'https://example.com', username: 'a', password: 'pw'}).vault);
+    let remote = await sync.read(key1);
+    for (let i = 0; i < 3; i++) { await sync.write(remote.etag, text, {encrypted: true, key: key1, kdf: kdf1}, key1); remote = await sync.read(key1); }
+    await sync.write(remote.etag, text, {encrypted: true, key: key2, kdf: kdf2}, key1);
+    remote = await sync.read(key2); assert.equal(remote.vault.entries[0].password, 'pw');
+    await sync.write(remote.etag, text, {encrypted: true, key: key2, kdf: kdf2}, key2);
+    assert.equal((await sync.read(key2)).vault.entries[0].password, 'pw');
+    await assert.rejects(sync.read(key1), error => error.code === 'bad-key');
+  } finally { global.fetch = original; }
+});
+
+test('对象同步真实条件冲突不转为无条件写入', async () => {
+  const original = global.fetch, object = objectServer(); let inject = false, slotPuts = 0;
+  global.fetch = async (url, options) => {
+    if (inject && options.method === 'PUT' && /pwdmg-history-\d/.test(url)) { slotPuts++; return new Response('', {status: 412}); }
+    return object.fetch(url, options);
+  };
+  try {
+    const sync = M.create(objectSource('s3'), P, C, V), text = V.serialize(V.empty());
+    await sync.write(null, text, {encrypted: false}, null);
+    const remote = await sync.read(null); inject = true;
+    await assert.rejects(sync.write(remote.etag, text, {encrypted: false}, null), error => error.code === 'conflict');
+    assert.equal(slotPuts, 1);
+  } finally { global.fetch = original; }
+});
+
+test('对象同步过期锁自动接管；未知锁和活跃锁保留', async () => {
+  const original = global.fetch, object = objectServer(); global.fetch = object.fetch;
+  try {
+    const sync = M.create(objectSource('s3'), P, C, V), text = V.serialize(V.empty());
+    const lock = 'https://test-bucket.s3.us-east-1.amazonaws.com/test/pwdmg-sync-history.lock';
+    object.seed(lock, JSON.stringify({format: 'pwdmg-object-lock-v1', token: 'other', expiresAt: Date.now() + 60000}));
+    await assert.rejects(sync.write(null, text, {encrypted: false}, null), /锁已存在/);
+    assert.ok(object.files.has(lock));
+    object.seed(lock, 'unknown');
+    await assert.rejects(sync.write(null, text, {encrypted: false}, null), /锁已存在/);
+    assert.equal(object.files.get(lock).text, 'unknown');
+    object.seed(lock, JSON.stringify({format: 'pwdmg-object-lock-v1', token: 'old', expiresAt: Date.now() - 1000}));
+    await sync.write(null, text, {encrypted: false}, null);
+    assert.equal(object.files.has(lock), false);
+  } finally { global.fetch = original; }
+});
+
+test('对象同步降级前发现活跃锁时不覆盖历史', async () => {
+  const original = global.fetch, object = objectServer(); global.fetch = object.fetch; object.ignoreConditions(true);
+  const lock = 'https://test-bucket.s3.us-east-1.amazonaws.com/test/pwdmg-sync-history.lock'; object.seed(lock, 'other');
+  try {
+    const sync = M.create(objectSource('s3'), P, C, V);
+    await assert.rejects(sync.write(null, V.serialize(V.empty()), {encrypted: false}, null), /检测到对象同步锁/);
+    assert.equal(object.files.get(lock).text, 'other');
+    assert.ok(![...object.files.keys()].some(url => /pwdmg-history-\d/.test(url)));
+  } finally { global.fetch = original; }
+});
+
+test('对象同步锁写入响应丢失时只清理自己的锁，不写历史', async () => {
+  const original = global.fetch, object = objectServer(); let once = true;
+  global.fetch = async (url, options) => {
+    if (once && options.method === 'PUT' && url.endsWith('pwdmg-sync-history.lock')) {
+      once = false; await object.fetch(url, options); throw Error('lock response lost');
+    }
+    return object.fetch(url, options);
+  };
+  try {
+    const sync = M.create(objectSource('s3'), P, C, V);
+    await assert.rejects(sync.write(null, V.serialize(V.empty()), {encrypted: false}, null), /lock response lost/);
+    assert.ok(![...object.files.keys()].some(url => /\.lock$|pwdmg-history-\d/.test(url)));
+  } finally { global.fetch = original; }
+});
+
+test('对象同步探测遇到权限、限流或网络错误不降级覆盖', async () => {
+  const original = global.fetch;
+  try {
+    for (const status of [403, 429, 500]) {
+      let slotPuts = 0;
+      global.fetch = async (url, options) => {
+        if (options.method === 'PUT' && /pwdmg-history-\d/.test(url)) slotPuts++;
+        return new Response('', {status});
+      };
+      const sync = M.create(objectSource('s3'), P, C, V);
+      await assert.rejects(sync.write(null, V.serialize(V.empty()), {encrypted: false}, null), new RegExp('HTTP ' + status));
+      assert.equal(slotPuts, 0);
+    }
+  } finally { global.fetch = original; }
+});
+
+test('对象同步探测缺少 ETag 时回读降级并清理自己的临时探测', async () => {
+  const original = global.fetch, object = objectServer();
+  global.fetch = async (url, options) => {
+    const response = await object.fetch(url, options);
+    if (options.method === 'GET' && response.ok) return new Response(await response.text(), {status: response.status});
+    return response;
+  };
+  try {
+    const sync = M.create(objectSource('s3'), P, C, V);
+    const result = await sync.write(null, V.serialize(V.empty()), {encrypted: false}, null);
+    assert.match(result.warning, /并发可能丢失/);
+    assert.ok(![...object.files.keys()].some(url => url.includes('.probe-')));
+  } finally { global.fetch = original; }
+});
+
+test('对象同步旧槽缺少强 ETag 时回读后降级覆盖最新有效版本', async () => {
+  const original = global.fetch, object = objectServer(); let stripOldEtags = false;
+  global.fetch = async (url, options) => {
+    const response = await object.fetch(url, options);
+    if (stripOldEtags && options.method === 'GET' && /pwdmg-history-[12]\.json$/.test(url) && response.ok) return new Response(await response.text(), {status: 200});
+    return response;
+  };
+  try {
+    const sync = M.create(objectSource('s3'), P, C, V), text = V.serialize(V.empty());
+    let remote = await sync.read(null);
+    for (let i = 0; i < 3; i++) { await sync.write(remote.etag, text, {encrypted: false}, null); remote = await sync.read(null); }
+    const before = new Map([...object.files].map(([url, value]) => [url, value.text]));
+    stripOldEtags = true;
+    const result = await sync.write(remote.etag, text, {encrypted: false}, null);
+    assert.match(result.warning, /并发可能丢失/);
+    assert.equal(object.files.get('https://test-bucket.s3.us-east-1.amazonaws.com/test/pwdmg-history-1.json').text, before.get('https://test-bucket.s3.us-east-1.amazonaws.com/test/pwdmg-history-1.json'));
+    assert.equal((await C.decodeSyncSlot((await sync.read(null)).text, null)).sequence, 4);
+  } finally { global.fetch = original; }
+});
+
+test('对象同步并发写入时第二个设备不会夺取活跃锁或覆盖首个设备', async () => {
+  const original = global.fetch, object = objectServer(); let release, entered, first = true;
+  const gate = new Promise(resolve => {release = resolve;}), started = new Promise(resolve => {entered = resolve;});
+  global.fetch = async (url, options) => {
+    if (first && options.method === 'PUT' && /pwdmg-history-\d/.test(url)) { first = false; entered(); await gate; }
+    return object.fetch(url, options);
+  };
+  try {
+    const sync = M.create(objectSource('s3'), P, C, V);
+    const one = V.serialize(V.upsert(V.empty(), {url: 'https://one.example', username: 'one', password: 'pw'}).vault);
+    const two = V.serialize(V.upsert(V.empty(), {url: 'https://two.example', username: 'two', password: 'pw'}).vault);
+    const firstWrite = sync.write(null, one, {encrypted: false}, null);
+    await started;
+    await assert.rejects(sync.write(null, two, {encrypted: false}, null), /锁已存在/);
+    release(); await firstWrite;
+    assert.deepEqual((await sync.read(null)).vault.entries.map(entry => entry.username), ['one']);
+  } finally { release(); global.fetch = original; }
+});
+
+test('对象同步降级重新读取时若其他设备改变槽位则拒绝覆盖', async () => {
+  const original = global.fetch, object = objectServer(); object.ignoreConditions(true);
+  let slotReads = 0;
+  const slot = 'https://test-bucket.s3.us-east-1.amazonaws.com/test/pwdmg-history-1.json';
+  const first = await C.encodeSyncSlot(V.serialize(V.empty()), 1, {encrypted: false});
+  const second = await C.encodeSyncSlot(V.serialize(V.empty()), 2, {encrypted: false});
+  object.seed(slot, first);
+  global.fetch = async (url, options) => {
+    if (options.method === 'GET' && url === slot && ++slotReads === 2) object.seed(slot, second);
+    return object.fetch(url, options);
+  };
+  try {
+    const sync = M.create(objectSource('s3'), P, C, V);
+    await assert.rejects(sync.write(first, V.serialize(V.empty()), {encrypted: false}, null), error => error.code === 'conflict');
+    assert.equal(object.files.get(slot).text, second);
+  } finally { global.fetch = original; }
+});
+
+test('对象同步历史遇到非 UTF-8 或超大槽时回退并保留该槽', async () => {
+  for (const kind of ['utf8', 'large']) {
+    const original = global.fetch, object = objectServer(); let corrupt = false;
+    const bad = 'https://test-bucket.s3.us-east-1.amazonaws.com/test/pwdmg-history-3.json';
+    global.fetch = async (url, options) => {
+      if (corrupt && url === bad && options.method === 'GET') return kind === 'utf8'
+        ? new Response(Uint8Array.of(0xff, 0xfe))
+        : new Response('', {headers: {'content-length': String(11 * 1024 * 1024)}});
+      return object.fetch(url, options);
+    };
+    try {
+      const sync = M.create(objectSource('s3'), P, C, V), text = V.serialize(V.empty());
+      let remote = await sync.read(null);
+      for (let i = 0; i < 3; i++) { await sync.write(remote.etag, text, {encrypted: false}, null); remote = await sync.read(null); }
+      const saved = object.files.get(bad).text; corrupt = true;
+      const fallback = await sync.read(null); assert.equal(fallback.fallback, true);
+      assert.equal((await C.decodeSyncSlot(fallback.text, null)).sequence, 2);
+      await sync.write(fallback.etag, text, {encrypted: false}, null);
+      assert.equal(object.files.get(bad).text, saved);
+    } finally { global.fetch = original; }
+  }
+});

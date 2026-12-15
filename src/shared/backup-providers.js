@@ -1,12 +1,15 @@
 /* Independent encrypted backup transports. The payload supplied here must already be encrypted. */
 (function (root, factory) {
-  const value = factory();
+  const sharedWebdav = root && root.PwdmgWebdav ||
+    (typeof module === 'object' && module && module.exports ? require('./webdav.js') : null);
+  const value = factory(sharedWebdav);
   if (typeof module === 'object' && module.exports) module.exports = value;
   if (root) root.PwdmgBackupProviders = value;
-})(typeof globalThis !== 'undefined' ? globalThis : self, function () {
+})(typeof globalThis !== 'undefined' ? globalThis : self, function (webdav) {
   'use strict';
   const encoder = new TextEncoder();
   const limit = 10 * 1024 * 1024;
+  const telegramJsonLimit = 256 * 1024;
   const hex = bytes => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
   const hash = async value => hex(await crypto.subtle.digest('SHA-256', typeof value === 'string' ? encoder.encode(value) : value));
   async function hmac(key, text) {
@@ -18,9 +21,18 @@
     if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) throw new Error('请输入不含凭据、查询参数或片段的 HTTPS 地址');
     return url;
   }
+  function webdavTransport(value) {
+    if (!webdav || typeof webdav.validateTransportUrl !== 'function') throw new Error('无法执行 WebDAV HTTPS 校验，请重新加载扩展');
+    return webdav.validateTransportUrl(value);
+  }
+  function webdavEndpoint(value) {
+    const url = webdavTransport(value);
+    if (url.username || url.password || url.search || url.hash) throw new Error('WebDAV 地址不能包含凭据、查询参数或片段');
+    return url;
+  }
   function endpoint(source) {
     if (source.type === 'telegram') return new URL('https://api.telegram.org');
-    if (!source.type || source.type === 'webdav') return https(source.url);
+    if (!source.type || source.type === 'webdav') return webdavEndpoint(source.url);
     if (source.type === 'r2') return https('https://' + source.accountId + '.r2.cloudflarestorage.com');
     return https(source.endpoint || ('https://' + source.bucket + '.s3.' + source.region + '.amazonaws.com'));
   }
@@ -35,13 +47,15 @@
       if (type === 'r2' && !/^[a-f0-9]{32}$/i.test(source.accountId || '')) throw new Error('R2 Account ID 必须为 32 位十六进制');
       if (String(source.prefix || '').split('/').some(part => part === '.' || part === '..')) throw new Error('对象前缀不能包含 . 或 .. 路径段');
     }
-    if (source.mainSync) {
-      const u = new URL(source.url);
-      if (!['https:', 'http:'].includes(u.protocol) || u.username || u.password || u.hash) throw new Error('WebDAV 地址无效');
+    if (source.mainSync && type === 'webdav') {
+      const u = webdavTransport(source.url);
+      if (u.username || u.password || u.hash) throw new Error('WebDAV 地址无效');
     } else endpoint(source);
     return source;
   }
-  async function fetchSafe(url, options, timeoutMs) {
+  async function fetchSafe(url, options, timeoutMs, allowLoopbackHttp) {
+    if (allowLoopbackHttp) webdavTransport(url);
+    else if (new URL(String(url)).protocol !== 'https:') throw new Error('远端传输必须使用 HTTPS');
     const duration = timeoutMs || 15000;
     // AbortSignal.timeout is unavailable in some otherwise supported browsers.
     // Keep the fallback timer alive after headers arrive so it also covers the
@@ -89,31 +103,54 @@
     return '读取旧文件';
   }
   async function davFetch(url, options, stage) {
-    try { return await fetchSafe(url, options, DAV_TIMEOUT_MS); }
+    try { return await fetchSafe(url, options, DAV_TIMEOUT_MS, true); }
     catch (error) { return davTimeout(error, stage || davStage(url, options.method)); }
   }
-  async function readLimited(response, maxBytes) {
-    const readLimit = maxBytes || limit;
-    if (Number(response.headers.get('content-length')) > readLimit) throw new Error('备份文件过大');
-    if (!response.body || !response.body.getReader) {
+  async function readLimited(response, maxBytes, label) {
+    const readLimit = Number.isSafeInteger(maxBytes) && maxBytes > 0 ? maxBytes : limit;
+    const description = label || '备份文件';
+    function tooLarge() { const err = new Error(description + '过大'); err.code = 'too-large'; return err; }
+    function unsafeLength() { const err = new Error(description + '缺少可信的 Content-Length，无法安全限制响应大小'); err.code = 'unsafe-size'; return err; }
+    async function cancelBody() {
+      try {
+        if (response.body && typeof response.body.cancel === 'function') await response.body.cancel();
+      } catch (_) { /* body may already be closed or locked */ }
+    }
+    const rawLength = response.headers && typeof response.headers.get === 'function'
+      ? response.headers.get('content-length') : null;
+    const lengthText = rawLength == null ? '' : String(rawLength).trim();
+    const declaredLength = lengthText && /^\d+$/.test(lengthText) ? Number(lengthText) : null;
+    const invalidLength = !!lengthText && (declaredLength === null || !Number.isSafeInteger(declaredLength));
+    if (invalidLength || (declaredLength !== null && declaredLength > readLimit)) {
+      await cancelBody();
+      throw tooLarge();
+    }
+    if (!response.body || typeof response.body.getReader !== 'function') {
+      // arrayBuffer() has no incremental cancellation or byte limit. Only use
+      // this compatibility path when the server declares a bounded size; still
+      // validate the actual byte length before decoding or changing caller state.
+      if (declaredLength === null) {
+        await cancelBody();
+        throw unsafeLength();
+      }
       if (typeof response.arrayBuffer !== 'function') throw new Error('无法安全读取备份字节');
       const bytes = await response.arrayBuffer();
-      if (bytes.byteLength > readLimit) throw new Error('备份文件过大');
+      if (bytes.byteLength > readLimit) throw tooLarge();
       try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
-      catch (_) { const err = new Error('备份文件不是有效 UTF-8'); err.code = 'invalid-utf8'; throw err; }
+      catch (_) { const err = new Error(description + '不是有效 UTF-8'); err.code = 'invalid-utf8'; throw err; }
     }
     const reader = response.body.getReader(), chunks = [];
     let size = 0;
     while (true) {
       const { done, value } = await reader.read(); if (done) break;
       size += value.byteLength;
-      if (size > readLimit) { await reader.cancel(); throw new Error('备份文件过大'); }
+      if (size > readLimit) { try { await reader.cancel(); } catch (_) { /* closed stream */ } throw tooLarge(); }
       chunks.push(value);
     }
     const bytes = new Uint8Array(size); let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
     try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
-    catch (_) { const err = new Error('备份文件不是有效 UTF-8'); err.code = 'invalid-utf8'; throw err; }
+    catch (_) { const err = new Error(description + '不是有效 UTF-8'); err.code = 'invalid-utf8'; throw err; }
   }
   // Shared sources use distinct objects; legacy backup sources keep their old path.
   function backupUrl(url) {
@@ -131,7 +168,8 @@
     const virtual = source.type === 's3' && !source.endpoint;
     const key = [String(source.prefix || '').replace(/^\/+|\/+$/g, ''), (source.sharedSync ? ((options && options.sync) ? 'pwdmg.json' : (source.backupGeneration === 'master' ? 'pwdmg-bak-master.json' : 'pwdmg-bak.json')) : (source.backupGeneration === 'master' ? 'pwdmg-backup-master.json' : 'pwdmg-backup.json'))].filter(Boolean).join('/');
     const encode = str => encodeURIComponent(str).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
-    const path = base.pathname.replace(/\/$/, '') + '/' + (virtual ? '' : encode(source.bucket) + '/') + key.split('/').map(encode).join('/');
+    const objectKey = options && options.syncLock ? key.replace(/\.json$/, '-sync-history' + options.syncLock) : options && options.historySlot ? key.replace(/\.json$/, '-history-' + options.historySlot + '.json') : key;
+    const path = base.pathname.replace(/\/$/, '') + '/' + (virtual ? '' : encode(source.bucket) + '/') + objectKey.split('/').map(encode).join('/');
     const url = new URL(base.origin + path);
     const now = new Date().toISOString().replace(/[:-]|\.\d{3}/g, ''), day = now.slice(0, 8);
     const payloadHash = await hash(body || ''), region = source.region;
@@ -147,6 +185,7 @@
       if (options.etag) headers['if-match'] = options.etag;
       else if (options.createOnly) headers['if-none-match'] = '*';
     }
+    if (method === 'PUT' && options && typeof options.beforeWrite === 'function') options.beforeWrite();
     const response = await fetchSafe(url.href, { method, headers, body: body == null ? undefined : body });
     if (options && (options.sync || options.backupObject) && method === 'GET' && response.status === 404) return { exists: false, text: '', etag: null };
     if (response.status === 412 || (options && (options.sync || options.backupObject) && response.status === 409)) {
@@ -180,9 +219,89 @@
     await verify(readback.text);
     return { warning: unsafe ? '备份对象未提供强 ETag，本次已无条件覆盖；并发可能丢失数据，中断可能损坏备份' : '' };
   }
+  // Object history uses new fixed keys, never overwriting the old single
+  // object. All slots are fetched before selecting a candidate; transport
+  // errors are not interpreted as missing objects.
+  async function scanObjectHistory(source, verify) {
+    validate(source);
+    if (!['s3', 'r2'].includes(source.type) || typeof verify !== 'function') throw new Error('对象备份缺少验证器');
+    const rows = await Promise.all([1, 2, 3].map(async slot => {
+      let row;
+      try { row = Object.assign({ slot }, await s3(source, 'GET', null, { backupObject: true, historySlot: slot })); }
+      catch (error) { if (error && (error.code === 'invalid-utf8' || error.code === 'too-large')) return { slot, exists: true, valid: false }; throw error; }
+      if (row.exists) {
+        try {
+          const checked = await verify(row.text);
+          if (!checked || !Number.isSafeInteger(checked.sequence) || checked.sequence < 0) throw new Error('invalid sequence');
+          row.sequence = checked.sequence; row.valid = true;
+        } catch (_) { row.valid = false; }
+      }
+      return row;
+    }));
+    const valid = rows.filter(row => row.valid).sort((a, b) => b.sequence - a.sequence || a.slot - b.slot);
+    for (let i = 1; i < valid.length; i++) {
+      if (valid[i].sequence === valid[i - 1].sequence && valid[i].text !== valid[i - 1].text) throw new Error('对象备份序号冲突；已保留所有历史文件');
+    }
+    return { rows, valid };
+  }
+  async function readObjectRotated(source, verify) {
+    const { rows, valid } = await scanObjectHistory(source, verify);
+    const fallback = rows.some(row => row.exists && !row.valid);
+    if (valid.length) return { text: valid[0].text, fallback };
+    const old = await s3(source, 'GET', null, { backupObject: true });
+    if (old.exists) { await verify(old.text); return { text: old.text, legacy: true, fallback }; }
+    throw new Error(fallback ? '对象历史备份均无法验证，已保留所有文件' : '没有找到备份文件');
+  }
+  async function writeObjectRotated(source, verify, makeText, options) {
+    const { rows, valid } = await scanObjectHistory(source, verify);
+    if (!valid.length && rows.some(row => row.exists)) throw new Error('对象历史备份均无法验证，已停止写入并保留所有文件');
+    if (!rows.some(row => row.exists)) {
+      const old = await s3(source, 'GET', null, { backupObject: true });
+      if (old.exists) {
+        try { await verify(old.text); } catch (_) { throw new Error('已有对象备份无法验证，已停止写入并保留原文件'); }
+        if (!options || options.legacyConsent !== true) throw new Error('已有单对象备份；请先确认旧版设备已停止，并在存储源操作中启用备份历史');
+      }
+    }
+    const strong = etag => typeof etag === 'string' && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(etag);
+    // Never overwrite an invalid slot or the newest valid slot when a safe
+    // older slot or an empty one can be used.
+    let candidate = rows.find(row => !row.exists);
+    if (!candidate) candidate = valid.slice(1).reverse().find(row => strong(row.etag));
+    let unsafe = false;
+    if (!candidate && valid.length && !valid.some(row => strong(row.etag))) { candidate = valid[0]; unsafe = true; }
+    if (!candidate) throw new Error('没有可安全使用的对象历史槽，已保留所有文件');
+    const sequence = (valid[0] ? valid[0].sequence : 0) + 1;
+    if (!Number.isSafeInteger(sequence)) throw new Error('备份序号已用尽');
+    const body = await makeText(sequence);
+    if (typeof body !== 'string' || encoder.encode(body).length > limit) throw new Error('备份内容无效或超过 10 MB');
+    const checked = await verify(body);
+    if (!checked || checked.sequence !== sequence) throw new Error('新对象备份校验失败，未写入');
+    if (unsafe) {
+      // Recheck all slots before an authorized unconditional overwrite. This
+      // narrows but cannot eliminate races with other devices.
+      const fresh = await scanObjectHistory(source, verify);
+      if (rows.some((row, index) => row.exists !== fresh.rows[index].exists || (row.exists && row.text !== fresh.rows[index].text))) {
+        const error = new Error('对象历史备份已变化，请重新读取后重试'); error.code = 'conflict'; throw error;
+      }
+    }
+    await s3(source, 'PUT', body, { backupObject: true, historySlot: candidate.slot,
+      conditional: !unsafe, etag: !unsafe && candidate.exists ? candidate.etag : null, createOnly: !candidate.exists,
+      beforeWrite: options && options.beforeWrite });
+    const readback = await s3(source, 'GET', null, { backupObject: true, historySlot: candidate.slot });
+    if (!readback.exists || readback.text !== body) throw new Error('对象历史备份回读不一致，写入结果未确认；请保留其他备份');
+    const verified = await verify(readback.text);
+    if (!verified || verified.sequence !== sequence) throw new Error('对象历史备份回读校验失败');
+    return { warning: unsafe ? '对象存储缺少可安全覆盖的旧槽，本次直接覆盖最新有效版本；并发可能丢失数据，中断可能损坏该版本' : '' };
+  }
   async function telegramCall(source, method, init) {
     const response = await fetchSafe('https://api.telegram.org/bot' + source.botToken + '/' + method, init);
-    const result = await response.json().catch(() => null);
+    let result = null;
+    try {
+      const text = await readLimited(response, telegramJsonLimit, 'Telegram API JSON 响应');
+      result = JSON.parse(text);
+    } catch (error) {
+      if (error && error.code === 'too-large') throw error;
+    }
     if (!response.ok || !result || !result.ok) {
       const error = new Error('Telegram ' + method + ' 失败（HTTP ' + response.status + '）');
       error.status = response.status;
@@ -193,7 +312,7 @@
   function form(source, body) {
     const f = new FormData(); f.append('chat_id', source.chatId); f.append('document', new Blob([body], { type: 'application/json' }), 'pwdmg-backup.json'); return f;
   }
-  async function telegram(source, action, body) {
+  async function telegram(source, action, body, options) {
     if (action === 'test') { await telegramCall(source, 'getChat', { method: 'POST', body: new URLSearchParams({ chat_id: source.chatId }) }); return {}; }
     if (action === 'restore') {
       const fileId = source.remoteRef && source.remoteRef.fileId;
@@ -209,6 +328,7 @@
     // the message still contains that file. Send a new backup instead of
     // overwriting an unverifiable message; never delete old messages.
     const old = source.remoteRef;
+    beforeRemoteWrite(options);
     const sent = await telegramCall(source, 'sendDocument', { method: 'POST', body: form(source, body) });
     if (!sent.document || !sent.document.file_id) throw new Error('Telegram 未返回文件 ID');
     const result = { remoteRef: { fileId: sent.document.file_id, messageId: sent.message_id, chatId: String((sent.chat && sent.chat.id) || source.chatId) } };
@@ -249,7 +369,7 @@
       let file;
       try { file = await davGet(url, auth, source.mainSync ? 32 * 1024 * 1024 : undefined); }
       catch (err) {
-        if (err && err.code === 'invalid-utf8') { rows.push({ url, exists: true, valid: false }); continue; }
+        if (err && (err.code === 'invalid-utf8' || err.code === 'too-large')) { rows.push({ url, exists: true, valid: false }); continue; }
         throw err;
       }
       if (!file.exists) { rows.push({ url, exists: false }); continue; }
@@ -288,6 +408,14 @@
   async function readSyncRows(source) {
     validate(source);
     if (!source.mainSync) throw new Error('不是主同步存储源');
+    if (source.type === 's3' || source.type === 'r2') {
+      const rows = await Promise.all([1, 2, 3].map(async slot => {
+        try { return Object.assign({ slot, url: String(slot) }, await s3(source, 'GET', null, { sync: true, historySlot: slot })); }
+        catch (error) { if (error && (error.code === 'invalid-utf8' || error.code === 'too-large')) return { slot, url: String(slot), exists: true, valid: false }; throw error; }
+      }));
+      const legacy = rows.some(row => row.exists) ? { exists: false } : await s3(source, 'GET', null, { sync: true });
+      return { rows, legacy };
+    }
     const scan = await scanRotation(source, async () => { throw new Error('not verified'); });
     // Once any rotation slot exists, the old file is not a candidate: it may
     // be stale, and even an unreadable slot must not silently fall back to it.
@@ -300,6 +428,9 @@
   }
   function unsupportedCondition(message) {
     const error = new Error(message); error.code = 'unsupported-condition'; return error;
+  }
+  function beforeRemoteWrite(options) {
+    if (options && typeof options.beforeWrite === 'function') options.beforeWrite();
   }
   function unprotectedWarning() {
     return '服务器条件操作不可用，本次已直接覆盖最新版本；多设备并发可能丢失数据，网络中断可能损坏该版本';
@@ -333,6 +464,7 @@
     const prepared = await (opts.verifyNew || verify)(body);
     if (!prepared || prepared.sequence !== sequence) throw new Error('新版本写入前校验失败，未更改历史文件');
     if ((await davGet(paths.lock, auth)).exists) throw new Error('检测到同步或备份锁，不能直接覆盖；请等待当前操作结束');
+    beforeRemoteWrite(opts);
     const response = await davFetch(candidate.url, { method: 'PUT', headers: { Authorization: auth, 'Content-Type': 'application/json' }, body }, '直接覆盖历史槽');
     if (!response.ok) throw new Error(davHttp('直接覆盖历史槽', response.status) + '；写入结果未确认');
     const readback = await davGet(candidate.url, auth, source.mainSync ? 32 * 1024 * 1024 : undefined, '直接覆盖后回读');
@@ -341,7 +473,157 @@
     if (!checked || checked.sequence !== sequence) throw new Error('直接覆盖后校验失败，最新版本可能损坏；请保留其他历史文件');
     return { warning: unprotectedWarning(), unsafe: true };
   }
+  async function writeObjectSyncRotated(source, verify, makeText, options) {
+    validate(source);
+    const opts = options || {};
+    if (!Object.prototype.hasOwnProperty.call(opts, 'expectedText')) throw new Error('缺少同步版本比较条件');
+    const token = crypto.randomUUID(), probe = '.probe-' + token, lock = '.lock';
+    const strong = value => typeof value === 'string' && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(value);
+    const getLock = suffix => s3(source, 'GET', null, { sync: true, syncLock: suffix });
+    const putLock = (suffix, body) => s3(source, 'PUT', body, { sync: true, syncLock: suffix, createOnly: true });
+    const deleteLock = (suffix, etag) => s3(source, 'DELETE', null, { sync: true, syncLock: suffix, etag });
+    const body = JSON.stringify({ format: 'pwdmg-object-lock-v1', token, expiresAt: Date.now() + 30 * 60 * 1000 });
+    let probeCreated = false, mayOwn = false, warning = '', failure;
+    // Probe conditional creation and deletion on an isolated, unique object;
+    // never test a server's behaviour by overwriting the shared lock.
+    try {
+      probeCreated = true; await putLock(probe, body);
+      let rejected = false;
+      try { await putLock(probe, body); } catch (error) { if (error.code === 'conflict') rejected = true; else throw error; }
+      if (!rejected) throw unsupportedCondition('对象存储未可靠执行条件创建');
+      const item = await getLock(probe);
+      if (!item.exists || item.text !== body) throw new Error('无法验证对象存储条件探测结果');
+      if (!strong(item.etag)) throw unsupportedCondition('对象存储未提供强 ETag');
+      rejected = false;
+      try { await s3(source, 'PUT', body, { sync: true, syncLock: probe, etag: '"pwdmg-invalid-' + token + '"' }); } catch (error) { if (error.code === 'conflict') rejected = true; else throw error; }
+      if (!rejected) throw unsupportedCondition('对象存储未可靠执行条件写入');
+      try { await s3(source, 'PUT', body, { sync: true, syncLock: probe, etag: item.etag }); }
+      catch (error) { if (error.code === 'conflict') throw unsupportedCondition('对象存储拒绝有效条件写入'); throw error; }
+      const updatedProbe = await getLock(probe);
+      if (!updatedProbe.exists || updatedProbe.text !== body || !strong(updatedProbe.etag)) throw new Error('对象条件写入回读失败');
+      rejected = false;
+      try { await deleteLock(probe, '"pwdmg-invalid-' + token + '"'); } catch (error) { if (error.code === 'conflict') rejected = true; else throw error; }
+      if (!rejected) throw unsupportedCondition('对象存储未可靠执行条件删除');
+      try { await deleteLock(probe, updatedProbe.etag); }
+      catch (error) { if (error.code === 'conflict') throw unsupportedCondition('对象存储拒绝有效条件删除'); throw error; }
+      probeCreated = false;
+    } finally {
+      if (probeCreated) {
+        try {
+          const item = await getLock(probe);
+          if (item.exists && item.text === body) {
+            if (strong(item.etag)) await deleteLock(probe, item.etag);
+            else await s3(source, 'DELETE', null, { sync: true, syncLock: probe, conditional: false });
+          }
+        } catch (_) { /* only an isolated, uniquely named probe can remain */ }
+      }
+    }
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try { mayOwn = true; await putLock(lock, body); break; }
+        catch (error) {
+          if (error.code !== 'conflict') throw error;
+          mayOwn = false;
+          const current = await getLock(lock);
+          if (!current.exists) continue;
+          let lease; try { lease = JSON.parse(current.text); } catch (_) { /* unknown lock */ }
+          if (strong(current.etag) && lease && lease.format === 'pwdmg-object-lock-v1' && typeof lease.token === 'string' && Number.isSafeInteger(lease.expiresAt) && lease.expiresAt <= Date.now()) {
+            try { await deleteLock(lock, current.etag); } catch (err) { if (err.code !== 'conflict') throw err; }
+            continue;
+          }
+          throw new Error('对象同步锁已存在，请等待其他设备完成；未知锁不会自动删除');
+        }
+      }
+      const held = await getLock(lock);
+      if (!mayOwn || !held.exists || held.text !== body || !strong(held.etag)) throw new Error('无法验证对象同步锁，已停止写入');
+      const scan = await readSyncRows(source);
+      const rows = scan.rows;
+      for (const row of rows) {
+        if (!row.exists) continue;
+        try { row.verified = await verify(row.text); row.sequence = row.verified.sequence; row.valid = true; }
+        catch (_) { row.valid = false; }
+      }
+      const valid = orderedVersions(rows);
+      if (!valid.length && rows.some(row => row.exists)) throw new Error('对象同步历史均无法验证，已保留全部文件');
+      if (opts.checkRows) await opts.checkRows(rows, valid);
+      const current = valid.length ? valid[0].text : scan.legacy.exists ? scan.legacy.text : null;
+      if (current !== opts.expectedText) { const error = new Error('对象同步版本已变化，请重新读取并合并'); error.code = 'conflict'; throw error; }
+      let candidate = rows.find(row => !row.exists);
+      if (!candidate) candidate = valid.slice(1).reverse().find(row => strong(row.etag));
+      if (!candidate && valid.length && opts.canReplace) {
+        for (const row of rows) if (row.exists && !row.valid && row.text && strong(row.etag) && await opts.canReplace(row, valid)) { candidate = row; break; }
+      }
+      if (!candidate && valid.length > 1 && valid.slice(1).some(row => !strong(row.etag))) {
+        throw unsupportedCondition('可轮换的对象同步旧版本缺少强 ETag');
+      }
+      if (!candidate) throw new Error('没有可安全覆盖的对象同步历史槽；无法验证的文件已保留');
+      const sequence = (valid[0] ? valid[0].sequence : 0) + 1;
+      if (!Number.isSafeInteger(sequence)) throw new Error('同步序号已用尽');
+      const text = await makeText(sequence, { rows, valid, candidate });
+      const verified = await (opts.verifyNew || verify)(text);
+      if (!verified || verified.sequence !== sequence) throw new Error('新同步版本校验失败，未更改历史文件');
+      const lockNow = await getLock(lock);
+      if (!lockNow.exists || lockNow.text !== body || lockNow.etag !== held.etag || Date.now() >= JSON.parse(body).expiresAt) throw new Error('对象同步锁已变化或过期，已停止写入');
+      await s3(source, 'PUT', text, { sync: true, historySlot: candidate.slot, etag: candidate.exists ? candidate.etag : null, createOnly: !candidate.exists, beforeWrite: opts.beforeWrite });
+      const readback = await s3(source, 'GET', null, { sync: true, historySlot: candidate.slot });
+      if (!readback.exists || readback.text !== text) throw new Error('对象同步写入后回读不一致，结果未确认');
+      const checked = await (opts.verifyNew || verify)(readback.text);
+      if (!checked || checked.sequence !== sequence) throw new Error('对象同步写入后校验失败');
+    } catch (error) { failure = error; }
+    finally {
+      if (mayOwn) {
+        try { const item = await getLock(lock); if (item.exists && item.text === body && strong(item.etag)) await deleteLock(lock, item.etag); else if (item.exists && item.text === body) throw new Error('锁缺少强 ETag'); }
+        catch (error) { warning = '对象同步锁未能自动清除，将在过期后尝试恢复；' + (error.message || '未知错误'); }
+      }
+    }
+    if (failure) { if (warning) failure.message += '；' + warning; throw failure; }
+    return { warning };
+  }
+  async function writeObjectSyncUnconditionally(source, verify, makeText, options) {
+    const opts = options || {};
+    if (!Object.prototype.hasOwnProperty.call(opts, 'expectedText')) throw new Error('缺少同步版本比较条件');
+    const lock = () => s3(source, 'GET', null, { sync: true, syncLock: '.lock' });
+    if ((await lock()).exists) throw new Error('检测到对象同步锁，不能直接覆盖，请等待当前操作结束');
+    const scan = await readSyncRows(source), rows = scan.rows;
+    for (const row of rows) {
+      if (!row.exists) continue;
+      try { row.verified = await verify(row.text); row.sequence = row.verified.sequence; row.valid = true; }
+      catch (_) { row.valid = false; }
+    }
+    const valid = orderedVersions(rows);
+    if (!valid.length && rows.some(row => row.exists)) throw new Error('对象同步历史均无法验证，已保留全部文件');
+    if (opts.checkRows) await opts.checkRows(rows, valid);
+    const current = valid.length ? valid[0].text : scan.legacy.exists ? scan.legacy.text : null;
+    if (current !== opts.expectedText) { const error = new Error('对象同步版本已变化，请重新读取并合并'); error.code = 'conflict'; throw error; }
+    const candidate = valid[0] || rows.find(row => !row.exists);
+    if (!candidate) throw new Error('没有可覆盖的对象同步历史槽');
+    const sequence = (valid[0] ? valid[0].sequence : 0) + 1;
+    if (!Number.isSafeInteger(sequence)) throw new Error('同步序号已用尽');
+    const text = await makeText(sequence, { rows, valid, candidate });
+    const checked = await (opts.verifyNew || verify)(text);
+    if (!checked || checked.sequence !== sequence) throw new Error('新同步版本校验失败');
+    // Re-read all slots and the shared lock before an authorized unsafe
+    // overwrite. This narrows but cannot eliminate cross-device races.
+    const fresh = await readSyncRows(source);
+    if (rows.some((row, i) => row.exists !== fresh.rows[i].exists || (row.exists && row.text !== fresh.rows[i].text)) || scan.legacy.exists !== fresh.legacy.exists || (scan.legacy.exists && scan.legacy.text !== fresh.legacy.text)) {
+      const error = new Error('对象同步历史已变化，请重新读取并合并'); error.code = 'conflict'; throw error;
+    }
+    if ((await lock()).exists) throw new Error('检测到对象同步锁，不能直接覆盖');
+    await s3(source, 'PUT', text, { sync: true, historySlot: candidate.slot, conditional: false, beforeWrite: opts.beforeWrite });
+    const result = await s3(source, 'GET', null, { sync: true, historySlot: candidate.slot });
+    if (!result.exists || result.text !== text) throw new Error('对象同步直接覆盖后回读不一致，结果未确认');
+    const verified = await (opts.verifyNew || verify)(result.text);
+    if (!verified || verified.sequence !== sequence) throw new Error('对象同步直接覆盖后校验失败');
+    return { warning: '对象存储条件操作不可用，已直接覆盖最新有效版本；并发可能丢失更新，网络中断可能损坏最新版本', unsafe: true };
+  }
   async function writeRotated(source, verify, makeText, options) {
+    if (source.mainSync && (source.type === 's3' || source.type === 'r2')) {
+      try { return await writeObjectSyncRotated(source, verify, makeText, options); }
+      catch (error) {
+        if (!options || !options.allowUnsafeFallback || !error || error.code !== 'unsupported-condition') throw error;
+        return writeObjectSyncUnconditionally(source, verify, makeText, options);
+      }
+    }
     try { return await writeRotatedSafely(source, verify, makeText, options); }
     catch (error) {
       if (!options || !options.allowUnsafeFallback || !error || error.code !== 'unsupported-condition') throw error;
@@ -397,24 +679,30 @@
     let lockEtag = null, mayOwnLock = false, completed = false, releaseWarning = '', failure = null;
     try {
       let putLock;
-      for (let attempt = 0; attempt < 2; attempt++) {
+      for (let attempt = 0; attempt < 4; attempt++) {
         // A lost PUT response may still mean the server created our lock.
         mayOwnLock = true;
         putLock = await davFetch(paths.lock, { method: 'PUT', headers: { ...common, 'If-None-Match': '*', 'Content-Type': 'application/json' }, body: lockBody });
         if (putLock.status !== 412) break;
         mayOwnLock = false;
-        if (attempt) break;
+        if (attempt === 3) break;
         const existing = await davGet(paths.lock, auth);
+        if (!existing.exists) continue; // owner released it after the 412
         let lease;
         try { lease = JSON.parse(existing.text); } catch (_) { /* old or unknown lock */ }
-        // Never infer expiry for legacy/unknown locks. The ETag makes takeover
-        // conditional on the exact object inspected, not a subsequent owner.
         const strong = existing.etag && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(existing.etag);
-        if (!existing.exists || !strong || !lease || lease.format !== 'pwdmg-lock-v1' || typeof lease.token !== 'string' ||
-            !Number.isSafeInteger(lease.expiresAt) || lease.expiresAt > Date.now()) break;
-        const removed = await davFetch(paths.lock, { method: 'DELETE', headers: { ...common, 'If-Match': existing.etag } });
-        if (removed.status === 412 || removed.status === 404) continue;
-        if (!removed.ok) throw new Error('过期锁无法自动清除：' + davHttp('条件删除锁', removed.status));
+        // Only recognised, expired leases may be removed, and only with the
+        // ETag observed above. Never steal an active or legacy lock.
+        if (strong && lease && lease.format === 'pwdmg-lock-v1' && typeof lease.token === 'string' &&
+            Number.isSafeInteger(lease.expiresAt) && lease.expiresAt <= Date.now()) {
+          const removed = await davFetch(paths.lock, { method: 'DELETE', headers: { ...common, 'If-Match': existing.etag } });
+          if (removed.status === 412 || removed.status === 404) continue;
+          if (!removed.ok) throw new Error('过期锁无法自动清除：' + davHttp('条件删除锁', removed.status));
+          continue;
+        }
+        // A healthy concurrent writer normally releases the lock shortly.
+        // Brief, bounded backoff avoids reporting a transient lock as failure.
+        await new Promise(resolve => setTimeout(resolve, 200 * Math.pow(2, attempt)));
       }
       if (putLock.status === 412) throw new Error(source.mainSync ? '同步锁已存在：可能正在同步或是无法自动判断的旧锁。请稍后重试；确认所有设备已停止同步后才能处理 -sync-history.lock 文件，不要删除历史文件' : '备份锁已存在：可能正在备份或是无法自动判断的旧锁。请稍后重试；确认所有设备已停止备份后才能处理 -history.lock 文件，不要删除历史文件');
       if (!putLock.ok) throw new Error('无法安全创建 WebDAV 锁：' + davHttp('创建安全锁', putLock.status));
@@ -486,6 +774,7 @@
       const headers = { ...common, 'Content-Type': 'application/json' };
       if (candidate.exists) headers['If-Match'] = candidate.etag;
       else headers['If-None-Match'] = '*';
+      beforeRemoteWrite(opts);
       const put = await davFetch(candidate.url, { method: 'PUT', headers, body });
       if (!put.ok) throw new Error(davHttp('写入历史槽', put.status) + '，其他版本未更改');
       const readback = await davGet(candidate.url, auth, source.mainSync ? 32 * 1024 * 1024 : undefined, '写入后回读历史槽');
@@ -510,11 +799,11 @@
     }
     return { warning: completed ? releaseWarning : '' };
   }
-  async function transfer(source, action, body) {
+  async function transfer(source, action, body, options) {
     validate(source);
     if (!['test', 'backup', 'restore'].includes(action)) throw new Error('不支持的操作');
     if (action === 'backup' && (typeof body !== 'string' || encoder.encode(body).length > limit)) throw new Error('备份内容无效或超过 10 MB，已停止上传');
-    if (source.type === 'telegram') return telegram(source, action, body);
+    if (source.type === 'telegram') return telegram(source, action, body, options);
     const method = action === 'test' ? 'HEAD' : action === 'backup' ? 'PUT' : 'GET';
     if (source.type === 's3' || source.type === 'r2') {
       if (action === 'backup') throw new Error('对象备份必须验证已有文件后写入');
@@ -523,7 +812,7 @@
     const auth = btoa(String.fromCharCode(...encoder.encode((source.username || '') + ':' + (source.secret || ''))));
     const url = source.sharedSync ? backupUrl(source.url) : source.url;
     if (action === 'backup') throw new Error('WebDAV 备份必须使用安全历史轮换');
-    const response = await fetchSafe(url, { method, headers: { Authorization: 'Basic ' + auth, ...(body != null ? { 'Content-Type': 'application/json' } : {}) }, body: body == null ? undefined : body });
+    const response = await fetchSafe(url, { method, headers: { Authorization: 'Basic ' + auth, ...(body != null ? { 'Content-Type': 'application/json' } : {}) }, body: body == null ? undefined : body }, undefined, true);
     if (!response.ok && !(method === 'HEAD' && response.status === 404)) throw new Error('WebDAV 请求失败（HTTP ' + response.status + '）');
     return method === 'GET' ? { text: await readLimited(response) } : {};
   }
@@ -542,5 +831,5 @@
       },
     };
   }
-  return { validate, endpoint, transfer, backupUrl, createSyncClient, rotationUrls, readRotated, writeRotated, readSyncRows, writeObjectBackup };
+  return { validate, endpoint, transfer, backupUrl, createSyncClient, rotationUrls, readRotated, writeRotated, readSyncRows, writeObjectBackup, readObjectRotated, writeObjectRotated };
 });

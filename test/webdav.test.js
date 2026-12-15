@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { createClient, WebDavError, normalizeUrl } = require('../src/shared/webdav.js');
+const { createClient, WebDavError, normalizeUrl, dirChain } = require('../src/shared/webdav.js');
 const { startWebDavServer } = require('./helpers/webdav-server.js');
 
 test('读取不存在的文件返回 exists:false', async (t) => {
@@ -124,7 +124,7 @@ test('testConnection 报告文件是否存在', async (t) => {
 
 test('配置错误在创建客户端时就被拦截', () => {
   assert.throws(() => createClient({ url: '' }), /尚未填写/);
-  assert.throws(() => createClient({ url: 'ftp://dav.example.com/x.json' }), /http/);
+  assert.throws(() => createClient({ url: 'ftp://dav.example.com/x.json' }), /HTTPS/);
 });
 
 test('目录链解析', () => {
@@ -149,7 +149,37 @@ test('normalizeUrl：目录地址自动补成 vault.json', () => {
   assert.equal(normalizeUrl('https://h/dav/pwdmg/vault.json'), 'https://h/dav/pwdmg/vault.json');
   assert.equal(normalizeUrl('  https://h/dav/x.json#frag  '), 'https://h/dav/x.json');
   assert.equal(normalizeUrl(''), '');
-  assert.throws(() => normalizeUrl('ftp://h/x.json'), /http:\/\//);
+  assert.throws(() => normalizeUrl('ftp://h/x.json'), /HTTPS/);
+});
+
+test('WebDAV 只允许 HTTPS 和明确列出的本机 loopback HTTP 地址', () => {
+  assert.equal(normalizeUrl('https://dav.example/vault.json'), 'https://dav.example/vault.json');
+  assert.equal(normalizeUrl('http://localhost/dav'), 'http://localhost/dav/vault.json');
+  assert.equal(normalizeUrl('http://127.0.0.1:8080/dav'), 'http://127.0.0.1:8080/dav/vault.json');
+  assert.equal(normalizeUrl('http://[::1]:8080/dav'), 'http://[::1]:8080/dav/vault.json');
+  assert.equal(normalizeUrl('http://[0:0:0:0:0:0:0:1]/dav'), 'http://[::1]/dav/vault.json');
+  for (const address of [
+    'http://dav.example/vault.json',
+    'http://192.168.1.20/vault.json',
+    'http://10.0.0.4/vault.json',
+    'http://127.1/vault.json',
+    'http://localhost./vault.json',
+  ]) {
+    assert.throws(() => normalizeUrl(address), error => error.code === 'config' && /HTTPS/.test(error.message), address);
+    assert.throws(() => dirChain(address), error => error.code === 'config' && /HTTPS/.test(error.message), address);
+  }
+});
+
+test('WebDAV request 边界再次拒绝非 loopback HTTP，且不发起 fetch', async () => {
+  const original = global.fetch; let calls = 0;
+  global.fetch = async () => { calls++; return new Response('', { status: 200 }); };
+  try {
+    const client = createClient({ url: 'https://dav.example/vault.json' });
+    await assert.rejects(client.request('GET', 'http://dav.example/vault.json'), error => error.code === 'config' && /HTTPS/.test(error.message));
+    assert.equal(calls, 0);
+    assert.equal((await client.request('GET', 'https://dav.example/vault.json')).status, 200);
+    assert.equal(calls, 1);
+  } finally { global.fetch = original; }
 });
 
 test('地址填成目录时客户端仍写到 vault.json', async (t) => {

@@ -23,6 +23,48 @@
   const SESSION_KEY = 'vaultKey';
   const HISTORY_KEY = 'vaultHistory';
 
+  function sameStorageValue(left, right) {
+    if (Object.is(left, right)) return true;
+    if (!left || !right || typeof left !== 'object' || typeof right !== 'object') return false;
+    if (Array.isArray(left) !== Array.isArray(right)) return false;
+    const leftKeys = Object.keys(left).sort(), rightKeys = Object.keys(right).sort();
+    return leftKeys.length === rightKeys.length && leftKeys.every((key, index) =>
+      key === rightKeys[index] && sameStorageValue(left[key], right[key]));
+  }
+
+  async function setLocalVerified(items, label) {
+    if (!api) return;
+    try {
+      await api.storage.local.set(items);
+    } catch (writeError) {
+      let actual;
+      try { actual = await api.storage.local.get(Object.keys(items)); }
+      catch (readError) {
+        throw new Error((label || '本地存储') + '写入结果未确认：' + (writeError.message || writeError) + '；回读失败：' + (readError.message || readError));
+      }
+      const committed = Object.keys(items).every(key =>
+        Object.prototype.hasOwnProperty.call(actual || {}, key) && sameStorageValue(actual[key], items[key]));
+      if (committed) return;
+      throw new Error((label || '本地存储') + '写入失败：' + (writeError.message || writeError));
+    }
+  }
+
+  async function removeLocalVerified(keys, label) {
+    if (!api) return;
+    const list = Array.isArray(keys) ? keys : [keys];
+    try {
+      await api.storage.local.remove(keys);
+    } catch (writeError) {
+      let actual;
+      try { actual = await api.storage.local.get(list); }
+      catch (readError) {
+        throw new Error((label || '本地存储') + '清除结果未确认：' + (writeError.message || writeError) + '；回读失败：' + (readError.message || readError));
+      }
+      if (list.every(key => !Object.prototype.hasOwnProperty.call(actual || {}, key))) return;
+      throw new Error((label || '本地存储') + '清除失败：' + (writeError.message || writeError));
+    }
+  }
+
   const DEFAULT_SETTINGS = {
     // WebDAV
     webdavUrl: '',
@@ -30,6 +72,7 @@
     syncSource: null,
     syncSourceId: '',
     syncSourceName: '',
+    syncGroupEnabled: false,
     username: '',
     password: '',
     authType: 'basic', // 'basic' | 'bearer' | 'none'
@@ -68,8 +111,9 @@
       webdavRotationConsent: String(s.webdavRotationConsent || ''),
       syncSourceId: String(s.syncSourceId || ''),
       syncSourceName: String(s.syncSourceName || ''),
+      syncGroupEnabled: !!s.syncGroupEnabled,
       syncSource: s.syncSource && ['s3', 'r2'].includes(s.syncSource.type) && s.syncSource.sharedSync ? {
-        name: String(s.syncSource.name || ''), type: s.syncSource.type, sharedSync: true,
+        name: String(s.syncSource.name || ''), type: s.syncSource.type, sharedSync: true, syncConsent: s.syncSource.syncConsent === true,
         endpoint: String(s.syncSource.endpoint || ''), accountId: String(s.syncSource.accountId || ''),
         bucket: String(s.syncSource.bucket || ''), region: String(s.syncSource.region || ''),
         prefix: String(s.syncSource.prefix || ''), accessKeyId: String(s.syncSource.accessKeyId || ''),
@@ -113,12 +157,20 @@
    */
   let settingsQueue = Promise.resolve();
 
+  function validateWebdavSettingsChange(changes) {
+    if (!changes || !Object.prototype.hasOwnProperty.call(changes, 'webdavUrl') || !String(changes.webdavUrl || '').trim()) return;
+    const validator = g.PwdmgWebdav && g.PwdmgWebdav.validateTransportUrl;
+    if (typeof validator !== 'function') throw new Error('无法执行 WebDAV HTTPS 校验，请重新加载扩展');
+    validator.call(g.PwdmgWebdav, String(changes.webdavUrl).trim());
+  }
+
   function saveSettings(patch, additionalData) {
     const run = settingsQueue.then(async () => {
       const current = await getSettings();
       const changes = typeof patch === 'function' ? await patch(current) : patch;
+      validateWebdavSettingsChange(changes);
       const next = normalizeSettings(Object.assign({}, current, changes || {}));
-      if (api) await api.storage.local.set(Object.assign({}, additionalData || {}, { [SETTINGS_KEY]: next }));
+      if (api) await setLocalVerified(Object.assign({}, additionalData || {}, { [SETTINGS_KEY]: next }), '设置');
       return next;
     });
     settingsQueue = run.then(
@@ -143,9 +195,9 @@
     return record;
   }
 
-  async function writeCacheRecord(record) {
+  async function writeCacheRecord(record, additionalData) {
     if (!api) return record;
-    await api.storage.local.set({ [CACHE_KEY]: record });
+    await api.storage.local.set(Object.assign({}, additionalData || {}, { [CACHE_KEY]: record }));
     return record;
   }
 
@@ -275,12 +327,12 @@
 
   async function writeHistory(list) {
     if (!api) return;
-    await api.storage.local.set({ [HISTORY_KEY]: Array.isArray(list) ? list : [] });
+    await setLocalVerified({ [HISTORY_KEY]: Array.isArray(list) ? list : [] }, '历史快照');
   }
 
   async function clearHistory() {
     if (!api) return;
-    await api.storage.local.remove(HISTORY_KEY);
+    await removeLocalVerified(HISTORY_KEY, '历史快照');
   }
 
   /* ---------------------------------------------------------------- *
@@ -296,14 +348,15 @@
   async function readSession(name) {
     const key = String(name);
     if (api && api.storage && api.storage.session) {
+      // storage.session is authoritative when present. A successful removal
+      // whose response is lost, or a transient read error, must not resurrect
+      // an older key/password cached in this worker's memory.
+      memorySession.delete(key);
       try {
         const data = await api.storage.session.get(key);
-        if (data && data[key] !== undefined && data[key] !== null) {
-          memorySession.set(key, data[key]);
-          return data[key];
-        }
+        return data && data[key] !== undefined && data[key] !== null ? data[key] : null;
       } catch (err) {
-        /* 某些环境不支持 storage.session，退化为内存 */
+        return null;
       }
     }
     return memorySession.has(key) ? memorySession.get(key) : null;
@@ -317,18 +370,29 @@
       else memorySession.set(key, value);
       return;
     }
+    // Never mirror browser-managed session data into the fallback map. If the
+    // browser API becomes unavailable later, stale secrets must remain absent.
+    memorySession.delete(key);
     try {
       if (empty) await api.storage.session.remove(key);
       else await api.storage.session.set({ [key]: value });
-    } catch (err) {
+    } catch (writeError) {
+      // A storage response can be lost after the browser has applied the
+      // operation. Read back the exact intended state before deciding whether
+      // the write failed; an unavailable verification read stays ambiguous.
+      let actual;
+      try { actual = await api.storage.session.get(key); }
+      catch (_) { actual = null; }
+      const committed = empty
+        ? !Object.prototype.hasOwnProperty.call(actual || {}, key)
+        : Object.prototype.hasOwnProperty.call(actual || {}, key) && sameStorageValue(actual[key], value);
+      if (committed) return;
       // Once a session store exists, falling back after a failed write can
       // resurrect an older persisted key or pending password on the next read.
       if (key === SESSION_KEY) throw new Error(empty ? '无法清除会话密钥，未完成锁定' : '无法保存会话密钥，请检查浏览器会话存储');
       if (key === 'pendingChange') throw new Error(empty ? '无法清除待确认密码，请检查浏览器会话存储' : '无法保存待确认密码，请检查浏览器会话存储');
-      throw err;
+      throw writeError;
     }
-    if (empty) memorySession.delete(key);
-    else memorySession.set(key, value);
   }
 
   async function readSessionKey() {
@@ -387,7 +451,7 @@
   async function markRememberedExpired(entry) {
     if (!api) return;
     try {
-      await api.storage.local.set({
+      await setLocalVerified({
         [REMEMBERED_KEY_KEY]: {
           key: '',
           expired: true,
@@ -395,9 +459,9 @@
           savedAt: (entry && entry.savedAt) || null,
           days: entry && Number.isFinite(entry.days) ? entry.days : 0,
         },
-      });
+      }, '本机记住的密钥');
     } catch (err) {
-      /* 忽略 */
+      /* 过期标记失败时仍然拒绝恢复密钥；只影响状态提示 */
     }
   }
 
@@ -410,7 +474,7 @@
       ? new Date(now + n * 24 * 60 * 60 * 1000).toISOString()
       : null;
     // savedAt / days 只用于界面展示（「记住本机 · 还剩 5 天」），不参与解密
-    await api.storage.local.set({
+    await setLocalVerified({
       [REMEMBERED_KEY_KEY]: {
         key: String(keyBase64 || ''),
         expired: false,
@@ -418,7 +482,7 @@
         savedAt: new Date(now).toISOString(),
         days: Number.isFinite(n) ? n : 0,
       },
-    });
+    }, '本机记住的密钥');
   }
 
   /** 忘记本机密钥并抹掉「已过期」标记（用户主动关闭 / 锁定 / 主密码已变） */
@@ -429,9 +493,9 @@
   async function clearRememberedKey() {
     if (!api) return;
     try {
-      await api.storage.local.remove(REMEMBERED_KEY_KEY);
+      await removeLocalVerified(REMEMBERED_KEY_KEY, '本机记住的密钥');
     } catch (err) {
-      throw new Error('无法清除本机记住的密钥，未完成锁定');
+      throw new Error('无法清除本机记住的密钥，结果未确认：' + (err.message || err));
     }
   }
 

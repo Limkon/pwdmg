@@ -28,6 +28,39 @@
 
   const VERSION = 1;
   const TOMBSTONE_MAX_AGE = 180 * U.DAY;
+  const MAX_TIMESTAMP_MS = 8640000000000000;
+  const MAX_EXTERNAL_BYTES = 32 * 1024 * 1024;
+  const MAX_EXTERNAL_RECORDS = 100000;
+
+  function withinUtf8Limit(text, limit) {
+    let bytes = 0;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code <= 0x7f) bytes++;
+      else if (code <= 0x7ff) bytes += 2;
+      else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length && text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff) {
+        bytes += 4; i++;
+      } else bytes += 3;
+      if (bytes > limit) return false;
+    }
+    return true;
+  }
+  const ISO_TIMESTAMP_RE = /^([0-9]{4}|[+-][0-9]{6})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|([+-])(\d{2}):(\d{2}))$/i;
+
+  function isValidTimestamp(value) {
+    if (typeof value !== 'string') return false;
+    const match = ISO_TIMESTAMP_RE.exec(value);
+    if (!match) return false;
+    const year = Number(match[1]), month = Number(match[2]), day = Number(match[3]);
+    const hour = Number(match[4]), minute = Number(match[5]), second = Number(match[6]);
+    if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return false;
+    if (match[7] && (Number(match[8]) > 23 || Number(match[9]) > 59)) return false;
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if (day < 1 || day > days[month - 1]) return false;
+    const ms = Date.parse(value);
+    return Number.isFinite(ms) && Math.abs(ms) <= MAX_TIMESTAMP_MS;
+  }
 
   function empty() {
     return { version: VERSION, updatedAt: U.nowIso(), entries: [], tombstones: {} };
@@ -72,9 +105,14 @@
     const out = {};
     if (!raw || typeof raw !== 'object') return out;
     for (const [id, ts] of Object.entries(raw)) {
-      if (!id || !ts) continue;
-      const ms = U.toMs(ts);
-      if (!ms) continue;
+      if (!id || id === '__proto__' || ts == null || ts === '') continue;
+      let ms;
+      if (typeof ts === 'string') {
+        if (!isValidTimestamp(ts)) continue;
+        ms = Date.parse(ts);
+      } else if (typeof ts === 'number' && Number.isFinite(ts)) ms = ts;
+      else continue;
+      if (!Number.isFinite(ms) || Math.abs(ms) > MAX_TIMESTAMP_MS) continue;
       out[id] = new Date(ms).toISOString();
     }
     return out;
@@ -165,12 +203,15 @@
     if (!Array.isArray(data.entries)) throw new Error('密码库格式不正确（缺少 entries 数组）');
     if (strict) {
       if (data.version !== undefined && (!Number.isSafeInteger(data.version) || data.version > VERSION || data.version < 1)) throw new Error('密码库版本不受支持，已停止操作');
+      if (data.updatedAt !== undefined && !isValidTimestamp(data.updatedAt)) throw new Error('密码库包含无效更新时间，已停止操作');
+      if (data.entries.length > MAX_EXTERNAL_RECORDS) throw new Error('密码库账号数量超过 100000 条安全上限，已停止操作');
+      if (data.tombstones && typeof data.tombstones === 'object' && Object.keys(data.tombstones).length > MAX_EXTERNAL_RECORDS) throw new Error('密码库删除标记超过 100000 条安全上限，已停止操作');
       if (data.entries.some(entry => !entry || typeof entry !== 'object' || Array.isArray(entry) || !sanitizeEntry(entry))) {
         throw new Error('密码库包含无效账号，已停止操作以避免丢失数据');
       }
       if (data.tombstones !== undefined) {
         if (!data.tombstones || typeof data.tombstones !== 'object' || Array.isArray(data.tombstones) ||
-            Object.entries(data.tombstones).some(([id, value]) => !id || id === '__proto__' || !U.toMs(value) || Math.abs(U.toMs(value)) > 8640000000000000)) {
+            Object.entries(data.tombstones).some(([id, value]) => !id || id === '__proto__' || !isValidTimestamp(value))) {
           throw new Error('密码库包含无效删除标记，已停止操作以避免丢失数据');
         }
       }
@@ -183,10 +224,10 @@
           if (entry[field] !== undefined && typeof entry[field] !== 'string') throw new Error('密码库包含无效账号字段，已停止操作以避免丢失数据');
         }
         if (entry.useCount !== undefined && (!Number.isSafeInteger(entry.useCount) || entry.useCount < 0)) throw new Error('密码库包含无效账号使用次数，已停止操作');
-        if (entry.lastUsedAt !== undefined && entry.lastUsedAt !== null && (!U.toMs(entry.lastUsedAt) || Math.abs(U.toMs(entry.lastUsedAt)) > 8640000000000000)) throw new Error('密码库包含无效账号时间，已停止操作');
+        if (entry.lastUsedAt !== undefined && entry.lastUsedAt !== null && !isValidTimestamp(entry.lastUsedAt)) throw new Error('密码库包含无效账号时间，已停止操作');
         if (entry.id !== undefined && (typeof entry.id !== 'string' || !entry.id)) throw new Error('密码库包含无效账号标识，已停止操作');
         for (const field of ['createdAt', 'updatedAt']) {
-          if (entry[field] !== undefined && (!U.toMs(entry[field]) || Math.abs(U.toMs(entry[field])) > 8640000000000000)) throw new Error('密码库包含无效账号时间，已停止操作');
+          if (entry[field] !== undefined && !isValidTimestamp(entry[field])) throw new Error('密码库包含无效账号时间，已停止操作');
         }
         if (entry.id) {
           const representation = JSON.stringify(entry);
@@ -202,6 +243,7 @@
   // persisted vault or backup. Reject it at all external data boundaries.
   function parseStrict(text) {
     if (typeof text !== 'string' || !text.trim()) throw new Error('密码库内容为空，已停止操作');
+    if (text.length > MAX_EXTERNAL_BYTES || !withinUtf8Limit(text, MAX_EXTERNAL_BYTES)) throw new Error('密码库文件超过 32 MiB 安全上限，已停止操作');
     return parse(text, true);
   }
 
@@ -575,6 +617,46 @@
     });
   }
 
+  // Preserve the selected replacement while generating deletion markers for
+  // every entry observed on a remote, including entries unknown locally. A
+  // later conditional-write conflict must be re-read and processed again.
+  function replacementForSync(target, observed) {
+    const desired = normalize(target), remote = normalize(observed);
+    const desiredIds = new Set(desired.entries.map(entry => entry.id));
+    const remoteById = new Map(remote.entries.map(entry => [entry.id, entry]));
+    const tombstones = Object.assign({}, desired.tombstones);
+    for (const [id, timestamp] of Object.entries(remote.tombstones)) {
+      if (U.toMs(timestamp) > U.toMs(tombstones[id])) tombstones[id] = timestamp;
+    }
+    let needsStamp = false, maximum = Date.now();
+    const note = value => { const time = U.toMs(value); if (time > maximum) maximum = time; };
+    for (const entry of desired.entries) {
+      const previous = remoteById.get(entry.id);
+      if ((previous && U.toMs(previous.updatedAt) >= U.toMs(entry.updatedAt) && JSON.stringify(previous) !== JSON.stringify(entry)) ||
+          U.toMs(remote.tombstones[entry.id]) >= U.toMs(entry.updatedAt)) {
+        needsStamp = true; note(entry.updatedAt); if (previous) note(previous.updatedAt); note(remote.tombstones[entry.id]);
+      }
+    }
+    for (const entry of remote.entries) {
+      if (!desiredIds.has(entry.id) && U.toMs(tombstones[entry.id]) < U.toMs(entry.updatedAt)) {
+        needsStamp = true; note(entry.updatedAt); note(tombstones[entry.id]);
+      }
+    }
+    if (needsStamp && maximum >= 8640000000000000) throw new Error('记录时间超出范围，已停止替换恢复');
+    const stamp = new Date(needsStamp ? maximum + 1 : Date.now()).toISOString();
+    const entries = desired.entries.map(entry => {
+      const previous = remoteById.get(entry.id);
+      const mustAdvance = (previous && U.toMs(previous.updatedAt) >= U.toMs(entry.updatedAt) && JSON.stringify(previous) !== JSON.stringify(entry)) ||
+        U.toMs(remote.tombstones[entry.id]) >= U.toMs(entry.updatedAt);
+      delete tombstones[entry.id];
+      return mustAdvance ? Object.assign({}, entry, { updatedAt: stamp }) : entry;
+    });
+    for (const entry of remote.entries) {
+      if (!desiredIds.has(entry.id) && U.toMs(tombstones[entry.id]) < U.toMs(entry.updatedAt)) tombstones[entry.id] = stamp;
+    }
+    return normalize({ version: VERSION, updatedAt: needsStamp ? stamp : desired.updatedAt, entries, tombstones });
+  }
+
   /** 供 UI 使用：按站点聚合统计 */
   function stats(vault) {
     const base = normalize(vault);
@@ -599,6 +681,7 @@
     markUsed,
     find,
     merge,
+    replacementForSync,
     stats,
     sanitizeEntry,
   };

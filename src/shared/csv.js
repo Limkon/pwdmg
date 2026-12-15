@@ -24,16 +24,37 @@
   /** Chrome / Edge 默认列序：name,url,username,password,note */
   const CHROME_ORDER = ['title', 'url', 'username', 'password', 'notes'];
 
+  const MAX_INPUT_CHARS = 32 * 1024 * 1024;
+  const MAX_ROWS = 100000;
+  const MAX_COLUMNS = 256;
+  const MAX_CELLS = 1000000;
+
   /**
    * 解析 CSV 文本为二维数组（RFC 4180：引号内的逗号、换行、"" 转义）。
    */
   function parseRows(text, strict) {
+    const src = String(text == null ? '' : text).replace(/^\uFEFF/, '');
+    if (src.length > MAX_INPUT_CHARS) throw new Error('CSV 输入超过安全解析上限，已停止导入');
     const rows = [];
     let row = [];
     let field = '';
     let inQuotes = false;
     let justClosed = false;
-    const src = String(text == null ? '' : text).replace(/^\uFEFF/, '');
+    let cellCount = 0;
+    const pushField = () => {
+      if (row.length >= MAX_COLUMNS) throw new Error('CSV 列数过多（超过 256），已停止导入');
+      if (cellCount >= MAX_CELLS) throw new Error('CSV 字段总数过多（超过 1000000），已停止导入');
+      row.push(field);
+      field = '';
+      cellCount++;
+    };
+    const pushRow = () => {
+      if (row.some(cell => String(cell).trim() !== '')) {
+        if (rows.length >= MAX_ROWS) throw new Error('CSV 行数过多（超过 100000），请拆分后导入');
+        rows.push(row);
+      }
+      row = [];
+    };
 
     for (let i = 0; i < src.length; i++) {
       const ch = src[i];
@@ -59,29 +80,24 @@
         inQuotes = true;
         justClosed = false;
       } else if (ch === ',') {
-        row.push(field);
-        field = '';
+        pushField();
         justClosed = false;
       } else if (ch === '\r') {
         if (src[i + 1] === '\n') i++;
-        row.push(field);
-        rows.push(row);
-        row = [];
-        field = '';
+        pushField();
+        pushRow();
         justClosed = false;
       } else if (ch === '\n') {
-        row.push(field);
-        rows.push(row);
-        row = [];
-        field = '';
+        pushField();
+        pushRow();
         justClosed = false;
       } else {
         field += ch;
       }
     }
     if (strict && inQuotes) throw new Error('CSV 引号未闭合，文件可能被截断');
-    row.push(field);
-    rows.push(row);
+    pushField();
+    pushRow();
 
     // 丢掉完全空白的行
     return rows.filter((cells) => cells.some((cell) => String(cell).trim() !== ''));
@@ -138,7 +154,7 @@
         return null;
       }
     }
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+    if ((url.protocol !== 'http:' && url.protocol !== 'https:') || url.username || url.password) return null;
     const host = url.hostname.toLowerCase().replace(/\.$/, '');
     if (!host) return null;
     const port = url.port ? ':' + url.port : '';
@@ -181,7 +197,7 @@
     const body = hasHeader ? rows.slice(1) : rows;
     if (hasHeader) {
       const keys = rows[0].map(normalizeKey);
-      for (const name of ['url', 'password']) {
+      for (const name of Object.keys(COLUMNS)) {
         if (keys.filter(key => COLUMNS[name].includes(key)).length > 1) {
           return { ok: false, entries, stats, format: 'unknown', error: 'CSV 含多个 ' + name + ' 列，无法确定应导入哪一列' };
         }
@@ -239,9 +255,11 @@
         notes,
       };
 
-      // 同一站点同一账号出现多次：保留最后一条
+      // 同一站点同一非空用户名出现多次：保留最后一条。空用户名无法
+      // 区分账号，静默合并会丢密码，因此拒绝歧义文件而不是猜测。
       const key = entry.host + '\u0000' + username.toLowerCase();
       if (seen.has(key)) {
+        if (!username) return { ok: false, entries: [], stats, format, error: '同一站点存在多个空用户名账号，无法安全合并；请先整理 CSV' };
         stats.merged += 1;
         entries[seen.get(key)] = entry;
       } else {

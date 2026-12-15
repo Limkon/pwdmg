@@ -8,7 +8,7 @@
  */
 const path = require('node:path');
 
-const SHARED_FILES = ['api', 'util', 'vault', 'webdav', 'crypto', 'backup-providers', 'main-sync', 'store'];
+const SHARED_FILES = ['api', 'util', 'vault', 'webdav', 'crypto', 'backup-providers', 'main-sync', 'multi-sync', 'store'];
 const ROOT = path.resolve(__dirname, '..', '..');
 
 function createFakeBrowserApi() {
@@ -120,8 +120,9 @@ function createFakeBrowserApi() {
         resolve(value);
       };
       try {
+        const source = sender || {id: api.runtime.id};
         for (const fn of listeners.message) {
-          fn(message, sender || {}, sendResponse);
+          fn(message, source, sendResponse);
         }
       } catch (err) {
         sendResponse({ ok: false, error: String(err && err.message ? err.message : err) });
@@ -169,7 +170,7 @@ function loadBackground(options) {
   globalThis.chrome = fake.api;
   globalThis.browser = undefined;
 
-  for (const name of ['PwdmgApi', 'PwdmgUtil', 'PwdmgVault', 'PwdmgWebdav', 'PwdmgCrypto', 'PwdmgBackupProviders', 'PwdmgStore']) {
+  for (const name of ['PwdmgApi', 'PwdmgUtil', 'PwdmgVault', 'PwdmgWebdav', 'PwdmgCrypto', 'PwdmgBackupProviders', 'PwdmgMultiSync', 'PwdmgStore']) {
     delete globalThis[name];
   }
 

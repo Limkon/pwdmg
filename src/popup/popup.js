@@ -54,19 +54,20 @@
     } catch (err) {
       /* 回退方案 */
     }
+    let ta;
     try {
-      const ta = document.createElement('textarea');
+      ta = document.createElement('textarea');
       ta.value = text;
       ta.style.position = 'fixed';
       ta.style.top = '-1000px';
       ta.style.opacity = '0';
       document.body.appendChild(ta);
       ta.select();
-      const ok = document.execCommand('copy');
-      ta.remove();
-      return ok;
+      return document.execCommand('copy');
     } catch (err) {
       return false;
+    } finally {
+      if (ta) { ta.value = ''; ta.remove(); }
     }
   }
 
@@ -222,9 +223,13 @@
     // 账号太多时才需要筛选框，单个站点只有 0~1 个账号时没必要显示
     filterRow.hidden = !hasEntries || state.entries.length < 2;
 
-    const query = state.filter;
+    const query = String(state.filter || '').slice(0, 200);
     const filtered = filterEntries(state.entries, query);
-    list.hidden = !filtered.length;
+    const visible = filtered.slice(0, 200);
+    const limit = el('entry-limit');
+    limit.hidden = filtered.length <= visible.length;
+    limit.textContent = limit.hidden ? '' : '匹配 ' + filtered.length + ' 个账号；仅显示前 ' + visible.length + ' 个，请缩小搜索范围。';
+    list.hidden = !visible.length;
     el('empty').hidden = !!filtered.length || state.locked;
 
     if (!filtered.length) {
@@ -242,7 +247,7 @@
       }
       return;
     }
-    for (const entry of filtered) list.appendChild(renderEntry(entry));
+    for (const entry of visible) list.appendChild(renderEntry(entry));
   }
 
   function renderEntry(entry) {
@@ -293,10 +298,14 @@
     btn.type = 'button';
     btn.className = 'mini' + (extraClass ? ' ' + extraClass : '');
     btn.textContent = label;
-    btn.addEventListener('click', (ev) => {
+    btn.addEventListener('click', async ev => {
       ev.preventDefault();
       ev.stopPropagation();
-      onClick(btn);
+      if (btn.disabled) return;
+      btn.disabled = true;
+      try { await onClick(btn); }
+      catch (error) { setStatus('操作失败：' + (error && error.message ? error.message : error), { error: true, transient: true }); }
+      finally { if (btn.isConnected) btn.disabled = false; }
     });
     return btn;
   }
@@ -322,7 +331,7 @@
     }
     btn.dataset.confirm = '';
     btn.textContent = '删除';
-    deleteEntry(entry);
+    return deleteEntry(entry);
   }
 
   /* ------------------------------ 操作 ------------------------------ */
@@ -419,10 +428,15 @@
     el('add-toggle').hidden = false;
     state.editingId = null;
     state.editingUpdatedAt = null;
+    el('f-password').value = '';
+    el('f-username').value = '';
+    el('add-error').hidden = true;
   }
 
+  let formBusy = false;
   async function saveForm(ev) {
     ev.preventDefault();
+    if (formBusy) return;
     const errorEl = el('add-error');
     errorEl.hidden = true;
 
@@ -450,15 +464,27 @@
       password,
       title: U.prettyHost(host),
     };
-    const res = await sendMessage({ type: 'vault:saveEntry', entry, expectedUpdatedAt: state.editingUpdatedAt });
-    if (!res || !res.ok) {
-      errorEl.textContent = (res && res.error) || '保存失败';
+    const expectedUpdatedAt = state.editingUpdatedAt;
+    const controls = [...el('add-form').querySelectorAll('input,button')];
+    formBusy = true;
+    controls.forEach(node => { node.disabled = true; });
+    try {
+      const res = await sendMessage({ type: 'vault:saveEntry', entry, expectedUpdatedAt });
+      if (!res || !res.ok) {
+        errorEl.textContent = (res && res.error) || '保存失败';
+        errorEl.hidden = false;
+        return;
+      }
+      closeForm();
+      await load();
+      if (!state.locked) setStatus('已保存', { transient: true });
+    } catch (error) {
+      errorEl.textContent = '保存失败：' + (error && error.message ? error.message : error);
       errorEl.hidden = false;
-      return;
+    } finally {
+      formBusy = false;
+      controls.forEach(node => { if (node.isConnected) node.disabled = false; });
     }
-    closeForm();
-    await load();
-    setStatus('已保存', { transient: true });
   }
 
   function setLockError(text) {
@@ -467,7 +493,9 @@
     node.hidden = !text;
   }
 
+  let unlockBusy = false;
   async function unlockVault() {
+    if (unlockBusy) return;
     const input = el('unlock-password');
     const password = input.value;
     if (!password) {
@@ -475,29 +503,43 @@
       return;
     }
     const btn = el('unlock-btn');
+    unlockBusy = true;
     btn.disabled = true;
     btn.textContent = '解锁中…';
     setLockError('');
-    const res = await sendMessage({ type: 'vault:unlock', password });
-    btn.disabled = false;
-    btn.textContent = '解锁';
-    if (res && res.ok) {
-      input.value = '';
-      await load();
-      setStatus('已解锁 · ' + (res.entries || 0) + ' 个账号', { transient: true });
-    } else {
-      setLockError((res && res.error) || '解锁失败');
+    try {
+      const res = await sendMessage({ type: 'vault:unlock', password });
+      if (res && res.ok) {
+        input.value = '';
+        await load();
+        if (!state.locked) setStatus('已解锁 · ' + (res.entries || 0) + ' 个账号', { transient: true });
+      } else {
+        setLockError((res && res.error) || '解锁失败');
+      }
+    } catch (error) {
+      setLockError('解锁失败：' + (error && error.message ? error.message : error));
+    } finally {
+      unlockBusy = false;
+      btn.disabled = false;
+      btn.textContent = '解锁';
     }
   }
 
   async function lockVault() {
-    const res = await sendMessage({ type: 'vault:lock' });
-    if (res && res.ok) {
-      await load();
-      setStatus('已锁定', { transient: true });
-    } else {
-      setStatus((res && res.error) || '锁定失败', { error: true, transient: true });
-    }
+    const btn = el('lock-btn');
+    if (btn.disabled) return;
+    btn.disabled = true;
+    try {
+      const res = await sendMessage({ type: 'vault:lock' });
+      if (res && res.ok) {
+        await load();
+        setStatus('已锁定', { transient: true });
+      } else {
+        setStatus((res && res.error) || '锁定失败', { error: true, transient: true });
+      }
+    } catch (error) {
+      setStatus('锁定失败：' + (error && error.message ? error.message : error), { error: true, transient: true });
+    } finally { btn.disabled = false; }
   }
 
   async function syncNow() {
@@ -506,24 +548,32 @@
       return;
     }
     const btn = el('sync-btn');
-    btn.dataset.busy = '1';
+    if (btn.disabled) return;
+    btn.disabled = true;
     setStatus('正在同步…');
-    const res = await sendMessage({ type: 'vault:sync' });
-    btn.dataset.busy = '';
-    if (!res) {
-      setStatus('后台未响应', { error: true });
-      return;
-    }
-    if (res.ok) {
-      setStatus('同步完成 · ' + (res.entries || 0) + ' 个账号', { transient: true });
-      await load();
-    } else {
-      setStatus('同步失败：' + (res.error || '未知错误'), { error: true });
-    }
+    try {
+      const res = await sendMessage({ type: 'vault:sync' });
+      if (!res) {
+        setStatus('后台未响应', { error: true });
+        return;
+      }
+      if (res.ok) {
+        setStatus(res.pending && res.error ? '部分来源失败，将自动重试：' + res.error : '同步完成 · ' + (res.entries || 0) + ' 个账号' + (res.pending ? '；本地变更待同步' : ''), { transient: true });
+        await load();
+      } else {
+        setStatus('同步失败：' + (res.error || '未知错误'), { error: true });
+      }
+    } catch (error) {
+      setStatus('同步失败：' + (error && error.message ? error.message : error), { error: true });
+    } finally { btn.disabled = false; }
   }
 
-  function openOptions() {
-    sendMessage({ type: 'ui:openOptions' });
+  async function openOptions() {
+    const result = await sendMessage({ type: 'ui:openOptions' });
+    if (!result || !result.ok) {
+      setStatus((result && result.error) || '无法打开设置页，请从扩展菜单手动打开', { error: true, transient: true });
+      return;
+    }
     window.close();
   }
 
@@ -549,19 +599,35 @@
 
   if (api.runtime.onMessage && typeof api.runtime.onMessage.addListener === 'function') {
     api.runtime.onMessage.addListener(message => {
-      if (!message || message.type !== 'vault:locked') return;
+      if (!message) return;
+      if (message.type === 'vault:state-changed') {
+        load().catch(error => setPersistentStatus('刷新失败：' + (error && error.message ? error.message : error), true));
+        return;
+      }
+      if (message.type !== 'vault:locked') return;
       ++loadEpoch;
+      el('entries').querySelectorAll('.pw-line').forEach(node => { node.textContent = ''; });
       state.locked = true;
       state.encrypted = true;
       state.entries = [];
       state.editingId = null;
       state.editingUpdatedAt = null;
       el('f-password').value = '';
+      el('f-username').value = '';
       el('unlock-password').value = '';
       el('add-form').hidden = true;
       renderEncryption({ encrypted: true, locked: true });
       renderEntries();
       setPersistentStatus('已加密 · 未解锁', false);
+    });
+  }
+
+  const storageChanges = api.storage && api.storage.onChanged;
+  if (storageChanges && typeof storageChanges.addListener === 'function') {
+    storageChanges.addListener((changes, area) => {
+      if (area === 'local' && changes && (changes.settings || changes.vaultCache)) {
+        load().catch(error => setPersistentStatus('刷新失败：' + (error && error.message ? error.message : error), true));
+      }
     });
   }
 

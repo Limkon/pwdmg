@@ -43,6 +43,44 @@
     return Buffer.from(binary, 'binary').toString('base64');
   }
 
+  function rawHostname(input) {
+    const text = typeof input === 'string' ? input.trim() : String(input && input.href || input || '');
+    const authority = text.match(/^[a-z][a-z\d+.-]*:\/\/([^/?#]*)/i);
+    if (!authority) return '';
+    let host = authority[1];
+    const at = host.lastIndexOf('@');
+    if (at >= 0) host = host.slice(at + 1);
+    if (host.startsWith('[')) {
+      const close = host.indexOf(']');
+      return close < 0 ? '' : host.slice(0, close + 1).toLowerCase();
+    }
+    return host.replace(/:\d*$/, '').toLowerCase();
+  }
+
+  /**
+   * Validate WebDAV transport at both configuration and request boundaries.
+   * Plain HTTP is permitted only for the three explicit loopback hosts used by
+   * local development; in particular, RFC1918/LAN addresses are never exempt.
+   */
+  function validateTransportUrl(input) {
+    const raw = typeof input === 'string' ? input.trim() : String(input && input.href || input || '');
+    let url;
+    try {
+      url = new URL(raw);
+    } catch (_) {
+      throw new WebDavError('WebDAV 地址格式不正确：' + raw, { code: 'config' });
+    }
+    if (url.protocol === 'https:') return url;
+    const host = rawHostname(raw), hostname = url.hostname.toLowerCase();
+    const loopback = url.protocol === 'http:' && (
+      (host === 'localhost' && hostname === 'localhost') ||
+      (host === '127.0.0.1' && hostname === '127.0.0.1') ||
+      (host.startsWith('[') && host.endsWith(']') && hostname === '[::1]')
+    );
+    if (loopback) return url;
+    throw new WebDavError('WebDAV 仅支持 HTTPS；本机开发例外只允许 localhost、127.0.0.1 和 [::1]。其他 HTTP（包括局域网地址）会被拒绝。', { code: 'config' });
+  }
+
   /**
    * 归一化 WebDAV 地址：
    *  - 去掉首尾空白、去掉 #hash
@@ -53,17 +91,7 @@
   function normalizeUrl(input) {
     const raw = String(input == null ? '' : input).trim();
     if (!raw) return '';
-    let url;
-    try {
-      url = new URL(raw);
-    } catch (err) {
-      throw new WebDavError('WebDAV 地址格式不正确：' + raw, { code: 'config' });
-    }
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-      throw new WebDavError('WebDAV 地址必须以 http:// 或 https:// 开头（建议使用 HTTPS）', {
-        code: 'config',
-      });
-    }
+    const url = validateTransportUrl(raw);
     url.hash = '';
     // 指向目录（以 / 结尾）、或者最后一段不像文件名（没有扩展名）时，补上 vault.json
     const segments = url.pathname.split('/').filter(Boolean);
@@ -103,15 +131,7 @@
   }
 
   function dirChain(href) {
-    let url;
-    try {
-      url = new URL(href);
-    } catch (err) {
-      throw new WebDavError('WebDAV 地址格式不正确：' + href, { code: 'config' });
-    }
-    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
-      throw new WebDavError('WebDAV 地址必须以 http:// 或 https:// 开头', { code: 'config' });
-    }
+    const url = validateTransportUrl(href);
     const path = url.pathname;
     const cut = path.lastIndexOf('/');
     const dirPath = cut >= 0 ? path.slice(0, cut + 1) : '/';
@@ -167,6 +187,9 @@
     }
 
     async request(method, url, init) {
+      // Do not rely only on constructor validation: request() is public, and a
+      // mutated client URL must not turn a secure configuration into cleartext.
+      validateTransportUrl(url);
       const options = init || {};
       const controller = typeof AbortController === 'function' ? new AbortController() : null;
       const timer = controller
@@ -241,6 +264,7 @@
       if (conditional) headers['If-Match'] = strongTag(opts.etag);
       else if (opts.conditional !== false && opts.createOnly) headers['If-None-Match'] = '*';
       if (opts.createDirs) await this.ensureDirs();
+      if (typeof opts.beforeWrite === 'function') opts.beforeWrite();
       const res = await this.request('PUT', this.url, { headers, body: text });
       if (res.status === 412) {
         const err = new WebDavError(
@@ -391,6 +415,7 @@
     WebDavError,
     createClient,
     normalizeUrl,
+    validateTransportUrl,
     looksLikeHtml,
     strongTag,
     isWeakTag,

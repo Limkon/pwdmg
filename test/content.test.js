@@ -56,6 +56,9 @@ function createPage(t, html, options) {
   });
   const { window } = dom;
   if (t && typeof t.after === 'function') t.after(() => dom.window.close());
+  if (typeof opts.requestIdleCallback === 'function') {
+    window.requestIdleCallback = callback => opts.requestIdleCallback(callback, window);
+  }
 
   // jsdom 没有布局引擎，给一个稳定的大小让 isVisible() 通过
   window.Element.prototype.getBoundingClientRect = function () {
@@ -258,6 +261,64 @@ test('提交表单时把新凭据交给后台记录', { skip }, async (t) => {
   assert.equal(calls.capture[0].password, 'my-secret');
   assert.equal(calls.capture[0].url, 'https://example.com/login');
   page.dom.window.close();
+});
+
+test('自动保存遇到本地持久化错误时提示结果未确认', { skip }, async (t) => {
+  const page = createPage(
+    t,
+    '<form id="login"><input name="username"><input name="password" type="password"><button type="submit">登录</button></form>',
+    { getState: stateResponse({ entries: [] }), captureResponse: { ok: false, error: 'storage unavailable' } }
+  );
+  const { window, calls } = page;
+  await until(() => calls.state >= 1, '初始状态加载');
+  window.document.querySelector('input[name="username"]').value = 'alice';
+  window.document.querySelector('input[name="password"]').value = 'site-secret';
+  window.document.getElementById('login').dispatchEvent(new window.Event('submit', { bubbles: true }));
+  await until(() => calls.capture.length === 1, '后台报告保存失败');
+  await until(() => toastOf(window) && /无法确认密码是否已保存/.test(toastOf(window).textContent), '显示未确认提示');
+  assert.match(toastOf(window).textContent, /请打开扩展检查密码库/);
+  assert.doesNotMatch(toastOf(window).textContent, /site-secret/);
+  page.dom.window.close();
+});
+
+test('扩展后台未响应时记录凭据明确提示结果未确认', { skip }, async (t) => {
+  const page = createPage(
+    t,
+    '<form id="login"><input name="username"><input name="password" type="password"><button type="submit">登录</button></form>',
+    { getState: stateResponse({ entries: [] }), captureResponse: () => null }
+  );
+  const { window, calls } = page;
+  await until(() => calls.state >= 1, '初始状态加载');
+  window.document.querySelector('input[name="username"]').value = 'alice';
+  window.document.querySelector('input[name="password"]').value = 'site-secret';
+  window.document.getElementById('login').dispatchEvent(new window.Event('submit', { bubbles: true }));
+  await until(() => calls.capture.length === 1, '后台请求完成');
+  await until(() => toastOf(window) && /无法确认密码是否已保存/.test(toastOf(window).textContent), '显示未确认提示');
+  assert.match(toastOf(window).textContent, /请打开扩展检查密码库/);
+  assert.doesNotMatch(toastOf(window).textContent, /site-secret/);
+});
+
+test('确认待确认密码时后台无响应会提示结果未知并保留旧密码', { skip }, async (t) => {
+  const page = createPage(
+    t,
+    '<form id="login"><input name="username"><input name="password" type="password"><button type="submit">登录</button></form>',
+    {
+      getState: stateResponse({ entries: [] }),
+      captureResponse: { ok: true, saved: false, reason: 'password-changed', pendingToken: 'token', entry: { id: 'e1', host: 'example.com', username: 'alice' } },
+      resolveResponse: () => null,
+    }
+  );
+  const { window, calls } = page;
+  await until(() => calls.state >= 1, '初始状态加载');
+  window.document.querySelector('input[name="username"]').value = 'alice';
+  window.document.querySelector('input[name="password"]').value = 'candidate-secret';
+  window.document.getElementById('login').dispatchEvent(new window.Event('submit', { bubbles: true }));
+  await until(() => askOf(window) && !askOf(window).hidden, '显示密码变更确认');
+  askOf(window).querySelector('.agree').click();
+  await until(() => calls.resolve.length === 1, '确认请求完成');
+  await until(() => toastOf(window) && /无法确认密码更新结果/.test(toastOf(window).textContent), '显示未知结果提示');
+  assert.match(toastOf(window).textContent, /保留旧密码/);
+  assert.doesNotMatch(toastOf(window).textContent, /candidate-secret/);
 });
 
 test('注册 / 改密表单（多个密码框）既不填充也不记录', { skip }, async (t) => {
@@ -649,6 +710,57 @@ test('登录框弹在 open shadow DOM 里：注入按钮与面板', { skip }, as
   assert.equal(pass.tagName, 'INPUT');
 });
 
+test('大页面与末尾 open shadow DOM 按节点预算分片，仍能发现并填充最后的密码框', { skip }, async (t) => {
+  let idleYields = 0;
+  const noise = Array.from({ length: 900 }, (_, index) => '<section><span data-noise="' + index + '">noise</span></section>').join('');
+  const page = createPage(t, noise + '<div id="late-host"></div>', {
+    requestIdleCallback: (callback, window) => {
+      idleYields++;
+      window.setTimeout(() => callback({ timeRemaining: () => 10 }), 0);
+    },
+    getState: stateResponse({
+      settings: Object.assign({}, DEFAULT_SETTINGS, { autoFillSingle: true }),
+      entries: [{ id: 'tail', host: 'example.com', username: 'tail-user', password: 'tail-password' }],
+    }),
+  });
+  const { window } = page;
+  const host = window.document.getElementById('late-host');
+  const shadow = host.attachShadow({ mode: 'open' });
+  shadow.innerHTML = '<form><input name="username"><input name="password" type="password"></form>';
+
+  await until(() => shadow.querySelector('input[type="password"]').value === 'tail-password', '预算分片后仍自动填充尾部 shadow 目标', 8000);
+  assert.ok(idleYields >= 2, '扫描超过单片节点预算时应让出主线程多次');
+  assert.equal(shadow.querySelector('input[name="username"]').value, 'tail-user');
+});
+
+test('stylesheet-only -webkit-text-security 变化会在后续扫描发现并识别密码框', { skip }, async (t) => {
+  const page = createPage(t,
+    '<form><input id="opaque-user" name="account" type="text"><input id="opaque-secret" name="opaque" type="text" class="field"></form>',
+    { getState: stateResponse({ settings: Object.assign({}, DEFAULT_SETTINGS, { autoFillSingle: true }), entries: [{ id: 'css-mask', host: 'example.com', username: 'alice', password: 'css-password' }] }) }
+  );
+  const { window } = page;
+  const pass = window.document.getElementById('opaque-secret');
+  const nativeGetComputedStyle = window.getComputedStyle.bind(window);
+  let masked = false;
+  window.getComputedStyle = element => {
+    const style = nativeGetComputedStyle(element);
+    if (element !== pass) return style;
+    return new Proxy(style, {
+      get(target, property) {
+        if (property === 'webkitTextSecurity') return masked ? 'disc' : 'none';
+        if (property === 'getPropertyValue') return name => name === '-webkit-text-security' ? (masked ? 'disc' : 'none') : target.getPropertyValue(name);
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+  };
+  await wait(100);
+  assert.equal(keyButtonOf(window), null, '未掩码的普通文本框不应误认成密码框');
+  masked = true; // 不改 input/style/class/DOM，只模拟外部 stylesheet 变化
+  await until(() => pass.value === 'css-password', '下一轮周期扫描读取新的计算样式并填充', 5000);
+  assert.ok(keyButtonOf(window));
+});
+
 test('覆盖层被页面重渲染移除后，自动重建并重新挂载图标', { skip }, async (t) => {
   const page = createPage(
     t,
@@ -742,7 +854,7 @@ test('登录弹层「点外面就关」：点图标和填充都不该把弹层�
   const keyBtn = keyButtonOf(window);
   keyBtn.dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true, composed: true }));
   keyBtn.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true, composed: true }));
-  keyBtn.click();
+  keyBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true, composed: true, detail: 1 }));
 
   assert.equal(stats.closedByPage, 0, '点扩展图标不应被页面当成「点在外面」');
   await until(() => panelOf(window) && panelOf(window).hidden === false, '面板已打开');
@@ -751,7 +863,7 @@ test('登录弹层「点外面就关」：点图标和填充都不该把弹层�
   const fillBtn = overlayOf(window).querySelector('.row .mini');
   fillBtn.dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true, composed: true }));
   fillBtn.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true, composed: true }));
-  fillBtn.click();
+  fillBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true, composed: true, detail: 1 }));
 
   assert.equal(stats.closedByPage, 0, '点填充后登录弹层必须还在');
   assert.ok(window.document.getElementById('login-modal'), '弹层仍在 DOM 里');
@@ -761,6 +873,47 @@ test('登录弹层「点外面就关」：点图标和填充都不该把弹层�
   // 弹层重新打开后仍能再填充（状态没有卡死）
   open();
   await until(() => keyButtonOf(window), '重新打开后图标恢复', 4000);
+});
+
+test('触摸手势不打断滚动，连续独立点按都可操作覆盖层', { skip }, async (t) => {
+  const { window, stats } = createDismissableModalPage(t);
+  window.document.getElementById('openLogin').click();
+  await until(() => keyButtonOf(window), '动态登录弹层注入图标', 4000);
+  const keyBtn = keyButtonOf(window);
+  const makePointerDown = () => {
+    const event = new window.Event('pointerdown', { bubbles: true, composed: true, cancelable: true });
+    Object.defineProperty(event, 'pointerType', { value: 'touch' });
+    return event;
+  };
+  const touch = type => new window.Event(type, { bubbles: true, composed: true, cancelable: true });
+  const tap = target => {
+    target.dispatchEvent(makePointerDown());
+    target.dispatchEvent(touch('touchstart'));
+    target.dispatchEvent(new window.MouseEvent('mousedown', { bubbles: true, composed: true, cancelable: true }));
+    target.dispatchEvent(touch('touchend'));
+    target.dispatchEvent(new window.MouseEvent('mouseup', { bubbles: true, composed: true }));
+    target.dispatchEvent(new window.MouseEvent('click', { bubbles: true, composed: true, cancelable: true, detail: 1 }));
+  };
+
+  const down = makePointerDown();
+  const start = touch('touchstart');
+  keyBtn.dispatchEvent(down);
+  keyBtn.dispatchEvent(start);
+  keyBtn.dispatchEvent(touch('touchmove'));
+  assert.equal(down.defaultPrevented, false, '触摸 pointerdown 不应阻止滚动');
+  assert.equal(start.defaultPrevented, false, 'touchstart 不应阻止滚动');
+  assert.equal(panelOf(window).hidden, true, '仅触摸并滚动不能触发按钮动作');
+  keyBtn.dispatchEvent(touch('touchend'));
+
+  tap(keyBtn);
+  assert.equal(panelOf(window).hidden, false, '触摸点按打开面板');
+  tap(keyBtn);
+  assert.equal(panelOf(window).hidden, true, '同一图标上的第二次独立触摸点按应关闭面板');
+  tap(keyBtn);
+  assert.equal(panelOf(window).hidden, false, '同一图标上的第三次独立触摸点按应重新打开面板');
+  tap(overlayOf(window).querySelector('.row .mini'));
+  assert.equal(window.document.getElementById('mp').value, 'pw-alice', '触摸点按能触发账号填充');
+  assert.equal(stats.closedByPage, 0, '触摸手势仍需被扩展拦截，避免关闭宿主登录弹层');
 });
 
 test('填充瞬间页面重建了密码框：重试后仍然填进新节点', { skip }, async (t) => {
@@ -793,7 +946,7 @@ test('填充瞬间页面重建了密码框：重试后仍然填进新节点', { 
 
   const fillBtn = overlayOf(window).querySelector('.row .mini');
   fillBtn.dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true, composed: true }));
-  fillBtn.click();
+  fillBtn.dispatchEvent(new window.MouseEvent('click', { bubbles: true, composed: true, detail: 1 }));
 
   await until(() => rebuilt >= 1, '页面确实重建过密码框', 2000);
   await until(() => {
