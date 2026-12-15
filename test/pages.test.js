@@ -1173,12 +1173,12 @@ test('弹窗：状态栏显示「本机已记住 · 还剩 N 天」', { skip }, 
   dom.window.close();
 });
 
-test('设置页：主密码加密置顶且不再显示旧 WebDAV 表单或旧备份迁移入口', { skip }, () => {
+test('设置页：连接配置备份与密码库同步分区，且不再显示旧 WebDAV 表单或迁移入口', { skip }, () => {
   const dom = new JSDOM(read('src/options/options.html'));
   const document = dom.window.document;
   const cards = [...document.querySelectorAll('main > section.card')];
   assert.deepEqual(cards.map((card) => card.querySelector('h2').textContent.trim().replace(/\s+/g, ' ')), [
-    '1 · 主密码加密（AES-GCM）', '2 · 备份与恢复', '3 · 记录与填充', '4 · 同步与数据', '5 · 密码库',
+    '1 · 主密码加密（AES-GCM）', '2 · 连接配置备份', '3 · 记录与填充', '4 · 同步与数据', '5 · 密码库',
   ]);
   assert.equal(document.querySelector('#wd-url'), null);
   assert.equal(document.querySelector('#main-webdav'), null);
