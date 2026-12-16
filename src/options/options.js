@@ -664,21 +664,22 @@
   function renderVault() {
     const list = el('vault-list');
     list.textContent = '';
+    list.scrollTop = 0;
     const query = state.filter.trim().slice(0, 200).toLowerCase();
     const entries = state.vault.entries.filter(entry => matchesFilter(entry, query));
     const visible = entries.slice(0, MAX_VISIBLE_ENTRIES);
     const limit = el('vault-list-limit');
     limit.hidden = entries.length <= visible.length;
-    limit.textContent = limit.hidden ? '' : '当前匹配 ' + entries.length + ' 个账号；为保持页面响应，仅显示前 ' + visible.length + ' 个。请缩小搜索范围。';
+    limit.textContent = limit.hidden ? '' : '当前匹配 ' + entries.length + ' 个账号；为保持页面响应，仅显示前 ' + visible.length + ' 个，请缩小搜索范围。';
     const total = state.vault.entries.length;
     const locked = !!(state.encryption && state.encryption.locked);
     el('vault-count').textContent = locked ? '–' : String(total);
-    el('vault-empty').hidden = total > 0;
+    el('vault-empty').hidden = locked ? false : entries.length > 0;
     el('vault-empty').textContent = locked
       ? '密码库已锁定，解锁后显示账号。'
-      : state.filter
-        ? '没有匹配「' + state.filter + '」的账号。'
-        : '密码库里还没有账号。去网站上登录一次，或在弹窗里手动添加。';
+      : total === 0 && !query
+        ? '密码库里还没有账号。去网站上登录一次，或在弹窗里手动添加。'
+        : '没有匹配「' + state.filter + '」的账号。';
     // Locked: do not present the empty placeholder vault as "0 accounts"
     // (and do not surface sync/dirty state); refreshAll fills the meta line
     // only when unlocked.
