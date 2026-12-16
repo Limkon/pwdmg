@@ -1341,7 +1341,7 @@ test('同步与数据展示当前源名称，兼容原有源与未配置状态',
   dom.window.close();
 });
 
-test('设置页：后台只返回部分设置时，更改行为不清除 WebDAV 多槽确认', { skip }, async () => {
+test('设置页：不再要求 WebDAV 多槽旧设备确认，行为设置可正常保存', { skip }, async () => {
   const url = 'https://dav.example/vault.json';
   const storage = { settings: { webdavUrl: url, webdavRotationConsent: url, autoPrompt: true } };
   const dom = bootOptions({ storage, onSet: data => Object.assign(storage, data), sendMessage: async message => {
@@ -1350,11 +1350,11 @@ test('设置页：后台只返回部分设置时，更改行为不清除 WebDAV 
   } });
   const w = dom.window, d = w.document;
   try {
-    await until(() => d.getElementById('opt-rotation-consent').checked, '多槽确认');
+    assert.equal(d.getElementById('opt-rotation-consent'), null);
     await until(() => d.getElementById('vault-meta').textContent.includes('账号'), '密码库加载');
     const prompt = d.getElementById('opt-autoprompt'); prompt.checked = false; prompt.dispatchEvent(new w.Event('change'));
     await until(() => storage.settings.autoPrompt === false, '行为设置保存');
-    assert.equal(storage.settings.webdavRotationConsent, url);
+    assert.equal(w.PwdmgStore.normalizeSettings(storage.settings).webdavRotationConsent, undefined);
   } finally { dom.window.close(); }
 });
 

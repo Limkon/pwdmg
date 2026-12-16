@@ -143,14 +143,20 @@ test('条件操作不可用时强制推送不覆盖旧文件', async t => {
   assert.ok(server.latestSlot());
 });
 
-test('弱 ETag 的设备可拉取旧文件并降级上传', async t => {
+test('弱 ETag 的设备可拉取旧文件、写入多槽并尽力刷新旧副本', async t => {
   const server = await startWebDavServer({ weakEtag: true }); t.after(() => server.close());
   const original = JSON.stringify({ version: 1, entries: [], tombstones: {} }); server.seed('/pwdmg/vault.json', original);
   const fake = loadBackground(); fake.store.set('settings', settingsFor(server, { noIfMatch: true }));
   assert.equal((await fake.send({ type: 'vault:pull' })).ok, true);
   await capture(fake, 'alice', 'pw-1');
-  assert.equal((await fake.send({ type: 'vault:sync' })).ok, true);
-  assert.equal(server.files.get('/pwdmg/vault.json').content, original); assert.ok(server.latestSlot());
+  const synced = await fake.send({ type: 'vault:sync' });
+  assert.equal(synced.ok, true, synced.error);
+  const legacy = server.files.get('/pwdmg/vault.json').content;
+  assert.notEqual(legacy, original, '候选文件更大时应更新现有兼容副本');
+  assert.equal(JSON.parse(legacy).entries[0].username, 'alice');
+  assert.ok(server.calls.some(call => call.method === 'PUT' && call.path === '/pwdmg/vault.json' && call.ifMatch === '"1"'),
+    '弱 ETag 会通过 WebDAV 客户端兼容转换后用于条件写入');
+  assert.ok(server.latestSlot());
 });
 
 test('可靠条件服务器上加密最新槽不包含明文且可由另一设备解锁', async t => {

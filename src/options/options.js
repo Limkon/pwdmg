@@ -130,9 +130,6 @@
     el('opt-confirm-change').checked = !!settings.confirmPasswordChange;
     el('opt-interval').value = settings.syncIntervalMin || 15;
     el('opt-noifmatch').checked = !!settings.noIfMatch;
-    let currentDav = '';
-    try { currentDav = window.PwdmgWebdav.normalizeUrl(settings.webdavUrl); } catch (_) {}
-    el('opt-rotation-consent').checked = !!currentDav && settings.webdavRotationConsent === currentDav;
     el('enc-remember-chk').checked = !!settings.rememberDevice;
     const rememberDays = Number(settings.rememberDeviceDays);
     el('enc-remember-days').value = String(Number.isFinite(rememberDays) ? rememberDays : 7);
@@ -152,7 +149,6 @@
       allowSubdomains: el('opt-subdomains').checked,
       syncIntervalMin: Number(el('opt-interval').value) || 15,
       noIfMatch: el('opt-noifmatch').checked,
-      webdavRotationConsent: el('opt-rotation-consent').checked && state.settings && state.settings.webdavUrl ? window.PwdmgWebdav.normalizeUrl(state.settings.webdavUrl) : '',
       sharedMode: shared,
       autoLockMinutes: Number.isFinite(rawLock) ? Math.min(Math.max(Math.round(rawLock), 1), 60) : 5,
     };
@@ -166,7 +162,7 @@
       'opt-autosave': 'autoSave', 'opt-autoprompt': 'autoPrompt', 'opt-autoopen': 'autoOpenPanel',
       'opt-autofill': 'autoFillSingle', 'opt-confirm-change': 'confirmPasswordChange',
       'opt-subdomains': 'allowSubdomains', 'opt-interval': 'syncIntervalMin', 'opt-noifmatch': 'noIfMatch',
-      'opt-rotation-consent': 'webdavRotationConsent', 'opt-shared': 'sharedMode', 'opt-autolock': 'autoLockMinutes',
+      'opt-shared': 'sharedMode', 'opt-autolock': 'autoLockMinutes',
     };
     const key = event && event.target && keys[event.target.id];
     const patch = key ? { [key]: all[key] } : all;
@@ -1032,7 +1028,7 @@
     if (file) await importVault(file);
   });
 
-  ['opt-autosave', 'opt-autoprompt', 'opt-autoopen', 'opt-autofill', 'opt-subdomains', 'opt-confirm-change', 'opt-noifmatch', 'opt-rotation-consent', 'opt-shared', 'opt-autolock', 'opt-interval'].forEach(id => {
+  ['opt-autosave', 'opt-autoprompt', 'opt-autoopen', 'opt-autofill', 'opt-subdomains', 'opt-confirm-change', 'opt-noifmatch', 'opt-shared', 'opt-autolock', 'opt-interval'].forEach(id => {
     const node = el(id);
     if (!node) return;
     // Settings writes are serialized in the shared store and the epoch above

@@ -40,9 +40,9 @@ test('后台内部多源：主源离线时其他源同步，恢复后合并；�
   const enable = await fake.send({type: 'vault:enableEncryption', password: 'master-password'}); assert.equal(enable.ok, true, enable.error);
   const saved = await fake.send({type: 'vault:saveEntry', entry: {url: 'https://local.example', username: 'local', password: 'pw'}}); assert.equal(saved.ok, true);
   const session = await fake.send({type: 'configBackup:session'}); assert.equal(session.ok, true, session.error);
-  const sources = [0, 1].map((n) => ({id: String(n), name: 'source' + n, type: 'webdav', sharedSync: true, syncMember: true, syncConsent: true, url: 'https://' + (n ? 'second' : 'first') + '.example/vault.json', username: 'secret-user', secret: 'secret-pass'}));
+  const sources = [0, 1].map((n) => ({id: String(n), name: 'source' + n, type: 'webdav', sharedSync: true, syncMember: true, url: 'https://' + (n ? 'second' : 'first') + '.example/vault.json', username: 'secret-user', secret: 'secret-pass'}));
   fake.store.set('encryptedBackupSources', await C.encryptText(JSON.stringify(sources), await C.importKey(session.key), session.kdf));
-  fake.store.set('settings', {syncSourceId: '0', syncSourceName: 'source0', webdavUrl: sources[0].url, webdavRotationConsent: sources[0].url, syncGroupEnabled: true, createDirs: true, encryptVault: true});
+  fake.store.set('settings', {syncSourceId: '0', syncSourceName: 'source0', webdavUrl: sources[0].url, syncGroupEnabled: true, createDirs: true, encryptVault: true});
   let result = await fake.send({type: 'vault:sync'});
   assert.equal(result.ok, true, result.error); assert.equal(result.pending, true);
   assert.equal(result.sources.find(s => s.id === '0').ok, false);
@@ -236,7 +236,7 @@ test('后台内部多源：配置缺失时关闭加密安全失败', async () =>
   assert.equal((await fake.send({type: 'vault:list'})).encrypted, true);
 });
 
-test('同步组成员操作保存为加密配置，防止过期编辑与误移除主源', async t => {
+test('WebDAV 成员无需旧设备确认；同步组操作仍防止过期编辑与误移除主源', async t => {
   const oldFetch = global.fetch;
   global.fetch = async () => { throw new TypeError('offline'); };
   t.after(() => { global.fetch = oldFetch; });
@@ -253,9 +253,7 @@ test('同步组成员操作保存为加密配置，防止过期编辑与误移�
   const refreshed = await fake.send({type: 'configBackup:session'});
   const missingRevision = await fake.send({type: 'sync:setMember', id: 'b', enabled: true, consent: true, key: session.key});
   assert.equal(missingRevision.ok, false); assert.match(missingRevision.error, /版本缺失/);
-  const denied = await fake.send({type: 'sync:setMember', id: 'b', enabled: true, key: session.key, revision: refreshed.revision});
-  assert.equal(denied.ok, false); assert.match(denied.error, /确认/);
-  const joined = await fake.send({type: 'sync:setMember', id: 'b', enabled: true, consent: true, key: session.key, revision: refreshed.revision});
+  const joined = await fake.send({type: 'sync:setMember', id: 'b', enabled: true, key: session.key, revision: refreshed.revision});
   assert.equal(joined.ok, true, joined.error); assert.equal(fake.store.get('settings').syncGroupEnabled, true);
   assert.deepEqual(joined.sources.filter(s => s.syncMember).map(s => s.id), ['a', 'b']);
   assert.doesNotMatch(JSON.stringify(fake.store.get('encryptedBackupSources')), /private-a|private-b/);
@@ -326,14 +324,14 @@ test('添加备份来源和加入同步组不等待慢同步；idle 恢复 activ
 
   const second = {
     id: 'second', name: 'second', type: 'webdav', enabled: true,
-    sharedSync: true, syncMember: false, syncConsent: true,
+    sharedSync: true, syncMember: false,
     url: 'https://second.example/group/vault.json', username: '', secret: '',
   };
   const saved = await within(fake.send({type: 'configBackup:saveSources', sources: [...initial.sources, second],
     key: session.key, kdf: session.kdf, revision: initial.revision}), 1500, '保存第二个配置备份来源');
   assert.equal(saved.ok, true, saved.error);
 
-  const joined = await within(fake.send({type: 'sync:setMember', id: second.id, enabled: true, consent: true,
+  const joined = await within(fake.send({type: 'sync:setMember', id: second.id, enabled: true,
     key: session.key, revision: saved.revision}), 1500, '把第二个来源加入同步组');
   assert.equal(joined.ok, true, joined.error);
   assert.equal(fake.store.get('settings').syncGroupEnabled, true);
@@ -371,19 +369,19 @@ test('通过存储源设置启用同步组后可同步所有成员', async t => 
   const sources = [0, 1].map(n => ({id: String(n), name: 'dav' + n, type: 'webdav', sharedSync: true, url: 'https://' + (n ? 'second' : 'first') + '.example/vault.json'}));
   const saved = await fake.send({type: 'configBackup:saveSources', sources, key: session.key, kdf: session.kdf, revision: session.revision});
   assert.equal(saved.ok, true, saved.error);
-  const missingRevision = await fake.send({type: 'sync:activateSource', source: sources[0], key: session.key, rotationConsent: true});
+  const missingRevision = await fake.send({type: 'sync:activateSource', source: sources[0], key: session.key});
   assert.equal(missingRevision.ok, false); assert.match(missingRevision.error, /版本缺失/);
-  const activated = await fake.send({type: 'sync:activateSource', source: sources[0], key: session.key, revision: saved.revision, rotationConsent: true});
+  const activated = await fake.send({type: 'sync:activateSource', source: sources[0], key: session.key, revision: saved.revision});
   assert.equal(activated.ok, true, activated.error);
-  assert.equal(fake.store.get('settings').webdavRotationConsent, sources[0].url);
-  assert.equal(activated.sources[0].syncConsent, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(fake.store.get('settings'), 'webdavRotationConsent'), false);
+  assert.equal(activated.sources[0].syncConsent, undefined);
   const initialSync = await fake.send({type: 'vault:sync'});
   assert.equal(initialSync.ok, true, initialSync.error);
   const otherKdf = C.createKdf(10000), otherKey = await C.deriveKey('master-password', otherKdf);
   const secondary = M.create({...sources[1], mainSync: true}, P, C, V);
   const older = V.upsert(V.empty(), {url: 'https://remote.example', username: 'remote', password: 'pw'}).vault;
   await secondary.write(null, V.serialize(older), {encrypted: true, key: otherKey, kdf: otherKdf}, null);
-  const joined = await fake.send({type: 'sync:setMember', id: '1', enabled: true, consent: true, key: session.key, revision: activated.revision});
+  const joined = await fake.send({type: 'sync:setMember', id: '1', enabled: true, key: session.key, revision: activated.revision});
   assert.equal(joined.ok, true, joined.error);
   let result = await fake.send({type: 'vault:sync'});
   assert.equal(result.pending, true); assert.match(result.error, /验证同步密码/);
@@ -638,7 +636,7 @@ test('多源关闭加密本地提交失败时保留日志，重启后自动恢�
   assert.equal(fake.store.get('vaultCache').vault.entries[0].username, 'alice');
 });
 
-test('通过来源设置确认后启用 S3 三槽同步，保留单对象并可重启', async t => {
+test('S3 来源确认后启用三槽同步，保留单对象并可重启', async t => {
   const files = new Map(); let version = 0;
   const oldFetch = global.fetch;
   global.fetch = async (url, options) => {

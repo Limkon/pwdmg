@@ -1,4 +1,4 @@
-/* WebDAV main-vault rotation. Old vault.json is read for migration, never written. */
+/* WebDAV main-vault multi-slot sync; background also refreshes the legacy vault.json copy. */
 (function (root, factory) {
   'use strict';
   const mod = factory();

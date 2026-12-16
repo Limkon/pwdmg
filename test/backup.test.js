@@ -30,13 +30,41 @@ async function saveConfigSources(fake, session, sources) {
     type: 'configBackup:saveSources', sources, key: session.key, kdf: session.kdf, revision: session.revision,
   });
 }
+function configLockTestPayload(sequence) { return JSON.stringify({ format: 'config-lock-test', sequence }); }
+async function verifyConfigLockTestPayload(text) {
+  const value = JSON.parse(text);
+  if (value.format !== 'config-lock-test' || !Number.isSafeInteger(value.sequence)) throw new Error('invalid test backup');
+  return { sequence: value.sequence };
+}
+async function makeConfigLockTestPayload(sequence) { return configLockTestPayload(sequence); }
+function manualIntervals() {
+  const originalSetInterval = global.setInterval, originalClearInterval = global.clearInterval, timers = [];
+  global.setInterval = (callback, delay) => { const timer = { callback, delay, cleared: false }; timers.push(timer); return timer; };
+  global.clearInterval = timer => { if (timer) timer.cleared = true; };
+  return { timers, restore() { global.setInterval = originalSetInterval; global.clearInterval = originalClearInterval; } };
+}
+function fastLockMonitorTimers() {
+  const originalSetTimeout = global.setTimeout;
+  global.setTimeout = (callback, delay, ...args) => originalSetTimeout(callback, delay === 10_000 ? 0 : delay, ...args);
+  return () => { global.setTimeout = originalSetTimeout; };
+}
+function advancingLockMonitorTimers() {
+  const originalSetTimeout = global.setTimeout, originalNow = Date.now;
+  let clock = originalNow();
+  Date.now = () => clock;
+  global.setTimeout = (callback, delay, ...args) => {
+    if (delay === 10_000) clock += delay;
+    return originalSetTimeout(callback, 0, ...args);
+  };
+  return { now: () => clock, restore() { global.setTimeout = originalSetTimeout; Date.now = originalNow; } };
+}
 
 test('连接配置格式仅保存来源、同步连接与自动备份选项，不含密码库条目或派生同步密钥', () => {
   const config = ConfigBackup.create({
-    sources: [configSource({ syncReadKey: 'vault-derived-key', remoteRef: undefined })],
+    sources: [configSource({ syncReadKey: 'vault-derived-key', syncConsent: true, remoteRef: undefined })],
     sync: {
       syncSourceId: 'dav-config', syncSourceName: 'Main', syncGroupEnabled: false, syncSource: null,
-      webdavUrl: 'https://dav.example/dir/vault.json', webdavRotationConsent: '',
+      webdavUrl: 'https://dav.example/dir/vault.json', webdavRotationConsent: 'https://dav.example/dir/vault.json',
       authType: 'basic', username: 'sync-user', password: 'sync-secret', token: '', createDirs: true, noIfMatch: false,
     },
     automaticBackupEnabled: true,
@@ -48,11 +76,40 @@ test('连接配置格式仅保存来源、同步连接与自动备份选项，�
   assert.equal(config.version, ConfigBackup.VERSION);
   assert.equal(config.connections.sources[0].secret, 'dav-secret');
   assert.equal(config.connections.sources[0].syncReadKey, undefined);
+  assert.equal(config.connections.sources[0].syncConsent, undefined);
+  assert.equal(config.connections.sync.webdavRotationConsent, undefined);
   assert.equal(config.connections.sync.password, 'sync-secret');
   assert.equal(config.automation.automaticBackupEnabled, true);
   assert.doesNotMatch(text, /vault-entry-secret-must-not-be-exported|"entries"|"tombstones"|vault-derived-key/);
   assert.deepEqual(ConfigBackup.parseStrict(text), config);
   assert.equal(ConfigBackup.withSequence(config, 8).sequence, 8);
+});
+
+test('读取旧连接来源时清除 WebDAV 多槽确认标记', async () => {
+  const fake = loadBackground();
+  const session = await openConfigSession(fake);
+  const legacySource = configSource({ syncConsent: true });
+  fake.store.set('encryptedBackupSources', await C.encryptText(JSON.stringify([legacySource]), await C.importKey(session.key), session.kdf));
+  const loaded = await fake.send({ type: 'configBackup:session' });
+  assert.equal(loaded.ok, true, loaded.error);
+  assert.equal(loaded.sources[0].syncConsent, undefined);
+  const saved = JSON.parse(await C.decryptText(fake.store.get('encryptedBackupSources'), await C.importKey(session.key)));
+  assert.equal(saved[0].syncConsent, undefined);
+});
+
+test('配置备份仅对 S3/R2 保留独立的同步历史许可', () => {
+  const config = ConfigBackup.create({
+    sources: [
+      configSource({ syncConsent: true }),
+      { id: 'objects', name: 'Objects', type: 's3', enabled: true, sharedSync: true, syncConsent: true,
+        bucket: 'test-bucket', region: 'us-east-1', accessKeyId: 'access', secretAccessKey: 'secret' },
+    ],
+    sync: { syncSourceId: 'objects', syncSourceName: 'Objects', syncGroupEnabled: false,
+      syncSource: { type: 's3', sharedSync: true, syncConsent: true, bucket: 'test-bucket', region: 'us-east-1', accessKeyId: 'access', secretAccessKey: 'secret' } },
+  });
+  assert.equal(config.connections.sources[0].syncConsent, undefined, 'WebDAV 不保存旧设备确认标记');
+  assert.equal(config.connections.sources[1].syncConsent, true, 'S3/R2 保留其独立历史许可');
+  assert.equal(config.connections.sync.syncSource.syncConsent, true);
 });
 
 test('配置备份解析拒绝密码库 JSON、错误版本和未知顶层字段', () => {
@@ -83,6 +140,180 @@ test('WebDAV 配置备份与密码库同步使用不同文件、历史槽和锁'
   assert.notEqual(configPaths.lock, syncPaths.lock);
   assert.throws(() => P.configUrl('http://192.168.1.2/vault.json'), /HTTPS/);
   assert.equal(P.configUrl('http://127.0.0.1:8080/vault.json'), 'http://127.0.0.1:8080/vault-config.json');
+});
+
+test('WebDAV配置备份锁每 10 秒更新心跳，但不延长首次心跳后的固定期限', async t => {
+  const { startWebDavServer } = require('./helpers/webdav-server');
+  const dav = await startWebDavServer(); t.after(() => dav.close());
+  const source = configSource({ url: dav.baseUrl + '/vault.json' });
+  const paths = P.rotationUrls(source), lockPath = new URL(paths.lock).pathname;
+  const originalFetch = global.fetch, originalNow = Date.now, intervals = manualIntervals();
+  let clock = Date.now(), triggered = false;
+  Date.now = () => clock;
+  const lockPuts = [];
+  global.fetch = async (input, options) => {
+    const url = new URL(String(input));
+    if (url.pathname === lockPath && options.method === 'PUT') {
+      lockPuts.push({ body: JSON.parse(options.body), headers: { ...options.headers } });
+    }
+    const response = await originalFetch(input, options);
+    if (!triggered && options.method === 'GET' && url.pathname === new URL(paths.slots[0]).pathname) {
+      triggered = true;
+      const timer = intervals.timers[0];
+      assert.ok(timer, '获取配置备份锁后启动心跳计时器');
+      assert.equal(timer.delay, 10_000);
+      clock += 10_000;
+      await timer.callback();
+    }
+    return response;
+  };
+  try {
+    await P.writeRotated(source, verifyConfigLockTestPayload, makeConfigLockTestPayload, {});
+    const initial = lockPuts.find(call => call.headers['If-None-Match'] === '*').body;
+    const renewal = lockPuts.find(call => call.body.heartbeatAt > initial.heartbeatAt);
+    assert.ok(renewal, '执行 10 秒心跳');
+    assert.equal(initial.expiresAt, initial.heartbeatAt + 5 * 60 * 1000);
+    assert.equal(renewal.body.heartbeatAt, initial.heartbeatAt + 10_000);
+    assert.equal(renewal.body.expiresAt, initial.expiresAt, '心跳不延长 expiresAt');
+    assert.ok(renewal.headers['If-Match']);
+    assert.equal(intervals.timers[0].cleared, true);
+  } finally {
+    intervals.restore(); global.fetch = originalFetch; Date.now = originalNow;
+  }
+});
+
+test('WebDAV配置备份新设备在心跳变化后重置计数，并于后续 5 次未变化时强制回收', async t => {
+  const { startWebDavServer } = require('./helpers/webdav-server');
+  const dav = await startWebDavServer(); t.after(() => dav.close());
+  const restoreFast = fastLockMonitorTimers();
+  const source = configSource({ url: dav.baseUrl + '/vault.json' });
+  const paths = P.rotationUrls(source), lockPath = new URL(paths.lock).pathname;
+  const now = Date.now(); let lockGets = 0;
+  dav.seed(lockPath, JSON.stringify({format: 'future-config-lock-v2', token: 'reset-counter', createdAt: now, heartbeatAt: now, expiresAt: now + 5 * 60 * 1000}));
+  const originalFetch = global.fetch;
+  global.fetch = async (input, options) => {
+    const url = new URL(String(input));
+    if (url.pathname === lockPath && options.method === 'GET') {
+      const current = dav.files.get(lockPath);
+      if (current && JSON.parse(current.content).token === 'reset-counter') {
+        lockGets++;
+        if (lockGets === 4) {
+          const lease = JSON.parse(current.content);
+          dav.seed(lockPath, JSON.stringify({ ...lease, heartbeatAt: lease.heartbeatAt + 10_000 }));
+        }
+      }
+    }
+    return originalFetch(input, options);
+  };
+  try {
+    await P.writeRotated(source, verifyConfigLockTestPayload, makeConfigLockTestPayload, {});
+    const deleteIndex = dav.calls.findIndex(call => call.method === 'DELETE' && call.path === lockPath);
+    assert.notEqual(deleteIndex, -1);
+    const checksBeforeDelete = dav.calls.slice(0, deleteIndex).filter(call => call.method === 'GET' && call.path === lockPath).length;
+    assert.equal(checksBeforeDelete, 9, '心跳变化将前两次未变化观察清零，之后再累计 5 次');
+    assert.equal(dav.calls[deleteIndex].ifMatch, null, '强制回收不使用 ETag 或锁版本');
+    assert.equal(dav.files.has(lockPath), false, '新设备接管后清除自己的锁');
+  } finally { restoreFast(); global.fetch = originalFetch; }
+});
+
+test('WebDAV配置备份新设备在心跳持续变化时仍于首次心跳后 5 分钟回收锁', async t => {
+  const { startWebDavServer } = require('./helpers/webdav-server');
+  const dav = await startWebDavServer(); t.after(() => dav.close());
+  const timers = advancingLockMonitorTimers();
+  const source = configSource({ url: dav.baseUrl + '/vault.json' });
+  const paths = P.rotationUrls(source), lockPath = new URL(paths.lock).pathname;
+  const firstHeartbeat = Date.now(), expiresAt = firstHeartbeat + 5 * 60 * 1000;
+  let lockGets = 0, clockAtForcedDelete = null; const observedExpiries = [];
+  dav.seed(lockPath, JSON.stringify({format: 'future-config-lock-v2', token: 'moving-heartbeat', createdAt: firstHeartbeat, heartbeatAt: firstHeartbeat, expiresAt}));
+  const originalFetch = global.fetch;
+  global.fetch = async (input, options) => {
+    const url = new URL(String(input));
+    if (url.pathname === lockPath && options.method === 'DELETE') {
+      const current = dav.files.get(lockPath);
+      if (current && JSON.parse(current.content).token === 'moving-heartbeat') clockAtForcedDelete = timers.now();
+    }
+    if (url.pathname === lockPath && options.method === 'GET') {
+      const current = dav.files.get(lockPath);
+      if (current && JSON.parse(current.content).token === 'moving-heartbeat') {
+        const lease = JSON.parse(current.content);
+        lockGets++;
+        observedExpiries.push(lease.expiresAt);
+        dav.seed(lockPath, JSON.stringify({ ...lease, heartbeatAt: lease.heartbeatAt + 10_000 }));
+      }
+    }
+    return originalFetch(input, options);
+  };
+  try {
+    await P.writeRotated(source, verifyConfigLockTestPayload, makeConfigLockTestPayload, {});
+    assert.equal(clockAtForcedDelete, expiresAt, '恰在首次心跳固定截止时间执行强制删除');
+    assert.ok(timers.now() >= expiresAt);
+    assert.ok(lockGets >= 30, '心跳持续更新至五分钟截止时间');
+    assert.deepEqual([...new Set(observedExpiries)], [expiresAt], '监控期间 expiresAt 始终固定');
+    const deleteIndex = dav.calls.findIndex(call => call.method === 'DELETE' && call.path === lockPath);
+    assert.notEqual(deleteIndex, -1);
+    const checksBeforeDelete = dav.calls.slice(0, deleteIndex).filter(call => call.method === 'GET' && call.path === lockPath).length;
+    assert.equal(checksBeforeDelete, 31, '固定期限在 30 个 10 秒间隔后到达');
+    assert.equal(dav.calls[deleteIndex].ifMatch, null, '到期回收不依赖 ETag');
+  } finally { timers.restore(); global.fetch = originalFetch; }
+});
+
+test('WebDAV配置备份重复提交会轮换旧槽、保留最近三版并正常释放锁', async t => {
+  const { startWebDavServer } = require('./helpers/webdav-server');
+  const dav = await startWebDavServer(); t.after(() => dav.close());
+  const source = configSource({ url: dav.baseUrl + '/vault.json' });
+  const paths = P.rotationUrls(source), lockPath = new URL(paths.lock).pathname;
+  for (let sequence = 1; sequence <= 4; sequence++) {
+    const result = await P.writeRotated(source, verifyConfigLockTestPayload, makeConfigLockTestPayload, {});
+    assert.equal(result.warning, '');
+    assert.equal(dav.files.has(lockPath), false, `第 ${sequence} 次备份完成后释放同步锁`);
+    const versions = paths.slots.map(url => dav.files.get(new URL(url).pathname)).filter(Boolean)
+      .map(file => JSON.parse(file.content).sequence).sort((a, b) => b - a);
+    assert.deepEqual(versions, Array.from({ length: Math.min(sequence, 3) }, (_, index) => sequence - index));
+  }
+  assert.equal(paths.slots.map(url => dav.files.get(new URL(url).pathname)).filter(Boolean).length, 3);
+});
+
+test('正常备份的锁删除失败后，新设备无条件回收并完成下一次覆盖', async t => {
+  const { startWebDavServer } = require('./helpers/webdav-server');
+  const dav = await startWebDavServer(); t.after(() => dav.close());
+  const source = configSource({ url: dav.baseUrl + '/vault.json' });
+  const paths = P.rotationUrls(source), lockPath = new URL(paths.lock).pathname;
+  const originalFetch = global.fetch, lockDeletes = [];
+  let failFirstRelease = true;
+  global.fetch = async (input, options) => {
+    const url = new URL(String(input));
+    if (url.pathname === lockPath && options.method === 'DELETE') {
+      lockDeletes.push({ headers: { ...(options.headers || {}) }, body: dav.files.get(lockPath)?.content || '' });
+      if (failFirstRelease) { failFirstRelease = false; return new Response('', { status: 500 }); }
+    }
+    return originalFetch(input, options);
+  };
+  try {
+    const first = await P.writeRotated(source, verifyConfigLockTestPayload, makeConfigLockTestPayload, {});
+    assert.match(first.warning, /锁未能自动清除/);
+    assert.ok(dav.files.has(lockPath), '模拟远端拒绝正常释放后锁仍留在服务器');
+    const abandoned = JSON.parse(dav.files.get(lockPath).content);
+    assert.equal(abandoned.format, 'pwdmg-lock-v1');
+    assert.equal(abandoned.expiresAt, abandoned.heartbeatAt + 5 * 60 * 1000);
+    assert.ok(lockDeletes[0].headers['If-Match'], '正常释放仍按拥有者 ETag 删除');
+
+    const startCall = dav.calls.length, restoreFast = fastLockMonitorTimers();
+    try {
+      const second = await P.writeRotated(source, verifyConfigLockTestPayload, makeConfigLockTestPayload, {});
+      assert.equal(second.warning, '');
+    } finally { restoreFast(); }
+    const forcedDelete = lockDeletes.find(call => !call.headers['If-Match']);
+    assert.ok(forcedDelete, '恢复删除不附带 If-Match');
+    assert.equal(JSON.parse(forcedDelete.body).token, abandoned.token, '被回收的是遗留的旧锁');
+    const deleteIndex = dav.calls.findIndex((call, index) => index >= startCall && call.method === 'DELETE' && call.path === lockPath);
+    assert.notEqual(deleteIndex, -1);
+    const checksBeforeDelete = dav.calls.slice(startCall, deleteIndex).filter(call => call.method === 'GET' && call.path === lockPath).length;
+    assert.equal(checksBeforeDelete, 6, '新设备先读取一次，再连续观察 5 次');
+    assert.equal(dav.files.has(lockPath), false, '下一次备份也正常释放新锁');
+    const versions = paths.slots.map(url => dav.files.get(new URL(url).pathname)).filter(Boolean)
+      .map(file => JSON.parse(file.content).sequence).sort((a, b) => b - a);
+    assert.deepEqual(versions, [2, 1], '回收陈旧锁后新备份成功覆盖到下一个历史槽');
+  } finally { global.fetch = originalFetch; }
 });
 
 test('S3/R2 配置备份与同步分别使用 pwdmg-config.json 和 pwdmg.json', async () => {

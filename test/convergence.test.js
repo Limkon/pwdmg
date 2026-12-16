@@ -43,6 +43,24 @@ function makeRandom(seed) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function sendWithLockWaitTimeout(device, message, sender) {
+  return new Promise(resolve => {
+    let settled = false, timer;
+    const sendResponse = value => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    timer = setTimeout(() => sendResponse(null), 60_000);
+    try {
+      const source = sender || { id: device.api.runtime.id };
+      for (const listener of device.listeners.message) listener(message, source, sendResponse);
+    } catch (error) {
+      sendResponse({ ok: false, error: String(error && error.message ? error.message : error) });
+    }
+  });
+}
 
 function fingerprint(vault) {
   return vault.entries
@@ -57,6 +75,10 @@ test('三台设备随机操作后完全收敛，且不丢数据', { timeout: 180
 
   const random = makeRandom(Number(process.env.PWDMG_SEED || 20261122));
   const devices = [loadBackground(), loadBackground(), loadBackground()];
+  // A new device may wait up to one heartbeat interval for a contender's lock
+  // to disappear; the generic fake runtime's 4-second response watchdog was
+  // shorter than that policy and could return null before sync finished.
+  for (const device of devices) device.send = (message, sender) => sendWithLockWaitTimeout(device, message, sender);
   for (const device of devices) device.store.set('settings', settingsFor(server));
 
   // 模型：host|user -> { password, savedAt, deletedAt }

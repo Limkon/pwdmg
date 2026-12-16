@@ -10,6 +10,11 @@
   const encoder = new TextEncoder();
   const limit = 10 * 1024 * 1024;
   const telegramJsonLimit = 256 * 1024;
+  const SYNC_LOCK_TTL_MS = 5 * 60 * 1000;
+  const SYNC_LOCK_HEARTBEAT_MS = 10 * 1000;
+  const SYNC_LOCK_STALE_CHECKS = 5;
+  const LEGACY_SYNC_LOCK_TTL_MS = 30 * 60 * 1000;
+  const syncLockObservations = new Map();
   const hex = bytes => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
   const hash = async value => hex(await crypto.subtle.digest('SHA-256', typeof value === 'string' ? encoder.encode(value) : value));
   async function hmac(key, text) {
@@ -20,6 +25,187 @@
     const url = new URL(value);
     if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) throw new Error('请输入不含凭据、查询参数或片段的 HTTPS 地址');
     return url;
+  }
+  function lockTimestamp(value) {
+    if (Number.isSafeInteger(value)) return value;
+    if (typeof value === 'string' && value.trim()) {
+      const parsed = Date.parse(value);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return null;
+  }
+  function lockLease(text) {
+    try {
+      const value = JSON.parse(String(text || ''));
+      return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+    } catch (_) { return null; }
+  }
+  function fixedLockDeadline(lease) {
+    if (!lease) return null;
+    const createdAt = lockTimestamp(lease.createdAt);
+    const expiresAt = lockTimestamp(lease.expiresAt);
+    if (createdAt !== null) return Math.min(createdAt + SYNC_LOCK_TTL_MS, expiresAt === null ? Infinity : expiresAt);
+    return expiresAt;
+  }
+  function lockObservation(lock, identity, now) {
+    const key = String(identity || 'unknown-sync-lock');
+    const lease = lockLease(lock && lock.text);
+    const owner = lease && typeof lease.token === 'string' ? lease.token : null;
+    const heartbeatAt = lease && lockTimestamp(lease.heartbeatAt);
+    let observation = syncLockObservations.get(key);
+    if (!observation || (owner && observation.owner && owner !== observation.owner)) {
+      observation = { owner, firstSeen: now, firstHeartbeatAt: heartbeatAt };
+      syncLockObservations.set(key, observation);
+    } else {
+      if (!observation.owner && owner) observation.owner = owner;
+      if (observation.firstHeartbeatAt === null && heartbeatAt !== null) observation.firstHeartbeatAt = heartbeatAt;
+    }
+    return observation;
+  }
+  function syncLockDeadline(lock, identity, now) {
+    if (!lock || !lock.exists) return null;
+    const currentTime = Number.isFinite(now) ? now : Date.now();
+    const lease = lockLease(lock.text);
+    const createdAt = lease && lockTimestamp(lease.createdAt);
+    const heartbeatAt = lease && lockTimestamp(lease.heartbeatAt);
+    const expiresAt = lease && lockTimestamp(lease.expiresAt);
+    if (expiresAt !== null && expiresAt <= currentTime) return expiresAt;
+    if (createdAt !== null) return Math.min(createdAt + SYNC_LOCK_TTL_MS, expiresAt === null ? Infinity : expiresAt);
+    if (heartbeatAt !== null) {
+      const observation = lockObservation(lock, identity, currentTime);
+      return Math.min(observation.firstHeartbeatAt + SYNC_LOCK_TTL_MS, expiresAt === null ? Infinity : expiresAt);
+    }
+    if (lease && ['pwdmg-lock-v1', 'pwdmg-object-lock-v1'].includes(lease.format) && expiresAt !== null) {
+      // Earlier clients used a 30-minute, non-renewing lease without a heartbeat.
+      return Math.min(expiresAt - LEGACY_SYNC_LOCK_TTL_MS + SYNC_LOCK_TTL_MS, expiresAt);
+    }
+    if (expiresAt !== null) return expiresAt;
+    const observation = lockObservation(lock, identity, currentTime);
+    const modifiedAt = lockTimestamp(lock.lastModified);
+    return modifiedAt === null
+      ? observation.firstSeen + SYNC_LOCK_TTL_MS
+      : Math.min(modifiedAt + SYNC_LOCK_TTL_MS, observation.firstSeen + SYNC_LOCK_TTL_MS);
+  }
+  function syncLockIsStale(lock, identity, now) {
+    const deadline = syncLockDeadline(lock, identity, now);
+    return deadline !== null && deadline <= (Number.isFinite(now) ? now : Date.now());
+  }
+  function syncLockActivity(lock) {
+    const lease = lockLease(lock && lock.text);
+    const heartbeatAt = lease && lockTimestamp(lease.heartbeatAt);
+    if (heartbeatAt !== null) return 'heartbeat:' + heartbeatAt;
+    const modifiedAt = lockTimestamp(lock && lock.lastModified);
+    if (modifiedAt !== null) return 'modified:' + modifiedAt;
+    if (lock && lock.etag) return 'etag:' + lock.etag;
+    return 'body:' + String(lock && lock.text || '');
+  }
+  async function waitForSyncLockRecovery(options) {
+    const opts = options || {};
+    let current = opts.initial || await opts.read();
+    if (!current.exists) { syncLockObservations.delete(String(opts.identity || 'unknown-sync-lock')); return; }
+    let previousActivity = syncLockActivity(current), unchangedChecks = 0;
+    while (current.exists) {
+      if (syncLockIsStale(current, opts.identity)) {
+        await opts.remove();
+        syncLockObservations.delete(String(opts.identity || 'unknown-sync-lock'));
+        return;
+      }
+      const interval = Number.isFinite(opts.intervalMs) && opts.intervalMs >= 0
+        ? opts.intervalMs : SYNC_LOCK_HEARTBEAT_MS;
+      const deadline = syncLockDeadline(current, opts.identity);
+      const waitMs = Number.isFinite(deadline) ? Math.max(0, Math.min(interval, deadline - Date.now())) : interval;
+      await new Promise(resolve => setTimeout(resolve, waitMs));
+      const next = await opts.read();
+      if (!next.exists) { syncLockObservations.delete(String(opts.identity || 'unknown-sync-lock')); return; }
+      if (syncLockIsStale(next, opts.identity)) {
+        await opts.remove();
+        syncLockObservations.delete(String(opts.identity || 'unknown-sync-lock'));
+        return;
+      }
+      const activity = syncLockActivity(next);
+      if (activity === previousActivity) unchangedChecks++;
+      else { previousActivity = activity; unchangedChecks = 0; }
+      if (unchangedChecks >= SYNC_LOCK_STALE_CHECKS) {
+        await opts.remove();
+        syncLockObservations.delete(String(opts.identity || 'unknown-sync-lock'));
+        return;
+      }
+      current = next;
+    }
+  }
+  function createSyncLockBody(format, token, now) {
+    const heartbeatAt = Number.isFinite(now) ? now : Date.now();
+    return JSON.stringify({ format, token, createdAt: heartbeatAt, heartbeatAt, expiresAt: heartbeatAt + SYNC_LOCK_TTL_MS });
+  }
+  function syncHeartbeatBody(text, token, now) {
+    const lease = lockLease(text);
+    if (!lease || lease.token !== token) throw new Error('同步锁已变化，已停止写入');
+    const heartbeatAt = Number.isFinite(now) ? now : Date.now();
+    return JSON.stringify({ ...lease, heartbeatAt });
+  }
+  function createSyncLockHeartbeat(options) {
+    const opts = options || {};
+    const token = opts.token;
+    const strong = opts.isStrong || (value => typeof value === 'string' && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(value));
+    let timer = null, inFlight = null, failure = null;
+    async function refresh() {
+      if (failure) throw failure;
+      if (inFlight) return inFlight;
+      inFlight = (async () => {
+        const current = await opts.read();
+        const lease = current.exists && lockLease(current.text);
+        const now = Date.now();
+        if (!current.exists || !lease || lease.token !== token || !strong(current.etag)) {
+          throw new Error('同步锁已丢失或缺少强 ETag，已停止写入');
+        }
+        const previousHeartbeat = lockTimestamp(lease.heartbeatAt);
+        const fixedDeadline = fixedLockDeadline(lease);
+        if ((fixedDeadline !== null && now >= fixedDeadline) ||
+            (previousHeartbeat !== null && now - previousHeartbeat >= SYNC_LOCK_STALE_CHECKS * SYNC_LOCK_HEARTBEAT_MS)) {
+          throw new Error('同步锁已到期或连续 5 次未更新心跳，已停止写入');
+        }
+        const nextText = syncHeartbeatBody(current.text, token, now);
+        await opts.write(nextText, current.etag);
+        const updated = await opts.read();
+        const updatedLease = updated.exists && lockLease(updated.text);
+        if (!updated.exists || updated.text !== nextText || !updatedLease || updatedLease.token !== token || !strong(updated.etag)) {
+          throw new Error('同步锁续期后回读不一致，已停止写入');
+        }
+        return updated;
+      })();
+      try { return await inFlight; }
+      catch (error) { failure = error; throw error; }
+      finally { inFlight = null; }
+    }
+    return {
+      start() {
+        if (timer !== null) return;
+        timer = setInterval(() => refresh().catch(() => {}), SYNC_LOCK_HEARTBEAT_MS);
+      },
+      async assertOwned() {
+        if (inFlight) {
+          try { await inFlight; } catch (error) { throw failure || error; }
+        }
+        if (failure) throw failure;
+        const current = await opts.read();
+        const lease = current.exists && lockLease(current.text);
+        const now = Date.now();
+        const previousHeartbeat = lease && lockTimestamp(lease.heartbeatAt);
+        const fixedDeadline = fixedLockDeadline(lease);
+        if (!current.exists || !lease || lease.token !== token || !strong(current.etag) ||
+            (fixedDeadline !== null && now >= fixedDeadline) ||
+            (previousHeartbeat !== null && now - previousHeartbeat >= SYNC_LOCK_STALE_CHECKS * SYNC_LOCK_HEARTBEAT_MS)) {
+          const error = new Error('同步锁已变化、到期或连续 5 次未更新心跳，已停止写入');
+          failure = error;
+          throw error;
+        }
+        return current;
+      },
+      async stop() {
+        if (timer !== null) { clearInterval(timer); timer = null; }
+        if (inFlight) { try { await inFlight; } catch (_) { /* failure is reported before writes */ } }
+      },
+    };
   }
   function webdavTransport(value) {
     if (!webdav || typeof webdav.validateTransportUrl !== 'function') throw new Error('无法执行 WebDAV HTTPS 校验，请重新加载扩展');
@@ -68,7 +254,7 @@
       if (timer && typeof timer.unref === 'function') timer.unref();
       signal = controller.signal;
     }
-    return fetch(url, { ...options, redirect: 'error', signal });
+    return fetch(url, { ...options, cache: 'no-store', redirect: 'error', signal });
   }
   const DAV_TIMEOUT_MS = 60000;
   function davTimeout(error, stage) {
@@ -186,12 +372,14 @@
     if (method === 'PUT' && options && typeof options.beforeWrite === 'function') await options.beforeWrite();
     const response = await fetchSafe(url.href, { method, headers, body: body == null ? undefined : body });
     if (options && (options.sync || options.backupObject) && method === 'GET' && response.status === 404) return { exists: false, text: '', etag: null };
+    if (options && options.syncLock && method === 'DELETE' && response.status === 404) return {};
     if (response.status === 412 || (options && (options.sync || options.backupObject) && response.status === 409)) {
       const err = new Error('对象已被其他设备修改（HTTP ' + response.status + '）'); err.code = 'conflict'; throw err;
     }
     if (!response.ok && !(method === 'HEAD' && response.status === 404)) throw new Error('S3 请求失败（HTTP ' + response.status + '）');
     const etag = response.headers.get('etag');
-    if (options && (options.sync || options.backupObject)) return method === 'GET' ? { exists: true, text: await readLimited(response), etag, etagWeak: /^W\//i.test(etag || '') } : { etag };
+    const lastModified = response.headers.get('last-modified');
+    if (options && (options.sync || options.backupObject)) return method === 'GET' ? { exists: true, text: await readLimited(response), etag, etagWeak: /^W\//i.test(etag || ''), lastModified } : { etag };
     return method === 'GET' ? { text: await readLimited(response) } : {};
   }
   // Object history uses new fixed keys, never overwriting the old single
@@ -302,7 +490,7 @@
     return result;
   }
   // Fixed names make history discoverable without directory listing or MOVE.
-  // The old single-file backup is never modified by this protocol.
+  // Main-sync callers may also refresh the single-file legacy copy separately.
   function rotationUrls(source) {
     const base = source.mainSync
       ? webdavTransport(source.url).href
@@ -328,7 +516,7 @@
     if (res.status === 404) return { exists: false };
     if (res.status === 401 || res.status === 403) throw new Error('WebDAV 认证失败（HTTP ' + res.status + '），请检查账号和权限');
     if (!res.ok) throw new Error(davHttp(operation, res.status) + '，未更改远端文件');
-    try { return { exists: true, text: await readLimited(res, maxBytes), etag: res.headers.get('etag') }; }
+    try { return { exists: true, text: await readLimited(res, maxBytes), etag: res.headers.get('etag'), lastModified: res.headers.get('last-modified') }; }
     catch (error) { return davTimeout(error, operation); }
   }
   async function scanRotation(source, verify) {
@@ -399,9 +587,26 @@
   }
   async function writeRotatedUnconditionally(source, verify, makeText, options) {
     const opts = options || {}, auth = davAuth(source), paths = rotationUrls(source);
-    // Do not bypass a lock held by a compatible writer. This check cannot
-    // prevent a new lock or another unsafe writer racing after the read.
-    if ((await davGet(paths.lock, auth)).exists) throw new Error('检测到同步或备份锁，不能直接覆盖；请等待当前操作结束');
+    const requireNoLiveLock = async () => {
+      let current = await davGet(paths.lock, auth);
+      if (current.exists) {
+        await waitForSyncLockRecovery({
+          initial: current,
+          identity: paths.lock,
+          intervalMs: opts.lockMonitorIntervalMs,
+          read: () => davGet(paths.lock, auth),
+          remove: async () => {
+            const removed = await davFetch(paths.lock, { method: 'DELETE', headers: { Authorization: auth } });
+            if (!removed.ok && removed.status !== 404) throw new Error('过期锁无法自动清除：' + davHttp('删除锁', removed.status));
+          },
+        });
+        current = await davGet(paths.lock, auth);
+      }
+      if (current.exists) throw new Error('检测到同步或备份锁，不能直接覆盖；请等待当前操作结束');
+    };
+    // Do not bypass a live lock. Expired/unchanged locks are removed
+    // unconditionally after the shared lease policy says they are stale.
+    await requireNoLiveLock();
     const { rows } = await scanRotation(source, verify);
     const valid = orderedVersions(rows);
     if (!valid.length && rows.some(row => row.exists)) throw new Error('所有历史文件均无法验证，已停止覆盖并保留所有文件');
@@ -425,7 +630,7 @@
     if (typeof body !== 'string' || encoder.encode(body).length > (source.mainSync ? 32 * 1024 * 1024 : limit)) throw new Error('备份文件无效或超过大小限制');
     const prepared = await (opts.verifyNew || verify)(body);
     if (!prepared || prepared.sequence !== sequence) throw new Error('新版本写入前校验失败，未更改历史文件');
-    if ((await davGet(paths.lock, auth)).exists) throw new Error('检测到同步或备份锁，不能直接覆盖；请等待当前操作结束');
+    await requireNoLiveLock();
     await beforeRemoteWrite(opts);
     const response = await davFetch(candidate.url, { method: 'PUT', headers: { Authorization: auth, 'Content-Type': 'application/json' }, body }, '直接覆盖历史槽');
     if (!response.ok) throw new Error(davHttp('直接覆盖历史槽', response.status) + '；写入结果未确认');
@@ -443,9 +648,10 @@
     const strong = value => typeof value === 'string' && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(value);
     const getLock = suffix => s3(source, 'GET', null, { sync: true, syncLock: suffix });
     const putLock = (suffix, body) => s3(source, 'PUT', body, { sync: true, syncLock: suffix, createOnly: true });
-    const deleteLock = (suffix, etag) => s3(source, 'DELETE', null, { sync: true, syncLock: suffix, etag });
-    const body = JSON.stringify({ format: 'pwdmg-object-lock-v1', token, expiresAt: Date.now() + 30 * 60 * 1000 });
-    let probeCreated = false, mayOwn = false, warning = '', failure;
+    const deleteLock = (suffix, etag) => s3(source, 'DELETE', null, { sync: true, syncLock: suffix, ...(etag ? { etag } : {}) });
+    let body = createSyncLockBody('pwdmg-object-lock-v1', token);
+    const lockIdentity = JSON.stringify(['object-sync', source.type, endpoint(source).href, source.bucket, source.prefix || '']);
+    let probeCreated = false, mayOwn = false, warning = '', failure, lockHeartbeat = null;
     // Probe conditional creation and deletion on an isolated, unique object;
     // never test a server's behaviour by overwriting the shared lock.
     try {
@@ -482,22 +688,34 @@
     }
     try {
       for (let attempt = 0; attempt < 3; attempt++) {
+        body = createSyncLockBody('pwdmg-object-lock-v1', token);
         try { mayOwn = true; await putLock(lock, body); break; }
         catch (error) {
           if (error.code !== 'conflict') throw error;
           mayOwn = false;
           const current = await getLock(lock);
           if (!current.exists) continue;
-          let lease; try { lease = JSON.parse(current.text); } catch (_) { /* unknown lock */ }
-          if (strong(current.etag) && lease && lease.format === 'pwdmg-object-lock-v1' && typeof lease.token === 'string' && Number.isSafeInteger(lease.expiresAt) && lease.expiresAt <= Date.now()) {
-            try { await deleteLock(lock, current.etag); } catch (err) { if (err.code !== 'conflict') throw err; }
-            continue;
-          }
-          throw new Error('对象同步锁已存在，请等待其他设备完成；未知锁不会自动删除');
+          // New devices observe the same lock for five heartbeat intervals.
+          // Expired or unchanged locks are deleted without format/ETag checks.
+          await waitForSyncLockRecovery({
+            initial: current,
+            identity: lockIdentity,
+            intervalMs: opts.lockMonitorIntervalMs,
+            read: () => getLock(lock),
+            remove: () => deleteLock(lock),
+          });
+          continue;
         }
       }
       const held = await getLock(lock);
       if (!mayOwn || !held.exists || held.text !== body || !strong(held.etag)) throw new Error('无法验证对象同步锁，已停止写入');
+      lockHeartbeat = createSyncLockHeartbeat({
+        token,
+        isStrong: strong,
+        read: () => getLock(lock),
+        write: (text, etag) => s3(source, 'PUT', text, { sync: true, syncLock: lock, etag }),
+      });
+      lockHeartbeat.start();
       const scan = await readSyncRows(source);
       const rows = scan.rows;
       for (const row of rows) {
@@ -524,18 +742,30 @@
       const text = await makeText(sequence, { rows, valid, candidate });
       const verified = await (opts.verifyNew || verify)(text);
       if (!verified || verified.sequence !== sequence) throw new Error('新同步版本校验失败，未更改历史文件');
-      const lockNow = await getLock(lock);
-      if (!lockNow.exists || lockNow.text !== body || lockNow.etag !== held.etag || Date.now() >= JSON.parse(body).expiresAt) throw new Error('对象同步锁已变化或过期，已停止写入');
-      await s3(source, 'PUT', text, { sync: true, historySlot: candidate.slot, etag: candidate.exists ? candidate.etag : null, createOnly: !candidate.exists, beforeWrite: opts.beforeWrite });
+      await lockHeartbeat.assertOwned();
+      await s3(source, 'PUT', text, {
+        sync: true,
+        historySlot: candidate.slot,
+        etag: candidate.exists ? candidate.etag : null,
+        createOnly: !candidate.exists,
+        beforeWrite: async () => {
+          await beforeRemoteWrite(opts);
+          await lockHeartbeat.assertOwned();
+        },
+      });
       const readback = await s3(source, 'GET', null, { sync: true, historySlot: candidate.slot });
       if (!readback.exists || readback.text !== text) throw new Error('对象同步写入后回读不一致，结果未确认');
       const checked = await (opts.verifyNew || verify)(readback.text);
       if (!checked || checked.sequence !== sequence) throw new Error('对象同步写入后校验失败');
     } catch (error) { failure = error; }
     finally {
+      if (lockHeartbeat) await lockHeartbeat.stop();
       if (mayOwn) {
-        try { const item = await getLock(lock); if (item.exists && item.text === body && strong(item.etag)) await deleteLock(lock, item.etag); else if (item.exists && item.text === body) throw new Error('锁缺少强 ETag'); }
-        catch (error) { warning = '对象同步锁未能自动清除，将在过期后尝试恢复；' + (error.message || '未知错误'); }
+        try {
+          const item = await getLock(lock), lease = item.exists && lockLease(item.text);
+          if (item.exists && lease && lease.token === token && strong(item.etag)) await deleteLock(lock, item.etag);
+          else if (item.exists && lease && lease.token === token) throw new Error('锁缺少强 ETag');
+        } catch (error) { warning = '对象同步锁未能自动清除；后续同步会在首次心跳后 5 分钟到期或连续 5 次观察未见心跳变化时无条件回收；' + (error.message || '未知错误'); }
       }
     }
     if (failure) { if (warning) failure.message += '；' + warning; throw failure; }
@@ -545,7 +775,22 @@
     const opts = options || {};
     if (!Object.prototype.hasOwnProperty.call(opts, 'expectedText')) throw new Error('缺少同步版本比较条件');
     const lock = () => s3(source, 'GET', null, { sync: true, syncLock: '.lock' });
-    if ((await lock()).exists) throw new Error('检测到对象同步锁，不能直接覆盖，请等待当前操作结束');
+    const lockIdentity = JSON.stringify(['object-sync', source.type, endpoint(source).href, source.bucket, source.prefix || '']);
+    const requireNoLiveLock = async message => {
+      let current = await lock();
+      if (current.exists) {
+        await waitForSyncLockRecovery({
+          initial: current,
+          identity: lockIdentity,
+          intervalMs: opts.lockMonitorIntervalMs,
+          read: lock,
+          remove: () => s3(source, 'DELETE', null, { sync: true, syncLock: '.lock' }),
+        });
+        current = await lock();
+      }
+      if (current.exists) throw new Error(message);
+    };
+    await requireNoLiveLock('检测到对象同步锁，不能直接覆盖，请等待当前操作结束');
     const scan = await readSyncRows(source), rows = scan.rows;
     for (const row of rows) {
       if (!row.exists) continue;
@@ -570,7 +815,7 @@
     if (rows.some((row, i) => row.exists !== fresh.rows[i].exists || (row.exists && row.text !== fresh.rows[i].text)) || scan.legacy.exists !== fresh.legacy.exists || (scan.legacy.exists && scan.legacy.text !== fresh.legacy.text)) {
       const error = new Error('对象同步历史已变化，请重新读取并合并'); error.code = 'conflict'; throw error;
     }
-    if ((await lock()).exists) throw new Error('检测到对象同步锁，不能直接覆盖');
+    await requireNoLiveLock('检测到对象同步锁，不能直接覆盖');
     await s3(source, 'PUT', text, { sync: true, historySlot: candidate.slot, conditional: false, beforeWrite: opts.beforeWrite });
     const result = await s3(source, 'GET', null, { sync: true, historySlot: candidate.slot });
     if (!result.exists || result.text !== text) throw new Error('对象同步直接覆盖后回读不一致，结果未确认');
@@ -596,7 +841,8 @@
     const opts = options || {};
     validate(source);
     const auth = davAuth(source), paths = rotationUrls(source), token = crypto.randomUUID();
-    const common = { Authorization: auth }, lockBody = JSON.stringify({ format: 'pwdmg-lock-v1', token, expiresAt: Date.now() + 30 * 60 * 1000 });
+    const common = { Authorization: auth };
+    let lockBody = createSyncLockBody('pwdmg-lock-v1', token);
     // Probe on an isolated name *before* touching the shared lock. Some servers ignore
     // If-None-Match; probing the lock itself could clobber another device's lock.
     const probe = new URL(paths.lock); probe.pathname += '.probe-' + token;
@@ -638,10 +884,12 @@
     } finally {
       if (probeOwned) { try { await davFetch(probeUrl, { method: 'DELETE', headers: common }); } catch (_) { /* best effort */ } }
     }
-    let lockEtag = null, mayOwnLock = false, completed = false, releaseWarning = '', failure = null;
+    lockBody = createSyncLockBody('pwdmg-lock-v1', token);
+    let mayOwnLock = false, completed = false, releaseWarning = '', failure = null, lockHeartbeat = null;
     try {
       let putLock;
       for (let attempt = 0; attempt < 4; attempt++) {
+        lockBody = createSyncLockBody('pwdmg-lock-v1', token);
         // A lost PUT response may still mean the server created our lock.
         mayOwnLock = true;
         putLock = await davFetch(paths.lock, { method: 'PUT', headers: { ...common, 'If-None-Match': '*', 'Content-Type': 'application/json' }, body: lockBody });
@@ -650,30 +898,41 @@
         if (attempt === 3) break;
         const existing = await davGet(paths.lock, auth);
         if (!existing.exists) continue; // owner released it after the 412
-        let lease;
-        try { lease = JSON.parse(existing.text); } catch (_) { /* old or unknown lock */ }
-        const strong = existing.etag && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(existing.etag);
-        // Only recognised, expired leases may be removed, and only with the
-        // ETag observed above. Never steal an active or legacy lock.
-        if (strong && lease && lease.format === 'pwdmg-lock-v1' && typeof lease.token === 'string' &&
-            Number.isSafeInteger(lease.expiresAt) && lease.expiresAt <= Date.now()) {
-          const removed = await davFetch(paths.lock, { method: 'DELETE', headers: { ...common, 'If-Match': existing.etag } });
-          if (removed.status === 412 || removed.status === 404) continue;
-          if (!removed.ok) throw new Error('过期锁无法自动清除：' + davHttp('条件删除锁', removed.status));
-          continue;
-        }
-        // A healthy concurrent writer normally releases the lock shortly.
-        // Brief, bounded backoff avoids reporting a transient lock as failure.
-        await new Promise(resolve => setTimeout(resolve, 200 * Math.pow(2, attempt)));
+        await waitForSyncLockRecovery({
+          initial: existing,
+          identity: paths.lock,
+          intervalMs: opts.lockMonitorIntervalMs,
+          read: () => davGet(paths.lock, auth),
+          remove: async () => {
+            const removed = await davFetch(paths.lock, { method: 'DELETE', headers: common });
+            if (removed.status !== 404 && !removed.ok) throw new Error('过期锁无法自动清除：' + davHttp('删除锁', removed.status));
+          },
+        });
+        continue;
       }
-      if (putLock.status === 412) throw new Error(source.mainSync ? '同步锁已存在：可能正在同步或是无法自动判断的旧锁。请稍后重试；确认所有设备已停止同步后才能处理 -sync-history.lock 文件，不要删除历史文件' : '备份锁已存在：可能正在备份或是无法自动判断的旧锁。请稍后重试；确认所有设备已停止备份后才能处理 -history.lock 文件，不要删除历史文件');
+      if (putLock.status === 412) throw new Error('同步或备份锁在等待期内仍被占用，请稍后重试');
       if (!putLock.ok) throw new Error('无法安全创建 WebDAV 锁：' + davHttp('创建安全锁', putLock.status));
       // A server which ignores If-None-Match is unsafe for multiple writers.
       const probe = await davFetch(paths.lock, { method: 'PUT', headers: { ...common, 'If-None-Match': '*', 'Content-Type': 'application/json' }, body: lockBody });
       if (probe.status !== 412) throw new Error('服务器未可靠执行条件创建（安全锁探测返回 HTTP ' + probe.status + '，预期 412），已停止备份以避免并发覆盖');
       const lock = await davGet(paths.lock, auth);
       if (!lock.exists || lock.text !== lockBody || !lock.etag || /^W\//i.test(lock.etag)) throw new Error('无法验证备份锁及强 ETag，已停止备份');
-      lockEtag = lock.etag;
+      const strongEtag = value => typeof value === 'string' && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(value);
+      lockHeartbeat = createSyncLockHeartbeat({
+        token,
+        isStrong: strongEtag,
+        read: () => davGet(paths.lock, auth),
+        write: async (text, etag) => {
+          const response = await davFetch(paths.lock, {
+            method: 'PUT',
+            headers: { ...common, 'If-Match': etag, 'Content-Type': 'application/json' },
+            body: text,
+          });
+          if (response.status === 412) { const error = new Error('同步或备份锁已被其他设备更改'); error.code = 'conflict'; throw error; }
+          if (!response.ok) throw new Error('同步或备份锁心跳续期失败：' + davHttp('续期锁', response.status));
+        },
+      });
+      lockHeartbeat.start();
       const { rows } = await scanRotation(source, verify);
       const valid = orderedVersions(rows);
       if (source.mainSync) {
@@ -730,13 +989,12 @@
       if (typeof body !== 'string' || encoder.encode(body).length > (source.mainSync ? 32 * 1024 * 1024 : limit)) throw new Error('备份文件无效或超过 10 MB');
       const prepared = await (opts.verifyNew || verify)(body);
       if (!prepared || prepared.sequence !== sequence) throw new Error('新版本写入前校验失败，未更改历史文件');
-      if (Date.now() >= JSON.parse(lockBody).expiresAt) throw new Error('操作超过锁有效期，已停止写入，请重试');
-      const stillLocked = await davGet(paths.lock, auth);
-      if (!stillLocked.exists || stillLocked.text !== lockBody || stillLocked.etag !== lockEtag || Date.now() >= JSON.parse(lockBody).expiresAt) throw new Error('备份锁已变化或过期，已停止写入');
+      await lockHeartbeat.assertOwned();
       const headers = { ...common, 'Content-Type': 'application/json' };
       if (candidate.exists) headers['If-Match'] = candidate.etag;
       else headers['If-None-Match'] = '*';
       await beforeRemoteWrite(opts);
+      await lockHeartbeat.assertOwned();
       const put = await davFetch(candidate.url, { method: 'PUT', headers, body });
       if (!put.ok) throw new Error(davHttp('写入历史槽', put.status) + '，其他版本未更改');
       const readback = await davGet(candidate.url, auth, source.mainSync ? 32 * 1024 * 1024 : undefined, '写入后回读历史槽');
@@ -745,14 +1003,17 @@
       if (!checked || checked.sequence !== sequence) throw new Error('新备份验证失败，其他版本已保留');
       completed = true;
     } catch (error) { failure = error; } finally {
+      if (lockHeartbeat) await lockHeartbeat.stop();
       if (mayOwnLock) {
         try {
           const current = await davGet(paths.lock, auth);
-          if (current.exists && current.text === lockBody && current.etag && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(current.etag)) {
+          const lease = current.exists && lockLease(current.text);
+          const stillOurs = lease && lease.token === token;
+          if (current.exists && stillOurs && current.etag && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(current.etag)) {
             const del = await davFetch(paths.lock, { method: 'DELETE', headers: { ...common, 'If-Match': current.etag } });
             if (!del.ok && del.status !== 404) throw new Error('无法移除锁 (HTTP ' + del.status + ')');
-          } else if (current.exists && current.text === lockBody) throw new Error('锁缺少强 ETag');
-        } catch (err) { releaseWarning = '锁未能自动清除（' + ((err && err.message) || '未知错误') + '）；请稍后重试，旧格式锁需确认所有设备停止后手动处理'; }
+          } else if (current.exists && stillOurs) throw new Error('锁缺少强 ETag');
+        } catch (err) { releaseWarning = '锁未能自动清除（' + ((err && err.message) || '未知错误') + '）；后续操作会在首次心跳后 5 分钟到期或连续 5 次心跳无变化时无条件回收'; }
       }
     }
     if (failure) {
