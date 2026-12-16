@@ -1544,7 +1544,7 @@ test('设置页搜索：按用户名/站点过滤且重复搜索结果稳定', {
   } finally { dom.window.close(); }
 });
 
-test('设置页：大量密码库限制长列表高度；搜索可找到首屏和显示上限之外的账号', { skip }, async () => {
+test('设置页：长密码库完整显示在内部滚动区域；搜索可找到末尾账号', { skip }, async () => {
   const vault = {
     ...VAULT,
     entries: Array.from({ length: 1073 }, (_, index) => ({
@@ -1564,16 +1564,17 @@ test('设置页：大量密码库限制长列表高度；搜索可找到首屏�
   const w = dom.window, d = w.document;
   try {
     await until(() => d.getElementById('vault-count').textContent === '1073' &&
-      d.querySelectorAll('#vault-list li').length === 1000, '加载长密码库');
-    assert.match(d.getElementById('vault-list-limit').textContent, /仅显示前 1000 个/);
+      d.querySelectorAll('#vault-list li').length === 1073, '完整加载长密码库');
+    assert.equal(d.getElementById('vault-list-limit'), null, '不截断长列表，也不显示上限提示');
     assert.match(d.querySelector('#vault-list li').textContent, /user-0000/);
+    assert.match(d.querySelector('#vault-list li:last-child').textContent, /user-1072/);
     assert.match(read('src/options/options.css'), /\.vault\s*\{[^}]*max-height:\s*min\(65vh,\s*600px\);[^}]*overflow-y:\s*auto;/s,
       '长列表应在自身滚动区域内查看，不应撑长整个设置页');
 
     const search = d.getElementById('search');
     search.value = 'user-1072';
     search.dispatchEvent(new w.Event('input'));
-    await until(() => d.querySelectorAll('#vault-list li').length === 1, '通过搜索找到超过默认显示上限的账号');
+    await until(() => d.querySelectorAll('#vault-list li').length === 1, '通过搜索找到原列表末尾的账号');
     assert.match(d.getElementById('vault-list').textContent, /user-1072/);
     assert.equal(d.getElementById('vault-count').textContent, '1073', '搜索不改变密码库总数');
 

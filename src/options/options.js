@@ -646,7 +646,6 @@
 
   /* ------------------------------ 密码库列表 ------------------------------ */
 
-  const MAX_VISIBLE_ENTRIES = 1000;
   // Search runs on every keystroke over the whole vault; cache each entry's
   // lowercase haystack. Entries are replaced wholesale on refresh, so the
   // WeakMap entries for stale objects are collected automatically.
@@ -667,10 +666,6 @@
     list.scrollTop = 0;
     const query = state.filter.trim().slice(0, 200).toLowerCase();
     const entries = state.vault.entries.filter(entry => matchesFilter(entry, query));
-    const visible = entries.slice(0, MAX_VISIBLE_ENTRIES);
-    const limit = el('vault-list-limit');
-    limit.hidden = entries.length <= visible.length;
-    limit.textContent = limit.hidden ? '' : '当前匹配 ' + entries.length + ' 个账号；为保持页面响应，仅显示前 ' + visible.length + ' 个，请缩小搜索范围。';
     const total = state.vault.entries.length;
     const locked = !!(state.encryption && state.encryption.locked);
     el('vault-count').textContent = locked ? '–' : String(total);
@@ -685,7 +680,7 @@
     // only when unlocked.
     if (locked) el('vault-meta').textContent = '密码库已锁定';
 
-    for (const entry of visible) list.appendChild(renderRow(entry));
+    for (const entry of entries) list.appendChild(renderRow(entry));
   }
 
   function renderRow(entry) {
