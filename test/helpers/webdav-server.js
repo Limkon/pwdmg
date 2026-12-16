@@ -73,6 +73,7 @@ async function startWebDavServer(options) {
       res.writeHead(200, {
         'Content-Type': 'application/json',
         ...(omitEtag ? {} : { ETag: etagOf(file) }),
+        'Last-Modified': new Date(file.modifiedAt || Date.now()).toUTCString(),
         'Content-Length': Buffer.byteLength(file.content),
       });
       res.end(file.content);
@@ -109,7 +110,7 @@ async function startWebDavServer(options) {
           return;
         }
         version += 1;
-        files.set(pathname, { content: body, version });
+        files.set(pathname, { content: body, version, modifiedAt: Date.now() });
         res.writeHead(current ? 204 : 201, { ETag: etagOf(files.get(pathname)) });
         res.end();
       };
@@ -209,9 +210,10 @@ async function startWebDavServer(options) {
       return { ...file, content: payload.vault };
     },
     /** 测试里直接放一个文件，模拟“远端已有数据” */
-    seed(filePath, content) {
+    seed(filePath, content, options) {
       version += 1;
-      files.set(filePath, { content, version });
+      const modifiedAt = options && Number.isFinite(options.modifiedAt) ? options.modifiedAt : Date.now();
+      files.set(filePath, { content, version, modifiedAt });
     },
     close() {
       return new Promise((resolve) => server.close(resolve));

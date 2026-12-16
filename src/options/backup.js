@@ -122,7 +122,10 @@
         const button = document.createElement('button'); button.type = 'button'; button.className = 'btn ghost'; button.textContent = '设为同步源';
         button.onclick = () => run(async () => {
           requireUnlocked();
-          if (!confirm('将此存储源设为同步源？主同步源的凭据会保存在本机扩展设置中（不受主密码保护）。如果已启用同步组，其他成员仍会参与同步。同步会合并远端和本地数据。WebDAV、S3/R2 会改用新的多槽同步历史；旧同步文件或对象会保留但不再更新。请先确认所有旧版设备已升级或停止同步。')) return;
+          const protocolNote = source.type === 'webdav'
+            ? 'WebDAV 自动使用多槽同步历史；会尽力按大小优先、同大小按密码库更新时间较新的版本刷新已有 vault.json。'
+            : 'S3/R2 启用多槽同步历史前，请确认不再有旧版客户端写入旧对象。';
+          if (!confirm('将此存储源设为同步源？主同步源的凭据会保存在本机扩展设置中（不受主密码保护）。如果已启用同步组，其他成员仍会参与同步。同步会合并远端和本地数据。' + protocolNote + '继续？')) return;
           P.validate(source);
           if (source.type === 'webdav') {
             const normalize = window.PwdmgWebdav.normalizeUrl;
@@ -136,7 +139,7 @@
               }
             }
           }
-          const result = await sendMessage({ type: 'sync:activateSource', source, key: configKey, revision: configRevision, rotationConsent: true });
+          const result = await sendMessage({ type: 'sync:activateSource', source, key: configKey, revision: configRevision, rotationConsent: ['s3', 'r2'].includes(source.type) });
           if (!result || !result.ok) throw new Error((result && result.error) || '设置同步源失败');
           if (result.sources) { sources = result.sources; configRevision = result.revision || null; render(); }
           window.dispatchEvent(new Event('pwdmg-sync-settings-changed'));
@@ -149,11 +152,13 @@
           requireUnlocked();
           const enabled = !source.syncMember;
           const message = enabled
-            ? '加入同步组后会自动读取、合并并写入此来源。请确认所有使用旧版扩展的设备已升级或停止同步。无条件写入时可能发生并发丢失或中断损坏。继续？'
+            ? ['s3', 'r2'].includes(source.type) && !source.syncConsent
+              ? '加入同步组后会自动读取、合并并写入此来源。请确认旧版对象客户端已停止写入旧对象。继续？'
+              : '加入同步组后会自动读取、合并并写入此来源。继续？'
             : '将此来源移出同步组？不会删除远端文件或备份。';
           if (!confirm(message)) return;
           const epoch = openEpoch;
-          const result = await sendMessage({ type: 'sync:setMember', id: source.id, enabled, consent: enabled, key: configKey, revision: configRevision });
+          const result = await sendMessage({ type: 'sync:setMember', id: source.id, enabled, consent: enabled && ['s3', 'r2'].includes(source.type), key: configKey, revision: configRevision });
           if (epoch !== openEpoch) return;
           if (!result || !result.ok) { await reloadSources(); throw new Error((result && result.error) || '无法更新同步组'); }
           sources = result.sources; configRevision = result.revision; render();
@@ -165,7 +170,7 @@
           const historyButton = document.createElement('button'); historyButton.type = 'button'; historyButton.className = 'btn ghost'; historyButton.textContent = '启用同步历史';
           historyButton.onclick = () => run(async () => {
             requireUnlocked();
-            if (!confirm('启用对象同步历史后，旧单对象不再更新。请确认所有旧版设备已升级或停止同步；无条件写入时可能丢失并发更新。继续？')) return;
+            if (!confirm('启用对象同步历史后将写入独立多槽文件。请确认旧版对象客户端已停止写入旧对象；服务器条件操作不可用时可能丢失并发更新。继续？')) return;
             const epoch = openEpoch;
             const result = await sendMessage({ type: 'sync:setMember', id: source.id, enabled: true, consent: true, key: configKey, revision: configRevision });
             if (epoch !== openEpoch) return;
@@ -377,10 +382,10 @@
     requireUnlocked();
     const epoch = openEpoch, editVersion = editorEpoch, startingRevision = editingRevision;
     const previous = editingSource || {};
-    const source = { syncMember: !!previous.syncMember, syncConsent: !!previous.syncConsent, id: previous.id || crypto.randomUUID(), type: $('backup-type').value, enabled: editingSource ? previous.enabled : true, sharedSync: $('backup-type').value !== 'telegram' && $('backup-shared').checked };
+    const source = { syncMember: !!previous.syncMember, id: previous.id || crypto.randomUUID(), type: $('backup-type').value, enabled: editingSource ? previous.enabled : true, sharedSync: $('backup-type').value !== 'telegram' && $('backup-shared').checked };
+    if (['s3', 'r2'].includes(previous.type)) source.syncConsent = !!previous.syncConsent;
     for (const [field, key] of Object.entries(fields)) source[key] = $('backup-' + field).value.trim();
     if (previous.syncReadKey) source.syncReadKey = previous.syncReadKey;
-    if (source.type === 'webdav' && previous.url && source.url !== previous.url) source.syncConsent = false;
     if (source.type === 'r2' && !source.region) source.region = 'auto';
     const fileId = $('backup-file-id').value.trim();
     const oldFileId = previous.remoteRef && previous.remoteRef.fileId || '';

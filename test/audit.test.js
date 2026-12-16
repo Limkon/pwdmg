@@ -28,6 +28,8 @@ test('远端不存在或返回无效数据时，远端覆盖本地不能清空�
   const fake = loadBackground();
   await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'alice', password: 'local-secret' } });
   fake.store.set('settings', { webdavUrl: server.baseUrl + '/pwdmg/vault.json', authType: 'none' });
+  const initialSync = await fake.send({ type: 'vault:sync' }); assert.equal(initialSync.ok, true, initialSync.error);
+  server.files.clear();
   const missing = await fake.send({ type: 'vault:pull' });
   assert.equal(missing.ok, false);
   assert.equal((await fake.send({ type: 'vault:list' })).vault.entries[0].password, 'local-secret');
@@ -189,7 +191,9 @@ test('远端缺少 ETag 时降级同步并保留旧文件', async t => {
   fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', webdavRotationConsent: server.baseUrl + '/vault.json', authType: 'none' });
   const result = await fake.send({ type: 'vault:sync' });
   assert.equal(result.ok, true, result.error);
-  assert.match((await fake.send({ type: 'vault:list' })).notice, /直接覆盖/);
+  const notice = (await fake.send({ type: 'vault:list' })).notice;
+  assert.match(notice, /服务器条件操作不可用.*直接覆盖最新版本/, '旧文件提示不能遮住多槽降级的并发风险');
+  assert.match(notice, /旧 WebDAV 文件未更新.*没有返回 ETag/);
   assert.ok(server.calls.some(c => /-sync-history-\d+\.json$/.test(c.path) && c.method === 'PUT' && !c.ifMatch && !c.ifNoneMatch));
   assert.equal(server.files.get('/vault.json').content, JSON.stringify({ entries: [] }));
 });
@@ -618,7 +622,7 @@ test('删除等待快照期间账号改到其他站点时，原站点不能继�
   assert.equal((await fake.send({ type: 'vault:list' })).vault.entries[0].host, 'two.example');
 });
 
-test('行为设置通过后台队列合并，不能修改同步凭据或确认旧同步源', async () => {
+test('行为设置通过后台队列合并，不能修改同步凭据，旧多槽标记不再参与判断', async () => {
   const fake = loadBackground();
   const url = 'https://dav.example/vault.json';
   fake.store.set('settings', { webdavUrl: url, webdavRotationConsent: url, username: 'original' });
@@ -630,10 +634,10 @@ test('行为设置通过后台队列合并，不能修改同步凭据或确认�
   assert.equal(fake.store.get('settings').username, 'original');
   assert.equal(fake.store.get('settings').autoPrompt, false);
   assert.equal(fake.store.get('settings').autoFillSingle, false);
-  assert.equal(fake.store.get('settings').webdavRotationConsent, url);
+  assert.equal(Object.prototype.hasOwnProperty.call(fake.store.get('settings'), 'webdavRotationConsent'), false);
   const stale = await fake.send({ type: 'settings:saveBehavior', patch: { webdavRotationConsent: 'https://other.example/vault.json' } });
-  assert.equal(stale.ok, false); assert.match(stale.error, /同步源已变更/);
-  assert.equal(fake.store.get('settings').webdavRotationConsent, url);
+  assert.equal(stale.ok, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(fake.store.get('settings'), 'webdavRotationConsent'), false);
 });
 
 test('共享模式无法清除本机记住密钥时拒绝假报开启', async () => {
@@ -850,14 +854,14 @@ test('开启共享模式与本机记住密钥并发时不会留下本机密钥',
   } finally { release(); fake.api.storage.local.set = set; }
 });
 
-test('来源确认无效时不会提前清除本机记住密钥', async () => {
+test('旧多槽确认标记不会阻止行为设置保存', async () => {
   const fake = loadBackground();
   fake.store.set('settings', { sharedMode: false, webdavUrl: 'https://new.example/vault.json', rememberDevice: true });
   fake.store.set('rememberedKey', { key: 'remembered-secret' });
   const result = await fake.send({ type: 'settings:saveBehavior', patch: { sharedMode: true, webdavRotationConsent: 'https://old.example/vault.json' } });
-  assert.equal(result.ok, false); assert.match(result.error, /同步源已变更/);
-  assert.equal(fake.store.get('rememberedKey').key, 'remembered-secret');
-  assert.equal(fake.store.get('settings').sharedMode, false);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(fake.store.get('rememberedKey'), undefined);
+  assert.equal(fake.store.get('settings').sharedMode, true);
 });
 
 test('自动备份准备阶段发生临时存储错误仍会排队重试', async () => {

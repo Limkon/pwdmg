@@ -42,7 +42,7 @@
   function syncIdentity(settings) {
     return JSON.stringify({
       syncSource: settings.syncSource, syncSourceId: settings.syncSourceId, syncGroupEnabled: settings.syncGroupEnabled,
-      webdavUrl: settings.webdavUrl, webdavRotationConsent: settings.webdavRotationConsent,
+      webdavUrl: settings.webdavUrl,
       authType: settings.authType, username: settings.username, password: settings.password,
       token: settings.token, noIfMatch: settings.noIfMatch, createDirs: settings.createDirs,
     });
@@ -51,8 +51,6 @@
     if (settings.syncSource) {
       const client = g.PwdmgBackupProviders.createSyncClient(settings.syncSource);
       const source = Object.assign({}, settings.syncSource, { mainSync: true });
-      // Always read the verified history protocol and legacy source, but never
-      // write a new slot until the user has confirmed old object clients stop.
       client.rotation = g.PwdmgMainSync.create(source, g.PwdmgBackupProviders, Crypto, V);
       client.rotationConsent = settings.syncSource.syncConsent === true;
       return client;
@@ -61,7 +59,6 @@
     const source = { name: '主同步', type: 'webdav', mainSync: true, url: client.url,
       username: settings.username, secret: settings.password, authType: settings.authType, token: settings.token };
     client.rotation = g.PwdmgMainSync.create(source, g.PwdmgBackupProviders, Crypto, V);
-    client.rotationConsent = settings.webdavRotationConsent === client.url;
     return client;
   };
 
@@ -963,6 +960,56 @@
     };
   }
 
+  async function legacyVaultTimestamp(text, key, lastModified) {
+    let timestamp = Date.parse(lastModified || '') || 0;
+    try {
+      const envelope = Crypto.parseEnvelope(text);
+      if (envelope && !key) return timestamp;
+      const payload = envelope ? await Crypto.decryptText(envelope, key) : text;
+      const vault = V.parseStrict(payload);
+      const dataTimestamp = U.toMs(vault.updatedAt);
+      if (dataTimestamp) timestamp = dataTimestamp;
+    } catch (_) { /* use the WebDAV file timestamp when its body is not readable */ }
+    return timestamp;
+  }
+
+  async function overwriteLegacyWebdav(client, settings, body, vaultObject, mode, beforeWrite) {
+    if (!client || !client.rotation || settings.syncSource) return '';
+    const candidateBytes = new TextEncoder().encode(body).byteLength;
+    const candidateTimestamp = U.toMs(V.normalize(vaultObject).updatedAt) || Date.now();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let current;
+      try { current = await client.read(); }
+      catch (error) { return '旧 WebDAV 文件未更新：' + errText(error); }
+      if (!current.exists || current.text === body) return '';
+      if (!current.etag) return '旧 WebDAV 文件未更新：服务器没有返回 ETag，已保留旧文件并继续多槽同步';
+      const currentBytes = new TextEncoder().encode(current.text).byteLength;
+      const currentTimestamp = await legacyVaultTimestamp(current.text, mode && (mode.readKey || mode.key), current.lastModified);
+      const candidateWins = candidateBytes > currentBytes ||
+        (candidateBytes === currentBytes && candidateTimestamp > currentTimestamp);
+      if (!candidateWins) return '';
+
+      if (beforeWrite) beforeWrite();
+      try {
+        await client.write(body, {
+          etag: current.etag || null,
+          conditional: true,
+          createDirs: settings.createDirs,
+          beforeWrite,
+        });
+      } catch (error) {
+        if (error && error.code === 'conflict' && attempt < 2) continue;
+        throw error;
+      }
+      const checked = await client.read();
+      if (!checked.exists || checked.text !== body) throw new Error('旧 WebDAV 文件覆盖后回读不一致；多槽同步文件已保留，请检查远端文件');
+      return '';
+    }
+    const error = new Error('旧 WebDAV 文件在覆盖时持续变化，请重试');
+    error.code = 'conflict';
+    throw error;
+  }
+
   async function writeVault(client, settings, vaultObject, etag, mode) {
     const text = V.serialize(vaultObject);
     let body = text;
@@ -975,16 +1022,24 @@
       if (vaultCommitInProgress) throw vaultCommitError();
     };
     if (client.rotation) {
-      if (!client.rotationConsent) throw new Error(settings.syncSource
-        ? '对象存储安全历史尚未确认；请先确认所有旧版设备已升级或停止同步，再启用同步历史'
-        : 'WebDAV 已启用安全多槽同步；请先在设置中确认所有旧版设备已升级或停止同步');
+      if (settings.syncSource && !client.rotationConsent) throw new Error('对象存储安全历史尚未确认；请先确认所有旧版设备已升级或停止同步，再启用同步历史');
       if (settings.createDirs && typeof client.ensureDirs === 'function') await client.ensureDirs();
       assertRemoteWriteAllowed();
       const rotationMode = Object.assign({}, mode || {}, { beforeWrite: assertRemoteWriteAllowed });
       const result = await client.rotation.write(etag, text, rotationMode, mode && (mode.readKey || mode.key));
-      if (result.warning) {
+      const notices = [];
+      if (result.warning) notices.push(result.warning.replace(/备份/g, '同步'));
+      try {
+        const legacyNotice = await overwriteLegacyWebdav(client, settings, body, vaultObject, mode, assertRemoteWriteAllowed);
+        if (legacyNotice) notices.push(legacyNotice);
+      } catch (error) {
+        // The legacy copy is a best-effort compatibility sidecar. A failed
+        // refresh must not undo or report failure for the verified slot write.
+        notices.push('旧 WebDAV 文件未更新：' + errText(error));
+      }
+      if (notices.length) {
         const c = await getCache();
-        c.notice = result.warning.replace(/备份/g, '同步');
+        c.notice = notices.join('；');
       }
       return { etag: null };
     }
@@ -1251,12 +1306,10 @@
           if (locations.has(location)) throw new Error('同步组中存在重复远端地址');
           locations.add(location);
           const url = source.type === 'webdav' ? D.normalizeUrl(source.url) : '';
-          if (url && source.id !== settings.syncSourceId && source.syncConsent !== true) throw new Error('新增 WebDAV 同步源尚未确认旧版设备已停止同步');
           const perSettings = source.type === 'webdav'
-            ? Object.assign({}, settings, { syncSource: null, webdavUrl: url, webdavRotationConsent: source.id === settings.syncSourceId ? settings.webdavRotationConsent : url, authType: 'basic', username: source.username || '', password: source.secret || '', token: '', noIfMatch: false })
+            ? Object.assign({}, settings, { syncSource: null, webdavUrl: url, authType: 'basic', username: source.username || '', password: source.secret || '', token: '', noIfMatch: false })
             : Object.assign({}, settings, { syncSource: source, webdavUrl: '', noIfMatch: false });
           const client = syncClient(perSettings);
-          if (source.type === 'webdav' && client.rotation && !client.rotationConsent) throw new Error('WebDAV 同步源尚未确认旧版设备已停止同步');
           clients.set(source.id, { client, settings: perSettings });
         } catch (error) { clients.set(source.id, { error }); }
       }
@@ -1350,6 +1403,7 @@
         const plainSources = sources.map(source => {
           const copy = {};
           for (const field of ['id', 'name', 'type', 'sharedSync', 'syncMember', 'syncConsent', 'url', 'username', 'secret', 'endpoint', 'accountId', 'bucket', 'region', 'prefix', 'accessKeyId', 'secretAccessKey']) {
+            if (field === 'syncConsent' && (source.type || 'webdav') === 'webdav') continue;
             if (source[field] !== undefined) copy[field] = source[field];
           }
           return copy;
@@ -2582,6 +2636,7 @@
       const next = Object.assign({}, source);
       delete next.backupGeneration;
       delete next.backupHistoryConsent;
+      if ((source.type || 'webdav') === 'webdav') delete next.syncConsent;
       // Only retain Telegram file references explicitly tagged as config
       // backups; old file IDs may still point at password-vault exports.
       if (source.type === 'telegram' && (!source.remoteRef || source.remoteRef.purpose !== ConfigBackup.ENCRYPTED_FORMAT)) delete next.remoteRef;
@@ -2619,7 +2674,7 @@
   const BACKUP_SOURCES_JOURNAL = 'backupSourcesJournal';
   const BACKUP_SOURCE_SETTING_KEYS = new Set([
     'syncSource', 'syncSourceId', 'syncSourceName', 'syncGroupEnabled',
-    'webdavUrl', 'webdavRotationConsent', 'authType', 'username', 'password',
+    'webdavUrl', 'authType', 'username', 'password',
     'token', 'noIfMatch', 'createDirs',
   ]);
 
@@ -3171,7 +3226,6 @@
         patch.username = active.username || '';
         patch.password = active.secret || '';
         patch.token = '';
-        patch.webdavRotationConsent = active.syncConsent ? D.normalizeUrl(active.url) : '';
       } else {
         patch.syncSource = active;
         patch.syncSourceName = active.name;
@@ -3678,7 +3732,8 @@
         if (!selected || !selected.sharedSync || !['webdav', 's3', 'r2'].includes(selected.type)) throw new Error('该来源不支持同步');
         g.PwdmgBackupProviders.validate(Object.assign({}, selected, { mainSync: false }));
         if (!message.enabled && selected.id === primary.id) throw new Error('主同步源不能从同步组移除，请先更换主同步源');
-        if (message.enabled && message.consent !== true) throw new Error('请先确认旧版设备已停止同步');
+        const objectHistoryConsent = message.enabled && ['s3', 'r2'].includes(selected.type) && message.consent === true;
+        if (message.enabled && ['s3', 'r2'].includes(selected.type) && message.consent !== true) throw new Error('请先确认旧版设备已停止同步');
         if (message.enabled) {
           const location = groupSourceLocation(selected);
           for (const other of sources) {
@@ -3687,7 +3742,7 @@
           }
         }
         const memberStateChanged = !primary.syncMember || !!selected.syncMember !== !!message.enabled ||
-          (message.enabled && message.consent === true && !selected.syncConsent);
+          (objectHistoryConsent && !selected.syncConsent);
         const updateMember = async () => {
           if (isLocked(ctx.c) || ctx.c.key !== ctx.masterKey) throw new Error('密码库已锁定或主密码已变化');
           if (syncIdentity(await S.getSettings()) !== syncIdentity(settings)) throw new Error('同步源已变化，请重新操作');
@@ -3695,7 +3750,8 @@
           if (pending.syncGroupRekey || pending.syncGroupRestore || pending.syncGroupDisable || groupRestoreUnconfirmed || groupDisableUnconfirmed) throw new Error('多源迁移尚未完成，暂时不能更改同步组');
           primary.syncMember = true;
           selected.syncMember = !!message.enabled;
-          if (message.enabled && message.consent === true) selected.syncConsent = true;
+          if (objectHistoryConsent) selected.syncConsent = true;
+          for (const source of sources) if (source.type === 'webdav') delete source.syncConsent;
           assertConfigBackupPathSeparation(sources, settings);
           const members = sources.filter(source => source.syncMember);
           const sealed = await Crypto.encryptText(JSON.stringify(sources), ctx.key, ctx.config.kdf);
@@ -3763,7 +3819,8 @@
       const source = sources.find(item => item.id === sourceId);
       if (!source || !source.sharedSync || !['webdav', 's3', 'r2'].includes(source.type)) throw new Error('请选择已保存的共享同步源');
       g.PwdmgBackupProviders.validate(source);
-      const rotationConsentGranted = ['webdav', 's3', 'r2'].includes(source.type) && message.rotationConsent === true;
+      if (source.type === 'webdav') delete source.syncConsent;
+      const rotationConsentGranted = ['s3', 'r2'].includes(source.type) && message.rotationConsent === true;
       if (rotationConsentGranted) source.syncConsent = true;
       await serialize(async () => {
         const c = await getCache();
@@ -3775,18 +3832,16 @@
         const patch = source.type === 'webdav'
           ? { syncSource: null, syncSourceId: source.id, syncSourceName: String(source.name || ''), noIfMatch: false, webdavUrl: source.url, authType: 'basic', username: source.username || '', password: source.secret || '', token: '' }
           : { syncSource: source, syncSourceId: source.id, syncSourceName: String(source.name || ''), noIfMatch: false, webdavUrl: '', username: '', password: '', token: '' };
-        if (source.type === 'webdav' && rotationConsentGranted) patch.webdavRotationConsent = D.normalizeUrl(source.url);
         assertConfigBackupPathSeparation(sources, Object.assign({}, oldSettings, patch));
-        const extra = rotationConsentGranted
-          ? { encryptedBackupSources: await Crypto.encryptText(JSON.stringify(sources), key, data.encryptedBackupSources.kdf) }
-          : undefined;
-        if (extra) await saveBackupSourcesAndSettings(patch, extra.encryptedBackupSources, key, data.encryptedBackupSources.kdf);
-        else await S.saveSettings(patch);
+        if (rotationConsentGranted) {
+          const sealed = await Crypto.encryptText(JSON.stringify(sources), key, data.encryptedBackupSources.kdf);
+          await saveBackupSourcesAndSettings(patch, sealed, key, data.encryptedBackupSources.kdf);
+        } else await S.saveSettings(patch);
       });
       await setupAlarm(); await refreshBadge();
       scheduleAutoConfigBackup();
       requestSync().catch(() => undefined);
-      return rotationConsentGranted ? { ok: true, sources, revision: await backupSourcesRevision(sources) } : { ok: true };
+      return { ok: true, sources, revision: await backupSourcesRevision(sources) };
       });
       backupChain = task.catch(() => undefined);
       return task;
@@ -3928,18 +3983,24 @@
           if (source.type === 'webdav') D.validateTransportUrl(source.url);
           const old = previous.find(item => item.id === source.id);
           if (old && (old.type || 'webdav') !== source.type) throw new Error('存储源类型不能在编辑时更改，请保留原来源并另建新来源');
-          if (old && source.type === 'webdav' && old.url !== source.url) source.syncConsent = false;
+          if (source.type === 'webdav') delete source.syncConsent;
           if (old && ['webdav', 's3', 'r2'].includes(source.type)) {
             try {
-              if (groupSourceLocation(old) !== groupSourceLocation(source)) { delete source.syncReadKey; source.syncConsent = false; }
-              else {
-                // A source editor may omit these sync-only state fields. Keep
-                // a validated read key only while the remote location is stable.
-                source.syncConsent = !!old.syncConsent;
+              if (groupSourceLocation(old) !== groupSourceLocation(source)) {
+                delete source.syncReadKey;
+                if (source.type === 'webdav') delete source.syncConsent;
+                else source.syncConsent = false;
+              } else {
+                if (source.type === 'webdav') delete source.syncConsent;
+                else source.syncConsent = !!old.syncConsent;
                 if (old.syncReadKey) source.syncReadKey = old.syncReadKey;
                 else delete source.syncReadKey;
               }
-            } catch (_) { delete source.syncReadKey; source.syncConsent = false; }
+            } catch (_) {
+              delete source.syncReadKey;
+              if (source.type === 'webdav') delete source.syncConsent;
+              else source.syncConsent = false;
+            }
           }
           if (source.type === 'telegram' && source.remoteRef) {
             source.remoteRef = Object.assign({}, source.remoteRef, { purpose: ConfigBackup.ENCRYPTED_FORMAT });
@@ -4181,14 +4242,7 @@
       const allowed = ['autoSave', 'autoPrompt', 'autoOpenPanel', 'autoFillSingle', 'confirmPasswordChange', 'allowSubdomains', 'syncIntervalMin', 'noIfMatch', 'sharedMode', 'autoLockMinutes'];
       const patch = {};
       for (const name of allowed) if (Object.prototype.hasOwnProperty.call(supplied, name)) patch[name] = supplied[name];
-      // The page can be stale after another tab changes the sync source. Never
-      // grant rotation consent to a URL different from the current source.
-      const settings = await S.saveSettings(async current => {
-        if (Object.prototype.hasOwnProperty.call(supplied, 'webdavRotationConsent')) {
-          const consent = String(supplied.webdavRotationConsent || '');
-          if (consent && (!current.webdavUrl || D.normalizeUrl(current.webdavUrl) !== consent)) throw new Error('同步源已变更，请刷新设置后重新确认');
-          patch.webdavRotationConsent = consent;
-        }
+      const settings = await S.saveSettings(async () => {
         // Validate the whole patch before removing any key. Turning shared
         // mode off later must not resurrect a previously remembered key.
         if (patch.sharedMode) await S.clearRememberedKey();

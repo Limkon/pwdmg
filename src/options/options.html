@@ -217,15 +217,12 @@
           <input id="import-overwrite" type="checkbox" />
           <span><b>导入时覆盖已有密码</b>：默认只新增，已存在的账号会跳过（CSV 导入时生效）</span>
         </label>
-        <label class="check">
-          <input id="opt-rotation-consent" type="checkbox" />
-          <span><b>启用 WebDAV 安全多槽同步</b>：旧版设备不认识新槽位，必须先升级或停止所有旧版设备同步。旧 vault.json 会保留但不再更新；确认后才能上传。服务器条件操作不可靠时将直接覆盖最新有效版本，多设备并发可能丢失数据，中断可能损坏该版本。启用加密前已存在的明文旧文件和历史槽不会自动加密或删除，请在确认备份安全后自行处理。</span>
-        </label>
+        <p class="hint">WebDAV 密码库同步自动使用多槽历史；已有 vault.json 会尽力按文件大小优先、同大小按密码库更新时间较新的版本刷新。条件写入不可用时会保留旧副本并提示。已有旧版客户端对 vault.json 的修改不会合并回多槽历史，建议所有设备使用新版。既有历史槽不会自动加密或删除；旧副本若不满足更新优先级也会保留。</p>
         <label class="check">
           <input id="opt-noifmatch" type="checkbox" />
           <span
             ><b>兼容模式：不使用 If-Match</b>：服务器 ETag 不可靠（弱校验符 / 每次都变）时勾选，
-            仅适用于 S3 / R2；WebDAV 安全多槽同步始终要求可靠的条件请求。</span
+            仅适用于 S3 / R2；WebDAV 多槽会自行探测条件操作，无法安全轮换时可能按提示降级写入，不受此选项控制。</span
           >
         </label>
         <p id="sync-status" class="result" role="status"></p>

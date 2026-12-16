@@ -27,7 +27,7 @@
   ];
   const SYNC_SETTINGS_FIELDS = [
     'syncSourceId', 'syncSourceName', 'syncGroupEnabled', 'syncSource',
-    'webdavUrl', 'webdavRotationConsent', 'authType', 'username', 'password',
+    'webdavUrl', 'authType', 'username', 'password',
     'token', 'createDirs', 'noIfMatch',
   ];
   const TYPES = new Set(['webdav', 's3', 'r2', 'telegram']);
@@ -64,11 +64,11 @@
     const out = { id, name, type, enabled: bool(source.enabled, true) };
     if (type !== 'telegram') out.sharedSync = bool(source.sharedSync, false);
     for (const key of SOURCE_FIELDS) {
-      if (['id', 'name', 'type', 'enabled', 'sharedSync', 'remoteRef'].includes(key)) continue;
+      if (['id', 'name', 'type', 'enabled', 'sharedSync', 'syncConsent', 'remoteRef'].includes(key)) continue;
       if (own(source, key)) out[key] = typeof source[key] === 'string' ? source[key] : (typeof source[key] === 'boolean' ? source[key] : String(source[key] == null ? '' : source[key]));
     }
     if (own(source, 'syncMember')) out.syncMember = !!source.syncMember;
-    if (own(source, 'syncConsent')) out.syncConsent = !!source.syncConsent;
+    if (own(source, 'syncConsent') && ['s3', 'r2'].includes(type)) out.syncConsent = !!source.syncConsent;
     if (source.remoteRef != null) out.remoteRef = cleanRemoteRef(source.remoteRef);
     return out;
   }
@@ -96,7 +96,6 @@
       syncGroupEnabled: !!sync.syncGroupEnabled,
       syncSource: cleanSyncSource(sync.syncSource),
       webdavUrl: text(sync.webdavUrl),
-      webdavRotationConsent: text(sync.webdavRotationConsent),
       authType,
       username: text(sync.username),
       password: text(sync.password),
