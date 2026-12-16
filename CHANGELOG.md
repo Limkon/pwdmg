@@ -7,7 +7,7 @@ npm run release -- <已批准的新版本> --tag
 git push origin HEAD --follow-tags
 ```
 
-`npm run release -- --tag` 会在本地校验、测试、构建并创建 tag；推送 tag 才触发 GitHub Release。当前 `v1.9.0` tag/Release 已存在，脚本拒绝重复创建；PR 合并和商店上架是独立步骤。
+`npm run release -- --tag` 会在本地校验、测试、构建并创建 tag；推送 tag 才触发 GitHub Release。当前 `v1.10.0` tag/Release 已存在；如需同版本重发，须先撤回旧 Release 并删除远端 tag，再按本流程重新打 tag。PR 合并和商店上架是独立步骤。
 
 ## [1.10.0] - 2026-12-13
 
@@ -29,6 +29,7 @@ git push origin HEAD --follow-tags
 
 - 锁定状态不再把占位库显示为“0 个账号”或暴露同步/待上传状态；状态提示使用可访问的 live region。
 - 缓存设置页搜索用的小写匹配文本，减少逐键搜索的重复处理。
+- 密码库清单限制在约 10 行高的内部滚动区域；搜索仍覆盖全库，可滚动查看后续账号并用更精确的查询定位长列表中的条目。
 
 ## [1.9.0] - 2026-12-13
 

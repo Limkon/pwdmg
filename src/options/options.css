@@ -275,6 +275,10 @@ label.check b {
   margin: 0;
   padding: 0;
   border-top: 1px solid var(--line);
+  max-height: min(65vh, 600px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
 }
 
 .vault li {
