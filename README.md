@@ -452,16 +452,16 @@ npm run version:check                      # 检查固定版本、清单和锁�
 
 版本历史见 [`CHANGELOG.md`](CHANGELOG.md)。
 
-当前仓库版本固定为 `1.11.0`，脚本拒绝递增或改成其他版本。`npm run release` 会检查版本、执行静态检查和测试，构建两个 zip 并生成校验和；`--tag` 不允许跳过测试，也必须从完全干净的工作区运行，避免产物包含未提交源码却把 tag 指向旧提交。已有 tag 不会被替换。
+当前仓库版本固定为 `1.11.1`，脚本拒绝递增或改成其他版本。`npm run release` 会检查版本、执行静态检查和测试，构建两个 zip 并生成校验和；`--tag` 不允许跳过测试，也必须从完全干净的工作区运行，避免产物包含未提交源码却把 tag 指向旧提交。已有 tag 不会被替换。
 
 **合并 PR 与正式发布是两个独立动作。** 创建/合并 PR 到 `main` 只集成源码；当前工作流不会因 PR 合并或普通分支 push 自动创建 Release。正式发布须由用户/仓库维护者明确批准版本号。流程如下：
 
-1. 获批版本后，更新 `scripts/lib/version.mjs` 的固定版本、`package.json`、`package-lock.json`、两个 manifest 和 `CHANGELOG.md`，连同源代码、测试和文档完成审计与 `npm run verify`，通过 PR 合并到 `main`。当前固定为 `1.11.0`，脚本不会自动升版本。
+1. 获批版本后，更新 `scripts/lib/version.mjs` 的固定版本、`package.json`、`package-lock.json`、两个 manifest 和 `CHANGELOG.md`，连同源代码、测试和文档完成审计与 `npm run verify`，通过 PR 合并到 `main`。当前固定为 `1.11.1`，脚本不会自动升版本。
 2. 在包含已合并版本提交的干净工作区运行 `npm run release -- --tag`。它再次检查版本、静态检查、全量测试、构建 ZIP/校验和，然后本地提交版本文件（若有变化）并创建不可覆盖的注释 tag；它**不会推送**。
 3. 确认 tag 指向已合并的提交，再执行脚本打印的 `git push origin HEAD --follow-tags`。推送新的 `v*` tag 才会触发 GitHub Release。
 4. 检查 GitHub Actions、ZIP 与 `SHA256SUMS.txt`，再决定是否分别向 Chrome Web Store 和 Firefox AMO 提交。
 
-仓库已有 `v1.9.0`、`v1.10.0` tag 和 GitHub Release，**不得重用或重新打这些 tag**。发版前须确认目标版本的源码已合并到 `main`、工作区干净且目标 tag 尚不存在；有未提交改动时不能打 tag。
+仓库已有 `v1.9.0`、`v1.10.0`、`v1.11.0` tag 和 GitHub Release，**不得重用或重新打这些 tag**。发版前须确认目标版本的源码已合并到 `main`、工作区干净且目标 tag 尚不存在；有未提交改动时不能打 tag。
 
 脚本不会自己 `push`，最后一步命令会打印出来：
 

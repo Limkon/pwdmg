@@ -47,6 +47,64 @@ test('主同步保留旧文件，写后回读，拒绝过时版本，断网回�
   } finally { global.fetch = old; }
 });
 
+test('WebDAV临时条件探测被不同响应拒绝时回退到版本复核后的兼容写入', async () => {
+  const originalFetch = global.fetch;
+  const statuses = [400, 401, 403, 404, 405, 409, 412, 501];
+  try {
+    for (const probeStatus of statuses) {
+      const dav = server();
+      let probePuts = 0, slotPuts = 0, probePath = '';
+      global.fetch = async (url, options) => {
+        const pathname = new URL(String(url)).pathname;
+        if (options.method === 'PUT' && pathname.includes('-probe-')) {
+          probePuts++;
+          probePath = pathname;
+          return new Response('', { status: probeStatus });
+        }
+        if (options.method === 'PUT' && /-sync-history-\d\.json$/.test(pathname)) slotPuts++;
+        return dav.fetch(String(url), options);
+      };
+      const source = { name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' };
+      const sync = M.create(source, P, C, V);
+      const result = await sync.write(null, V.serialize(V.empty()), { encrypted: false }, null);
+      assert.equal(result.unsafe, true, 'HTTP ' + probeStatus + ' 应进入显式标记的兼容模式');
+      assert.match(result.warning, /多设备并发可能丢失/);
+      assert.equal(probePuts, 1);
+      assert.match(probePath, /-sync-history-probe-[a-f0-9-]+\.json$/);
+      assert.equal(slotPuts, 1);
+      assert.ok([...dav.files.keys()].some(url => /-sync-history-1\.json$/.test(new URL(url).pathname)));
+      assert.ok(![...dav.files.keys()].some(url => url.includes('-probe-')));
+      assert.equal((await sync.read()).vault.entries.length, 0);
+    }
+  } finally { global.fetch = originalFetch; }
+});
+
+test('WebDAV兼容写入仍对实际目标拒绝及服务器离线明确报错', async () => {
+  const originalFetch = global.fetch;
+  const source = { name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' };
+  const text = V.serialize(V.empty());
+  let slotPuts = 0;
+  global.fetch = async (url, options) => {
+    const pathname = new URL(String(url)).pathname;
+    if (options.method === 'PUT' && pathname.includes('-probe-')) return new Response('', { status: 401 });
+    if (options.method === 'PUT' && /-sync-history-\d\.json$/.test(pathname)) {
+      slotPuts++;
+      return new Response('', { status: 401 });
+    }
+    return new Response('', { status: 404 });
+  };
+  try {
+    const sync = M.create(source, P, C, V);
+    await assert.rejects(sync.write(null, text, { encrypted: false }, null), /HTTP 401.*WebDAV 凭据/);
+    assert.equal(slotPuts, 1, '只在真实同步槽也被服务器拒绝时报告写入失败');
+
+    slotPuts = 0;
+    global.fetch = async () => { throw new TypeError('Failed to fetch'); };
+    await assert.rejects(sync.write(null, text, { encrypted: false }, null), /网络请求失败/);
+    assert.equal(slotPuts, 0, '服务器离线时不尝试无条件写入');
+  } finally { global.fetch = originalFetch; }
+});
+
 test('改密后旧密钥不能回退覆盖新版本，新密码能读取并继续写入', async () => {
   const old = global.fetch, dav = server(); global.fetch = dav.fetch;
   const source = { name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' };
