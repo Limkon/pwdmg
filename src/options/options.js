@@ -375,7 +375,7 @@
     if (res.ok) {
       setResult(el('sync-status'), res.pending && res.error ? res.error + '；失败来源将自动重试。' : '同步完成 · 共 ' + (res.entries || 0) + ' 个账号' + (res.pending ? '；本地变更待同步' : ''), res.pending && res.error ? 'error' : 'ok');
     } else {
-      const message = res.configured === false ? '尚未配置同步源，请在第 2 项为共享存储源选择「设为同步源」。' : (res.error || '未知错误');
+      const message = res.configured === false ? '尚未配置主同步源，请在「连接来源与配置备份」中选择共享存储源并设为主同步源。' : (res.error || '未知错误');
       setResult(el('sync-status'), syncFailureText(message), 'error');
     }
     await refreshVault({ keepStatus: true });
@@ -387,7 +387,7 @@
     setResult(el('sync-status'), '正在从同步源拉取…');
     const res = await sendMessage({ type: 'vault:pull' });
     if (res && res.ok) setResult(el('sync-status'), res.pending ? '已从主同步源拉取到本地；同步组尚未完全更新，将自动重试' + (res.error ? '：' + res.error : '') : '已从同步源重新拉取', res.pending ? 'warn' : 'ok');
-    else setResult(el('sync-status'), '拉取失败：' + (res && res.error === '尚未配置 WebDAV 地址' ? '尚未配置同步源，请在第 2 项为共享存储源选择「设为同步源」。' : ((res && res.error) || '未知错误')), 'error');
+    else setResult(el('sync-status'), '拉取失败：' + (res && res.error === '尚未配置 WebDAV 地址' ? '尚未配置主同步源，请在「连接来源与配置备份」中选择共享存储源并设为主同步源。' : ((res && res.error) || '未知错误')), 'error');
     await refreshVault({ keepStatus: true });
   }
 
@@ -891,7 +891,7 @@
       if (res.locked) {
         setResult(el('sync-status'), '密码库已加密并处于锁定状态，解锁后才会同步。', 'error');
       } else if (!res.configured) {
-        setResult(el('sync-status'), '尚未配置同步源，请在第 2 项配置。', 'error');
+        setResult(el('sync-status'), '尚未配置主同步源，请在「连接来源与配置备份」中选择一个来源。', 'error');
       } else if (res.lastError) {
         setResult(el('sync-status'), syncFailureText(res.lastError), 'error');
       } else {
@@ -906,23 +906,23 @@
     const matched = state.syncSourceNames && state.syncSourceNames.find(item => item.id === settings.syncSourceId);
     if (settings.syncSourceId) {
       const name = (matched && matched.name) || settings.syncSourceName || (settings.syncSource && settings.syncSource.name);
-      current.textContent = name ? '当前同步源：' + name : '当前同步源：已配置（解锁后显示名称）';
+      current.textContent = name ? '当前主同步源：' + name : '当前主同步源：已配置（解锁后显示名称）';
     } else if (settings.syncSource) {
-      current.textContent = '当前同步源：' + (settings.syncSource.name || (settings.syncSource.type || '').toUpperCase());
+      current.textContent = '当前主同步源：' + (settings.syncSource.name || (settings.syncSource.type || '').toUpperCase());
     } else if (settings.webdavUrl) {
-      current.textContent = '当前同步源：原 WebDAV 同步连接';
+      current.textContent = '当前主同步源：原 WebDAV 同步连接';
     } else {
-      current.textContent = '当前同步源：未配置';
+      current.textContent = '当前主同步源：未配置';
     }
     if (settings.syncGroupEnabled) {
       const members = (state.syncSourceNames || []).filter(item => item.syncMember).map(item => item.name);
       node.textContent = members.length ? '多源同步已启用：' + members.join('、') + '；失败来源会自动重试。' : '多源同步已启用；解锁存储源后查看成员。';
     } else if (settings.syncSourceId || settings.syncSource) {
-      node.textContent = '已配置同步源；可在下方存储源列表管理或更换。';
+      node.textContent = '已配置主同步源；可在下方存储源列表管理或更换。';
     } else if (settings.webdavUrl) {
-      node.textContent = '正在使用之前配置的 WebDAV 同步连接；原配置继续生效。可在下方添加共享存储源并设为同步源以更换。';
+      node.textContent = '正在使用之前配置的 WebDAV 主同步连接；原配置继续生效。可在下方添加共享存储源并设为主同步源以更换。';
     } else {
-      node.textContent = '尚未配置同步源；请在下方添加共享存储源并设为同步源。';
+      node.textContent = '尚未设置主同步源；请在“连接来源与配置备份”中添加共享来源并设为主同步源。';
     }
   }
 

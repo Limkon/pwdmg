@@ -1330,7 +1330,8 @@
             catch (error) { if (error.code !== 'bad-key') throw error; lastError = error; }
           }
           if (!remote) {
-            const error = new Error('该来源无法用已知密钥解密；请在存储源设置选择「验证同步密码」。原文件未修改');
+            const detail = lastError ? errText(lastError) : '没有可用的同步密钥';
+            const error = new Error('该来源密码库验证失败：' + detail + '。如需关联其主密码，请在存储源设置选择「验证密码库密码」。原文件未修改');
             error.code = (lastError && lastError.code) || 'bad-key'; throw error;
           }
           remote.groupReadKey = readKey;
@@ -1618,7 +1619,8 @@
         // A remote verification failure does not invalidate the local key.
         // Preserve access to local data; never write the unverifiable remote.
         c.remoteKeyConflict = true;
-        c.lastError = singleSyncFailure(settings, '读取远端', '远端同步历史无法验证（可能密码不同或文件损坏）；已停止写入，本地仍保持解锁。请先保留数据，可锁定后使用当前主密码重新解锁以检查远端');
+        const detail = message || '远端加密数据未通过校验';
+        c.lastError = singleSyncFailure(settings, '读取远端', '密码库验证失败：' + detail + '。已停止写入，本地仍保持解锁；请核对当前主密码并保留所有远端文件');
         c.notice = c.lastError;
       } else {
         c.lastError = singleSyncFailure(settings, syncPhase, message);
@@ -2181,7 +2183,8 @@
       // Offline/local recovery must remain possible, including exporting
       // unsynced changes with the old local password.
       key = localKey; kdf = c.kdf; verified = true;
-      c.lastError = '本地已解锁，但远端密码库无法验证（密码可能不同、文件损坏或连接失败），同步已暂停；请先导出或备份本地数据。';
+      const detail = remoteVerificationError || '远端没有可验证的加密密码库文件';
+      c.lastError = '本地已解锁，但远端密码库无法验证：' + detail + '。同步已暂停；请核对主密码、连接权限和同步文件，并先导出或备份本地数据。';
       c.notice = c.lastError;
     }
     if (!verified) return { ok: false, code: 'bad-password', error: '主密码不正确' };
@@ -3685,21 +3688,50 @@
         if (!password) throw new Error('请输入该来源原先的主密码');
         g.PwdmgBackupProviders.validate(Object.assign({}, source, { mainSync: false }));
         let remote, derived;
-        if (source.type === 'webdav') {
-          const syncSource = { name: source.name, type: 'webdav', mainSync: true, url: D.normalizeUrl(source.url), username: source.username || '', secret: source.secret || '' };
-          remote = await g.PwdmgMainSync.create(syncSource, g.PwdmgBackupProviders, Crypto, V).read(null, password);
-          if (!remote.exists || !remote.encrypted || !remote.key || !remote.vault) throw new Error('该来源没有可验证的加密密码库');
-          derived = remote.key;
-        } else if (source.syncConsent) {
-          remote = await g.PwdmgMainSync.create(Object.assign({}, source, { mainSync: true }), g.PwdmgBackupProviders, Crypto, V).read(null, password);
-          if (!remote.exists || !remote.encrypted || !remote.key || !remote.vault) throw new Error('该来源没有可验证的加密密码库');
-          derived = remote.key;
-        } else {
-          remote = await g.PwdmgBackupProviders.createSyncClient(source).read();
-          const envelope = remote.exists && Crypto.parseEnvelope(remote.text);
-          if (!envelope) throw new Error('该来源没有可验证的加密密码库');
-          derived = await Crypto.deriveKey(password, envelope.kdf);
-          V.parseStrict(await Crypto.decryptText(envelope, derived));
+        const missingVaultMessage = source.type === 'webdav'
+          ? '未找到密码库同步文件（来源地址对应的文件或 -sync-history 历史槽）。配置备份使用独立的 -config 文件；请核对 WebDAV 文件地址。'
+          : source.syncConsent
+            ? '未找到该 Bucket/Prefix 下的密码库对象（pwdmg.json 或同步历史槽）；请核对存储源路径。'
+            : '未找到该 Bucket/Prefix 下的传统密码库对象 pwdmg.json。若远端只有多槽同步历史，请先确认旧版设备已停止写入，再点击「启用同步历史」。';
+        const unencryptedVaultMessage = source.type === 'webdav'
+          ? '已找到远端文件，但它是明文或不是加密密码库；请确认该 WebDAV 地址指向密码库，而不是 -config 配置备份或旧明文文件。'
+          : '已找到远端对象，但内容不是有效的加密密码库信封；可能是配置备份、旧明文库或服务器返回的网页/错误文档。请检查 pwdmg.json；配置备份对象 pwdmg-config.json 不能用于此验证。';
+        const requireEncryptedVault = candidate => {
+          if (!candidate || !candidate.exists) throw new Error(missingVaultMessage);
+          if (!candidate.encrypted) throw new Error(unencryptedVaultMessage);
+          if (!candidate.key || !candidate.vault) throw new Error('远端加密文件未能解密为有效密码库；请检查文件完整性。');
+          return candidate.key;
+        };
+        const validationTarget = source.type === 'webdav' ? 'WebDAV 密码库同步文件' : 'S3/R2 密码库对象';
+        try {
+          if (source.type === 'webdav') {
+            const syncSource = { name: source.name, type: 'webdav', mainSync: true, url: D.normalizeUrl(source.url), username: source.username || '', secret: source.secret || '' };
+            remote = await g.PwdmgMainSync.create(syncSource, g.PwdmgBackupProviders, Crypto, V).read(null, password);
+            derived = requireEncryptedVault(remote);
+          } else if (source.syncConsent) {
+            remote = await g.PwdmgMainSync.create(Object.assign({}, source, { mainSync: true }), g.PwdmgBackupProviders, Crypto, V).read(null, password);
+            derived = requireEncryptedVault(remote);
+          } else {
+            remote = await g.PwdmgBackupProviders.createSyncClient(source).read();
+            if (!remote || !remote.exists) throw new Error(missingVaultMessage);
+            const envelope = Crypto.parseEnvelope(remote.text);
+            if (!envelope) throw new Error(unencryptedVaultMessage);
+            derived = await Crypto.deriveKey(password, envelope.kdf);
+            let plaintext;
+            try { plaintext = await Crypto.decryptText(envelope, derived); }
+            catch (error) {
+              if (error && error.code === 'bad-key') {
+                throw new Error('已读取到有效的加密信封，但输入的主密码无法通过 AES-GCM 校验；主密码可能不正确，或文件数据已损坏，无法仅凭此校验区分。');
+              }
+              throw error;
+            }
+            try { V.parseStrict(plaintext); }
+            catch (error) { throw new Error('加密信封已通过密码校验，但解密内容不是有效密码库：' + errText(error)); }
+          }
+        } catch (error) {
+          const wrapped = new Error('读取并验证' + validationTarget + '失败：' + errText(error));
+          if (error && error.code) wrapped.code = error.code;
+          throw wrapped;
         }
         const raw = await Crypto.exportKey(derived);
         await serialize(async () => {

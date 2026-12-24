@@ -65,6 +65,32 @@ test('改密后旧密钥不能回退覆盖新版本，新密码能读取并继�
   } finally { global.fetch = old; }
 });
 
+test('同步历史验证失败时说明是主密码校验失败还是同步槽损坏', async () => {
+  const originalFetch = global.fetch, dav = server(); global.fetch = dav.fetch;
+  const source = { name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' };
+  const paths = P.rotationUrls(source), sync = M.create(source, P, C, V);
+  const kdf = C.createKdf(10000), key = await C.deriveKey('correct source password', kdf);
+  try {
+    const slot = await C.encodeSyncSlot(V.serialize(V.empty()), 1, { encrypted: true, key, kdf });
+    dav.seed(paths.slots[0], slot);
+    await assert.rejects(sync.read(null, 'wrong source password'), error => {
+      assert.equal(error.code, 'bad-key');
+      assert.match(error.message, /1 个加密同步槽未通过主密码校验/);
+      assert.match(error.message, /主密码不正确，或密文已损坏/);
+      assert.match(error.message, /远端文件未修改/);
+      return true;
+    });
+
+    dav.seed(paths.slots[0], '{ damaged slot');
+    await assert.rejects(sync.read(null, 'correct source password'), error => {
+      assert.equal(error.code, 'invalid-sync-history');
+      assert.match(error.message, /1 个同步槽格式或完整性校验失败/);
+      assert.doesNotMatch(error.message, /主密码不正确/);
+      return true;
+    });
+  } finally { global.fetch = originalFetch; }
+});
+
 test('后台 WebDAV 同步不要求旧设备确认，使用多槽并按大小与时间更新旧文件', async t => {
   const { loadBackground } = require('./helpers/background-harness');
   const { startWebDavServer } = require('./helpers/webdav-server');

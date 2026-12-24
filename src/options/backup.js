@@ -3,8 +3,10 @@
   'use strict';
   const { api, sendMessage } = window.PwdmgApi;
   const P = window.PwdmgBackupProviders;
+  const Store = window.PwdmgStore;
   const $ = id => document.getElementById(id);
   let sources = null, editing = -1, configKdf = null, configKey = '', configRevision = null, openEpoch = 0, autoRequest = 0, editorEpoch = 0, editingSource = null, editingRevision = null;
+  let activeSyncSourceId = null, syncGroupEnabled = null, syncRoleRequest = 0;
   let masterStateEpoch = 0, lastMasterState = null;
   function assertMasterState(epoch) {
     if (epoch !== masterStateEpoch) {
@@ -72,6 +74,19 @@
       throw error;
     }
   }
+  async function refreshSyncRole() {
+    const request = ++syncRoleRequest;
+    try {
+      const settings = await Store.getSettings();
+      if (request !== syncRoleRequest) return;
+      activeSyncSourceId = String(settings.syncSourceId || '');
+      syncGroupEnabled = !!settings.syncGroupEnabled;
+    } catch (_) {
+      if (request !== syncRoleRequest) return;
+      activeSyncSourceId = null;
+      syncGroupEnabled = null;
+    }
+  }
   async function saveSources() {
     requireUnlocked();
     const epoch = openEpoch;
@@ -85,6 +100,7 @@
       throw new Error(error);
     }
     sources = result.sources; configRevision = result.revision || null;
+    await refreshSyncRole();
     render();
     window.dispatchEvent(new Event('pwdmg-sync-settings-changed'));
   }
@@ -94,6 +110,7 @@
     if (epoch !== openEpoch) throw new Error('存储源已关闭，请重新解锁');
     if (!result || !result.ok) throw new Error((result && result.error) || '无法解锁存储源');
     configKey = result.key; configKdf = result.kdf; configRevision = result.revision || null; sources = result.sources;
+    await refreshSyncRole();
     render();
   }
   function render() {
@@ -113,19 +130,42 @@
       const row = document.createElement('tr');
       row.dataset.sourceId = source.id || '';
       const types = { webdav: 'WebDAV', s3: 'S3', r2: 'Cloudflare R2', telegram: 'Telegram' };
-      for (const text of [source.name, types[source.type || 'webdav'] || '', source.enabled ? '已启用' : '已停用']) {
-        const cell = document.createElement('td'); cell.textContent = text; row.append(cell);
-      }
+      const nameCell = document.createElement('td'); nameCell.textContent = source.name; row.append(nameCell);
+      const typeCell = document.createElement('td'); typeCell.textContent = types[source.type || 'webdav'] || ''; row.append(typeCell);
+      const stateCell = document.createElement('td'); stateCell.className = 'source-status';
+      const backupState = document.createElement('span');
+      backupState.className = 'source-status-tag ' + (source.enabled ? 'is-enabled' : 'is-disabled');
+      backupState.textContent = '配置备份：' + (source.enabled ? '已启用' : '已停用');
+      const syncRole = document.createElement('span');
+      syncRole.className = 'source-status-tag ' + (source.sharedSync ? 'is-sync' : 'is-muted');
+      const isPrimary = activeSyncSourceId !== null && source.id && source.id === activeSyncSourceId;
+      syncRole.textContent = !source.sharedSync
+        ? '不用于密码库同步'
+        : activeSyncSourceId === null || syncGroupEnabled === null
+          ? '同步状态暂不可用'
+          : isPrimary
+            ? '当前主同步源'
+            : source.syncMember
+              ? (syncGroupEnabled ? '同步组成员' : '已加入 · 同步组关闭')
+              : '可设为主同步源';
+      stateCell.append(backupState, syncRole); row.append(stateCell);
       const actionsCell = document.createElement('td'), actions = document.createElement('div');
-      actions.className = 'storage-row-actions'; actionsCell.append(actions); row.append(actionsCell);
+      actions.className = 'storage-row-actions';
+      const syncActions = document.createElement('div'); syncActions.className = 'source-sync-actions';
+      const more = document.createElement('details'); more.className = 'source-more-actions';
+      const moreSummary = document.createElement('summary'); moreSummary.textContent = '其他操作';
+      const otherActions = document.createElement('div'); otherActions.className = 'source-other-actions';
+      more.append(moreSummary, otherActions);
+      actions.append(syncActions, more); actionsCell.append(actions); row.append(actionsCell);
       if (source.sharedSync && source.type !== 'telegram') {
-        const button = document.createElement('button'); button.type = 'button'; button.className = 'btn ghost'; button.textContent = '设为同步源';
+        const button = document.createElement('button'); button.type = 'button'; button.className = 'btn ghost';
+        button.textContent = isPrimary ? '当前主同步源' : '设为主同步源'; button.disabled = isPrimary;
         button.onclick = () => run(async () => {
           requireUnlocked();
-          const protocolNote = source.type === 'webdav'
-            ? 'WebDAV 自动使用多槽同步历史；会尽力按大小优先、同大小按密码库更新时间较新的版本刷新已有 vault.json。'
-            : 'S3/R2 启用多槽同步历史前，请确认不再有旧版客户端写入旧对象。';
-          if (!confirm('将此存储源设为同步源？主同步源的凭据会保存在本机扩展设置中（不受主密码保护）。如果已启用同步组，其他成员仍会参与同步。同步会合并远端和本地数据。' + protocolNote + '继续？')) return;
+          const protocolNote = ['s3', 'r2'].includes(source.type)
+            ? '请确认旧版对象客户端已停止写入旧对象。'
+            : 'WebDAV 会使用独立的多槽同步历史。';
+          if (!confirm('设为主同步源后，密码库会在该来源与本机之间合并；主同步凭据保存在扩展本机设置中，不受主密码加密保护。若已启用同步组，其他成员仍会参与同步。' + protocolNote + '继续？')) return;
           P.validate(source);
           if (source.type === 'webdav') {
             const normalize = window.PwdmgWebdav.normalizeUrl;
@@ -141,11 +181,11 @@
           }
           const result = await sendMessage({ type: 'sync:activateSource', source, key: configKey, revision: configRevision, rotationConsent: ['s3', 'r2'].includes(source.type) });
           if (!result || !result.ok) throw new Error((result && result.error) || '设置同步源失败');
-          if (result.sources) { sources = result.sources; configRevision = result.revision || null; render(); }
+          if (result.sources) { sources = result.sources; configRevision = result.revision || null; await refreshSyncRole(); render(); }
           window.dispatchEvent(new Event('pwdmg-sync-settings-changed'));
-          status('已设置同步源：' + source.name + '；备份与同步文件分开保存。');
+          status('已设置主同步源：' + source.name + '。');
         }, 'sync-activate-' + source.id);
-        actions.append(button);
+        syncActions.append(button);
         const groupButton = document.createElement('button'); groupButton.type = 'button'; groupButton.className = 'btn ghost';
         groupButton.textContent = source.syncMember ? '移出同步组' : '加入同步组';
         groupButton.onclick = () => run(async () => {
@@ -161,13 +201,13 @@
           const result = await sendMessage({ type: 'sync:setMember', id: source.id, enabled, consent: enabled && ['s3', 'r2'].includes(source.type), key: configKey, revision: configRevision });
           if (epoch !== openEpoch) return;
           if (!result || !result.ok) { await reloadSources(); throw new Error((result && result.error) || '无法更新同步组'); }
-          sources = result.sources; configRevision = result.revision; render();
+          sources = result.sources; configRevision = result.revision; await refreshSyncRole(); render();
           window.dispatchEvent(new Event('pwdmg-sync-settings-changed'));
-          status(enabled ? '已加入同步组；将自动合并并重试失败来源。' : '已移出同步组，远端文件保留。');
+          status(enabled ? '已加入同步组；远端数据将自动合并。' : '已移出同步组，远端文件保留。');
         }, 'sync-member-' + source.id);
-        actions.append(groupButton);
+        syncActions.append(groupButton);
         if (source.syncMember && ['s3', 'r2'].includes(source.type) && !source.syncConsent) {
-          const historyButton = document.createElement('button'); historyButton.type = 'button'; historyButton.className = 'btn ghost'; historyButton.textContent = '启用同步历史';
+          const historyButton = document.createElement('button'); historyButton.type = 'button'; historyButton.className = 'btn ghost'; historyButton.textContent = '确认并启用同步历史';
           historyButton.onclick = () => run(async () => {
             requireUnlocked();
             if (!confirm('启用对象同步历史后将写入独立多槽文件。请确认旧版对象客户端已停止写入旧对象；服务器条件操作不可用时可能丢失并发更新。继续？')) return;
@@ -175,14 +215,14 @@
             const result = await sendMessage({ type: 'sync:setMember', id: source.id, enabled: true, consent: true, key: configKey, revision: configRevision });
             if (epoch !== openEpoch) return;
             if (!result || !result.ok) { await reloadSources(); throw new Error((result && result.error) || '无法启用同步历史'); }
-            sources = result.sources; configRevision = result.revision; render();
+            sources = result.sources; configRevision = result.revision; await refreshSyncRole(); render();
             window.dispatchEvent(new Event('pwdmg-sync-settings-changed'));
-            status('已启用同步历史，旧单对象保留。');
+            status('同步历史已启用；旧单文件仍保留。');
           }, 'sync-history-' + source.id);
-          actions.append(historyButton);
+          syncActions.append(historyButton);
         }
         if (source.syncMember) {
-          const keyButton = document.createElement('button'); keyButton.type = 'button'; keyButton.className = 'btn ghost'; keyButton.textContent = '验证同步密码';
+          const keyButton = document.createElement('button'); keyButton.type = 'button'; keyButton.className = 'btn ghost'; keyButton.textContent = '验证密码库密码';
           const keyStatus = document.createElement('span');
           keyStatus.className = 'backup-action-status';
           keyStatus.setAttribute('role', 'status');
@@ -196,8 +236,8 @@
               requireUnlocked();
               const epoch = openEpoch;
               actionStatus(keyStatus, '等待输入来源密码…', 'pending');
-              status('请输入“' + source.name + '”原先使用的主密码以验证同步数据。', 'pending');
-              const password = await requestPassword('请输入此来源原先的主密码，用于验证并合并已有加密数据');
+              status('请输入“' + source.name + '”加密密码库时使用的主密码。', 'pending');
+              const password = await requestPassword('输入此来源加密密码库时使用的主密码；只保存派生密钥，不保存原密码');
               if (epoch !== openEpoch) return;
               if (password === null) {
                 actionStatus(keyStatus, '已取消密码验证');
@@ -205,8 +245,9 @@
                 return;
               }
               if (!password) throw new Error('密码不能为空');
-              actionStatus(keyStatus, '正在连接来源并验证同步密码，请稍候…', 'pending');
-              status('正在验证“' + source.name + '”的同步密码并读取远端数据，请稍候。', 'pending');
+              const validationTarget = source.type === 'webdav' ? 'WebDAV 密码库同步文件' : 'S3/R2 密码库对象';
+              actionStatus(keyStatus, '正在读取' + validationTarget + '并校验输入的来源主密码…', 'pending');
+              status('正在读取“' + source.name + '”的' + validationTarget + '并验证主密码…', 'pending');
               const result = await sendMessage({ type: 'sync:authorizeMember', id: source.id, password, key: configKey, revision: configRevision });
               if (epoch !== openEpoch) return;
               if (!result || !result.ok) throw new Error((result && result.error) || '无法验证来源密码');
@@ -222,20 +263,32 @@
             }).finally(() => {
               if (keyButton.isConnected) {
                 keyButton.disabled = false;
-                keyButton.textContent = '验证同步密码';
+                keyButton.textContent = '验证密码库密码';
               }
             });
           };
-          actions.append(keyButton, keyStatus);
+          syncActions.append(keyButton, keyStatus);
         }
       }
       for (const [title, action] of [
-        ['编辑', () => { try { edit(i); } catch (err) { status('操作失败：' + (err && err.message ? err.message : err)); } }],
-        ['测试', () => run(async () => { requireUnlocked(); await P.transfer(source, 'test'); status(source.name + '：连接成功'); }, 'source-test-' + source.id)],
+        ['编辑来源', () => { try { edit(i); } catch (err) { status('操作失败：' + (err && err.message ? err.message : err)); } }],
+        ['检查配置备份位置', () => run(async () => {
+          requireUnlocked();
+          const result = await P.transfer(source, 'test');
+          if (source.type === 'telegram') {
+            status(source.name + '：Bot 连接成功；Telegram 接口无法检查旧备份文件是否存在。', 'warn');
+          } else if (result && result.exists === true) {
+            status(source.name + '：配置备份路径上有文件；未验证文件内容或密码库密码。', 'ok');
+          } else if (result && result.exists === false) {
+            status(source.name + '：未找到配置备份路径上的文件（HTTP 404；部分服务可能用 404 隐藏权限问题）。', 'warn');
+          } else {
+            status(source.name + '：连接请求成功，但目标文件状态未确认。', 'warn');
+          }
+        }, 'source-test-' + source.id)],
         [source.enabled ? '停用配置备份' : '启用配置备份', () => run(async () => { requireUnlocked(); source.enabled = !source.enabled; await saveSources(); }, 'source-toggle-' + source.id)],
-        ['删除', () => run(async () => { requireUnlocked(); if (confirm('删除此存储源设置？如果正在用于同步，也会停止使用并删除本机同步凭据；不会删除远端文件。')) { sources.splice(i, 1); await saveSources(); } }, 'source-delete-' + source.id)]
+        ['删除来源', () => run(async () => { requireUnlocked(); if (confirm('删除此存储源设置？如果正在用于同步，也会停止使用并删除本机同步凭据；不会删除远端文件。')) { sources.splice(i, 1); await saveSources(); } }, 'source-delete-' + source.id)]
       ]) {
-        const button = document.createElement('button'); button.type = 'button'; button.className = 'btn ghost'; button.textContent = title; button.onclick = action; actions.append(button);
+        const button = document.createElement('button'); button.type = 'button'; button.className = 'btn ghost'; button.textContent = title; button.onclick = action; otherActions.append(button);
       }
       list.append(row); select.add(new Option(source.name, String(i)));
     });
@@ -353,6 +406,7 @@
     if (!result || !result.ok) throw new Error((result && result.error) || '请先启用并解锁主密码');
     configKdf = result.kdf; configKey = result.key; configRevision = result.revision || null;
     sources = result.sources.map(item => ({ ...item, id: item.id || crypto.randomUUID(), type: item.type || 'webdav' }));
+    await refreshSyncRole();
     const autoVersion = autoRequest;
     const data = await api.storage.local.get(['backupAutoKey', 'configBackupLastStatus']);
     if (epoch !== openEpoch) return;
@@ -360,7 +414,7 @@
     render(); status('存储源设置已通过主密码解锁' + (data.configBackupLastStatus ? '；上次配置备份：' + data.configBackupLastStatus.at + ' ' + data.configBackupLastStatus.text : ''));
   }
   $('backup-unlock').onclick = () => run(() => openSources(true), 'backup-open');
-  function closeSources() { openEpoch++; editorEpoch++; for (const dialog of passwordDialogs) dialog.close(); editingSource = null; sources = null; configKey = ''; configKdf = null; configRevision = null; clearSecrets(); $('backup-editor').hidden = true; render(); }
+  function closeSources() { openEpoch++; editorEpoch++; syncRoleRequest++; for (const dialog of passwordDialogs) dialog.close(); editingSource = null; sources = null; configKey = ''; configKdf = null; configRevision = null; activeSyncSourceId = null; syncGroupEnabled = null; clearSecrets(); $('backup-editor').hidden = true; render(); }
   $('backup-lock').onclick = () => { closeSources(); status('连接来源设置已关闭；自动配置备份开关不受影响'); };
   window.addEventListener('pwdmg-master-state-changed', event => {
     const detail = event.detail || {};
@@ -429,7 +483,7 @@
     } else sources.push(source);
     await saveSources();
     if (editVersion !== editorEpoch || epoch !== openEpoch) return;
-    editingSource = null; editorEpoch++; clearSecrets(); $('backup-editor').hidden = true; status('连接来源已加密保存' + (source.sharedSync ? '；如需同步密码库，可点击「设为同步源」。' : ''));
+    editingSource = null; editorEpoch++; clearSecrets(); $('backup-editor').hidden = true; status('连接来源已加密保存' + (source.sharedSync ? '；如需同步密码库，可点击「设为主同步源」。' : ''));
   }, 'backup-save-source');
   $('backup-auto').onchange = () => {
     const request = ++autoRequest;
@@ -496,5 +550,18 @@
     let text; try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch (_) { throw new Error('配置备份文件不是有效 UTF-8'); }
     await restore(text, false, undefined, assertCurrent);
   }, 'config-backup-import');
+  const storageChanges = api.storage && api.storage.onChanged;
+  if (storageChanges && typeof storageChanges.addListener === 'function') {
+    storageChanges.addListener((changes, area) => {
+      if (area !== 'local' || !changes || !changes.settings || !sources) return;
+      const before = changes.settings.oldValue || {}, after = changes.settings.newValue || {};
+      if (String(before.syncSourceId || '') === String(after.syncSourceId || '') &&
+          !!before.syncGroupEnabled === !!after.syncGroupEnabled) return;
+      const epoch = openEpoch;
+      refreshSyncRole().then(() => {
+        if (epoch === openEpoch && sources) render();
+      });
+    });
+  }
   api.storage.local.get('backupAutoKey').then(data => { if (autoRequest === 0) $('backup-auto').checked = !!data.backupAutoKey; }).catch(() => undefined);
 })();

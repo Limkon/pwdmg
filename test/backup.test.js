@@ -316,6 +316,45 @@ test('正常备份的锁删除失败后，新设备无条件回收并完成下�
   } finally { global.fetch = originalFetch; }
 });
 
+test('配置备份连接检查区分文件存在与尚未创建，并检查配置备份路径', async () => {
+  const originalFetch = global.fetch, requests = [];
+  let responseStatus = 404;
+  global.fetch = async (url, options) => {
+    requests.push({ url: String(url), method: options.method });
+    return new Response('', { status: responseStatus });
+  };
+  try {
+    const source = configSource();
+    const missing = await P.transfer(source, 'test');
+    assert.equal(missing.exists, false, 'HTTP 404 表示端点可访问，但配置备份文件尚不存在');
+    responseStatus = 200;
+    const existing = await P.transfer(source, 'test');
+    assert.equal(existing.exists, true, 'HTTP 200 表示配置备份文件存在');
+    assert.equal(requests.length, 2);
+    assert.ok(requests.every(request => request.method === 'HEAD'));
+    assert.ok(requests.every(request => request.url.endsWith('/dir/vault-config.json')),
+      '配置备份检查不得误认为检查密码库同步文件');
+  } finally { global.fetch = originalFetch; }
+});
+
+test('配置位置检查把 WebDAV 认证、HEAD 不支持和对象存储权限与密码库密码错误区分', async () => {
+  const originalFetch = global.fetch;
+  let responseStatus = 401;
+  global.fetch = async () => new Response('', { status: responseStatus });
+  try {
+    const davSource = configSource();
+    await assert.rejects(P.transfer(davSource, 'test'), /WebDAV 用户名或应用专用密码未通过认证.*不是密码库主密码错误/);
+    responseStatus = 405;
+    await assert.rejects(P.transfer(davSource, 'test'), /服务器不支持 HEAD 文件检查.*无法判断配置备份文件是否存在/);
+
+    responseStatus = 403;
+    const objectSource = {
+      id: 's3-auth', ...configSource({ type: 's3', name: 'Objects', url: undefined, bucket: 'test-bucket', region: 'us-east-1', accessKeyId: 'access', secretAccessKey: 'secret' }),
+    };
+    await assert.rejects(P.transfer(objectSource, 'test'), /S3\/R2 检查对象失败（HTTP 403）.*存储服务拒绝访问.*不是密码库主密码校验结果/);
+  } finally { global.fetch = originalFetch; }
+});
+
 test('S3/R2 配置备份与同步分别使用 pwdmg-config.json 和 pwdmg.json', async () => {
   const oldFetch = global.fetch, requests = [];
   global.fetch = async (url, options) => {
@@ -324,7 +363,8 @@ test('S3/R2 配置备份与同步分别使用 pwdmg-config.json 和 pwdmg.json',
   };
   try {
     const source = { id: 's3', ...configSource({ type: 's3', name: 'Objects', url: undefined, bucket: 'test-bucket', region: 'us-east-1', accessKeyId: 'access', secretAccessKey: 'secret', prefix: 'backup/path' }) };
-    await P.transfer(source, 'test');
+    const configCheck = await P.transfer(source, 'test');
+    assert.equal(configCheck.exists, true, 'S3 连接检查应报告配置备份对象存在');
     const sync = P.createSyncClient({ ...source, sharedSync: true });
     await sync.read();
     const urls = requests.map(item => new URL(item.url));

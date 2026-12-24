@@ -31,9 +31,13 @@
       const candidates = [], invalid = [];
       for (const row of scan.rows) {
         if (!row.exists) continue;
-        if (!row.text) { invalid.push(row); continue; }
+        if (!row.text) { invalid.push({ ...row, failureCode: 'invalid-sync-slot' }); continue; }
         let hint;
-        try { hint = crypto.inspectSyncSlot(row.text); } catch (_) { invalid.push(row); continue; }
+        try { hint = crypto.inspectSyncSlot(row.text); }
+        catch (error) {
+          invalid.push({ ...row, failureCode: error && error.code || 'invalid-sync-slot' });
+          continue;
+        }
         if (!key && !password && hint.encrypted) {
           candidates.push({ row, hint, locked: true });
           continue;
@@ -42,7 +46,13 @@
           const candidateKey = password && hint.encrypted ? await crypto.deriveKey(password, hint.envelope.kdf) : key;
           const decoded = await verify(candidateKey)(row.text);
           candidates.push({ row, hint, decoded, key: candidateKey });
-        } catch (_) { invalid.push({ ...row, hint }); }
+        } catch (error) {
+          invalid.push({
+            ...row,
+            hint,
+            failureCode: error && error.code || 'invalid-content',
+          });
+        }
       }
       candidates.sort((a, b) => b.hint.sequence - a.hint.sequence);
       for (let i = 1; i < candidates.length; i++) {
@@ -60,7 +70,19 @@
         return { exists: true, text: top.row.text, etag: top.row.text, encrypted: top.decoded.encrypted, envelope, locked: false, vault: vault.parseStrict(top.decoded.vault), key: top.key, fallback: invalid.length > 0 };
       }
       if (scan.rows.some(x => x.exists)) {
-        const err = new Error('同步历史无法验证，可能密码错误或文件损坏；已保留所有文件'); err.code = 'bad-key'; throw err;
+        const encryptedBadKeyCount = invalid.filter(row => row.hint && row.hint.encrypted && row.failureCode === 'bad-key').length;
+        const malformedCount = invalid.filter(row => !row.hint || row.failureCode === 'invalid-sync-slot').length;
+        const invalidEnvelopeCount = invalid.filter(row => row.failureCode === 'invalid-envelope').length;
+        const invalidPayloadCount = invalid.filter(row => row.hint && !['bad-key', 'invalid-sync-slot', 'invalid-envelope'].includes(row.failureCode)).length;
+        const reasons = [];
+        if (encryptedBadKeyCount) reasons.push(encryptedBadKeyCount + ' 个加密同步槽未通过主密码校验（主密码不正确，或密文已损坏；无法仅凭此校验区分）');
+        if (malformedCount) reasons.push(malformedCount + ' 个同步槽格式或完整性校验失败');
+        if (invalidEnvelopeCount) reasons.push(invalidEnvelopeCount + ' 个同步槽的加密信封或 KDF 参数无效');
+        if (invalidPayloadCount) reasons.push(invalidPayloadCount + ' 个同步槽未通过密码库内容校验');
+        const detail = reasons.length ? reasons.join('；') : '没有可读取的有效同步槽';
+        const err = new Error('同步历史无法验证：' + detail + '。远端文件未修改；请核对来源密码和文件路径，并保留所有历史槽');
+        err.code = encryptedBadKeyCount ? 'bad-key' : 'invalid-sync-history';
+        throw err;
       }
       if (!scan.legacy.exists) return { exists: false, text: '', etag: null, encrypted: false, envelope: null, locked: false, vault: vault.empty() };
       const text = scan.legacy.text;

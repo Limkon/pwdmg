@@ -22,7 +22,7 @@
 
     <main>
       <section class="card">
-        <h2>1 · 主密码加密（AES-GCM）</h2>
+        <h2>主密码与加密</h2>
         <p class="hint">
           启用后，同步存储源上的密码库文件和浏览器本地缓存都会用主密码派生的 AES-GCM 密钥加密。
           主密码不会上传、也不会被保存，<b>忘记后无法找回</b>（只能靠导出的明文备份）。
@@ -102,15 +102,20 @@
       </section>
 
       <section class="card" id="storage-section">
-        <h2>2 · 连接配置备份</h2>
+        <h2>连接来源与配置备份</h2>
         <p id="sync-source-status" class="hint" role="status"></p>
-        <p class="hint">此处只备份连接来源、同步端点及自动配置备份开关；配置文件使用主密码关联的加密密钥，不包含网站账号、密码、删除标记或密码库密文。恢复只替换连接与同步设置，不读取或覆盖密码库。请先在第 1 项启用并解锁主密码。</p>
-        <div class="row wrap"><button id="backup-unlock" class="btn" type="button">使用已解锁的主密码打开连接来源</button><button id="backup-lock" class="btn ghost" type="button">关闭连接来源设置</button></div>
-        <h3>连接来源</h3>
-        <p class="hint">连接来源用于配置备份；共享 WebDAV、S3 或 R2 来源也可单独设为密码库同步源。两种数据使用不同文件和独立历史槽位：WebDAV 密码库地址为原文件，连接配置写入独立的 -config 文件；对象存储分别使用 pwdmg.json 与 pwdmg-config.json。同步只传输密码库内容。Telegram 仅用于配置备份。</p>
+        <p class="hint">这里管理远端连接和同步来源。配置备份只包含连接设置，不含网站账号或密码；密码库内容由下方的同步功能单独管理。</p>
+        <div class="row wrap"><button id="backup-unlock" class="btn" type="button">打开来源管理</button><button id="backup-lock" class="btn ghost" type="button">关闭来源管理</button></div>
+        <h3>存储源</h3>
+        <p class="hint">WebDAV、S3 和 R2 可用于配置备份，也可用作密码库同步源；Telegram 仅支持配置备份。</p>
+        <details class="adv">
+          <summary>文件用途与安全说明</summary>
+          <p class="hint">配置备份与密码库同步使用不同文件和历史槽。WebDAV 的配置文件会在文件名后加 <code>-config</code>；对象存储分别使用 <code>pwdmg-config.json</code> 和 <code>pwdmg.json</code>。列表中的“检查配置备份位置”只检查目标路径是否有文件，不验证内容或密码库密码；密码库请使用单独的“验证密码库密码”操作。</p>
+          <p class="hint">配置恢复只替换连接与同步设置，不读取或覆盖密码库。管理来源前需要启用并解锁主密码。</p>
+        </details>
         <div class="storage-table-wrap">
           <table class="storage-table">
-            <thead><tr><th scope="col">名称</th><th scope="col">类型</th><th scope="col">配置备份状态</th><th scope="col">操作</th></tr></thead>
+            <thead><tr><th scope="col">名称</th><th scope="col">类型</th><th scope="col">用途与状态</th><th scope="col">操作</th></tr></thead>
             <tbody id="backup-sources"><tr><td colspan="4" class="storage-empty">解锁后查看存储源</td></tr></tbody>
           </table>
         </div>
@@ -135,7 +140,7 @@
           <label id="backup-shared-row" class="check"><input id="backup-shared" type="checkbox" /><span>允许作为密码库同步源（同步内容与连接配置备份使用独立文件）</span></label>
           <div class="row wrap"><button id="backup-save-source" class="btn" type="button">保存连接来源</button><button id="backup-cancel" class="btn ghost" type="button">取消</button></div>
         </div>
-        <div class="row wrap"><button id="backup-add" class="btn ghost" type="button">+ 添加连接来源</button></div>
+        <div class="row wrap"><button id="backup-add" class="btn ghost" type="button">+ 添加存储源</button></div>
         <label><span>连接配置恢复来源</span><select id="backup-source"><option value="">请选择配置备份来源</option></select></label>
         <label class="check"><input id="backup-auto" type="checkbox" /><span>连接设置变化时自动备份配置到所有启用的来源</span></label>
         <p class="hint">开启后，浏览器本机将保存可解密连接来源凭据的派生密钥；具有扩展本地数据访问权限的人也可能使用该密钥。关闭开关会清除密钥。自动配置备份不读取密码库，即使密码库锁定也可运行。共享电脑模式下启用后同样会在本机保存备份密钥。</p>
@@ -149,7 +154,7 @@
       </section>
 
       <section class="card">
-        <h2>3 · 记录与填充</h2>
+        <h2>自动记录与填充</h2>
         <!-- 闲置锁定与本机记住互斥 -->
         <div class="shared-box" style="border:1px solid var(--line);background:var(--primary-weak);border-radius:10px;padding:12px 12px 10px;margin-bottom:12px">
           <label class="check" style="padding:0 0 4px">
@@ -198,11 +203,11 @@
       </section>
 
       <section class="card">
-        <h2>4 · 同步与数据</h2>
-        <p class="hint">密码库同步与本地导入/导出只处理密码库内容；连接来源与同步端点由第 2 项独立备份。恢复第 2 项的配置不会导入、替换或同步账号数据。</p>
+        <h2>密码库同步与数据</h2>
+        <p class="hint">在此同步密码库、导入导出账号或恢复本地快照。连接来源与配置备份在上方单独管理。</p>
         <div class="sync-source-row">
-          <button id="go-storage-section" class="btn ghost" type="button">配置同步存储源</button>
-          <span id="current-sync-source" class="hint" role="status">当前同步源：检查中…</span>
+          <button id="go-storage-section" class="btn ghost" type="button">管理存储源</button>
+          <span id="current-sync-source" class="hint" role="status">当前主同步源：检查中…</span>
         </div>
         <div class="row wrap">
           <button id="btn-sync" class="btn" type="button">立即同步</button>
@@ -217,7 +222,10 @@
           <input id="import-overwrite" type="checkbox" />
           <span><b>导入时覆盖已有密码</b>：默认只新增，已存在的账号会跳过（CSV 导入时生效）</span>
         </label>
-        <p class="hint">WebDAV 密码库同步自动使用多槽历史；已有 vault.json 会尽力按文件大小优先、同大小按密码库更新时间较新的版本刷新。条件写入不可用时会保留旧副本并提示。已有旧版客户端对 vault.json 的修改不会合并回多槽历史，建议所有设备使用新版。既有历史槽不会自动加密或删除；旧副本若不满足更新优先级也会保留。</p>
+        <details class="adv">
+          <summary>同步历史与兼容性</summary>
+          <p class="hint">WebDAV 使用多槽同步历史；已有 vault.json 会尽力按文件大小优先、同大小按密码库更新时间较新的版本刷新。条件写入不可用时会保留旧副本并提示。旧版客户端对 vault.json 的新修改不会合并回多槽历史，建议所有设备使用新版。既有历史槽不会自动加密或删除。</p>
+        </details>
         <label class="check">
           <input id="opt-noifmatch" type="checkbox" />
           <span
@@ -244,7 +252,7 @@
       </section>
 
       <section class="card">
-        <h2>5 · 密码库 <span id="vault-count" class="pill"></span></h2>
+        <h2>密码库 <span id="vault-count" class="pill"></span></h2>
         <input id="search" class="search" type="search" maxlength="200" placeholder="搜索网站或用户名…" autocomplete="off" />
         <ul id="vault-list" class="vault"></ul>
         <p id="vault-empty" class="hint" hidden>密码库里还没有账号。</p>
