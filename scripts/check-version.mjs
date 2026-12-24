@@ -16,7 +16,7 @@ const { version, problems } = assertConsistent(tag);
 if (problems.length) {
   console.error('✗ 版本号不一致：');
   for (const problem of problems) console.error('  - ' + problem);
-  console.error('\n请检查 package.json、package-lock.json 与两个 manifest，版本必须固定为 1.11.0');
+  console.error('\n请检查 package.json、package-lock.json 与两个 manifest，版本必须固定为 1.11.1');
   process.exit(1);
 }
 

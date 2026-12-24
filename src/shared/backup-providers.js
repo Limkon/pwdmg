@@ -274,8 +274,8 @@
   }
   function davHttp(stage, status) {
     let hint = '';
-    if (status === 401) hint = '，请检查用户名和密码';
-    else if (status === 403) hint = '，账号可能没有操作权限';
+    if (status === 401) hint = '，服务器未接受此请求的认证；请核对 WebDAV 凭据、认证方式及目标路径授权';
+    else if (status === 403) hint = '，服务器拒绝了此操作；请检查目标路径和账号权限';
     else if (status === 404) hint = '，请检查文件路径和父目录';
     else if (status === 409) hint = '，父目录可能不存在或存在冲突';
     else if (status === 412) hint = '，条件请求不满足，文件可能已变化';
@@ -286,7 +286,7 @@
   }
   function davStage(url, method) {
     const path = new URL(url).pathname;
-    if (path.includes('.probe-')) return '条件请求探测';
+    if (path.includes('.probe-') || path.includes('-probe-')) return '条件请求探测';
     if (/(?:-sync)?-history\.lock$/.test(path)) return method === 'DELETE' ? '释放安全锁' : '访问安全锁';
     if (/(?:-sync)?-history-\d+\.[^/]+$/.test(path)) return method === 'PUT' ? '写入历史槽' : '读取历史槽';
     return '读取旧文件';
@@ -537,6 +537,16 @@
     const lock = new URL(u); lock.pathname = stem + suffix + '.lock';
     return { base, slots: urls, lock: lock.href };
   }
+  function rotationProbeUrl(paths, token) {
+    const probe = new URL(paths.slots[0]);
+    const dot = probe.pathname.lastIndexOf('.'), slash = probe.pathname.lastIndexOf('/');
+    const hasExtension = dot > slash;
+    const extension = hasExtension ? probe.pathname.slice(dot) : '';
+    const numberedStem = hasExtension ? probe.pathname.slice(0, dot) : probe.pathname;
+    if (!numberedStem.endsWith('-1')) throw new Error('无法生成同步条件探测路径');
+    probe.pathname = numberedStem.slice(0, -2) + '-probe-' + token + (extension || '.json');
+    return probe.href;
+  }
   function davAuth(source) {
     if (source.mainSync && source.authType === 'none') return '';
     if (source.mainSync && source.authType === 'bearer') return source.token ? 'Bearer ' + source.token : '';
@@ -610,6 +620,17 @@
   }
   function unsupportedCondition(message) {
     const error = new Error(message); error.code = 'unsupported-condition'; return error;
+  }
+  const conditionProbeCompatibilityStatuses = new Set([400, 401, 403, 404, 405, 409, 412, 501]);
+  function conditionProbeFailure(message, status) {
+    // These responses can mean the endpoint rejects the temporary probe path,
+    // a conditional header, or the method combination, rather than the actual
+    // vault-slot write. Main sync may retry through its version-checked
+    // compatibility path; real write/auth/network errors still fail closed.
+    if ((status >= 200 && status < 300) || conditionProbeCompatibilityStatuses.has(status)) {
+      return unsupportedCondition(message);
+    }
+    return new Error(message);
   }
   async function beforeRemoteWrite(options) {
     if (options && typeof options.beforeWrite === 'function') await options.beforeWrite();
@@ -875,31 +896,43 @@
     const auth = davAuth(source), paths = rotationUrls(source), token = crypto.randomUUID();
     const common = { Authorization: auth };
     let lockBody = createSyncLockBody('pwdmg-lock-v1', token);
-    // Probe on an isolated name *before* touching the shared lock. Some servers ignore
+    // Probe on an isolated, slot-shaped JSON name *before* touching the shared
+    // lock. Some WebDAV endpoints restrict filename suffixes or ignore
     // If-None-Match; probing the lock itself could clobber another device's lock.
-    const probe = new URL(paths.lock); probe.pathname += '.probe-' + token;
-    const probeUrl = probe.href;
+    const probeUrl = rotationProbeUrl(paths, token);
     let probeOwned = false;
     try {
       const headers = { ...common, 'If-None-Match': '*', 'Content-Type': 'application/json' };
       const first = await davFetch(probeUrl, { method: 'PUT', headers, body: lockBody });
-      if (!first.ok) throw new Error('无法验证条件创建：' + davHttp('条件请求探测', first.status));
+      if (!first.ok) throw conditionProbeFailure('无法验证条件创建：' + davHttp('条件请求探测', first.status), first.status);
       probeOwned = true;
       const second = await davFetch(probeUrl, { method: 'PUT', headers, body: lockBody });
-      if (second.status !== 412) { const message = '服务器未可靠执行条件创建（条件创建探测返回 HTTP ' + second.status + '，预期 412）'; if (second.ok) throw unsupportedCondition(message); throw new Error(message); }
+      if (second.status !== 412) {
+        const message = '服务器未可靠执行条件创建（条件创建探测返回 HTTP ' + second.status + '，预期 412）';
+        throw conditionProbeFailure(message, second.status);
+      }
       const check = await davGet(probeUrl, auth);
       if (!check.exists || check.text !== lockBody) throw new Error('无法验证条件创建，已停止备份');
       if (!check.etag || /^W\//i.test(check.etag)) throw unsupportedCondition('服务器未提供条件操作所需的强 ETag');
       const wrong = '"pwdmg-invalid-' + token + '"';
       const wrongPut = await davFetch(probeUrl, { method: 'PUT', headers: { ...common, 'If-Match': wrong, 'Content-Type': 'application/json' }, body: lockBody });
-      if (wrongPut.status !== 412) { const message = '服务器未可靠执行 If-Match（无效条件写入探测返回 HTTP ' + wrongPut.status + '，预期 412）'; if (wrongPut.ok) throw unsupportedCondition(message); throw new Error(message); }
+      if (wrongPut.status !== 412) {
+        const message = '服务器未可靠执行 If-Match（无效条件写入探测返回 HTTP ' + wrongPut.status + '，预期 412）';
+        throw conditionProbeFailure(message, wrongPut.status);
+      }
       const wrongDelete = await davFetch(probeUrl, { method: 'DELETE', headers: { ...common, 'If-Match': wrong } });
-      if (wrongDelete.status !== 412) { const message = '服务器不支持安全的条件删除（无效条件删除探测返回 HTTP ' + wrongDelete.status + '，预期 412）'; if (wrongDelete.ok || wrongDelete.status === 404) throw unsupportedCondition(message); throw new Error(message); }
+      if (wrongDelete.status !== 412) {
+        const message = '服务器不支持安全的条件删除（无效条件删除探测返回 HTTP ' + wrongDelete.status + '，预期 412）';
+        throw conditionProbeFailure(message, wrongDelete.status);
+      }
       const after = await davGet(probeUrl, auth);
       if (!after.exists || after.text !== lockBody || after.etag !== check.etag) throw new Error('条件写入校验失败，已停止备份');
       // Reject servers that reject every If-Match, not just incorrect ones.
       const correctPut = await davFetch(probeUrl, { method: 'PUT', headers: { ...common, 'If-Match': after.etag, 'Content-Type': 'application/json' }, body: lockBody });
-      if (!correctPut.ok) { const message = '服务器不支持有效的 If-Match：' + davHttp('条件写入探测', correctPut.status); if (correctPut.status === 412) throw unsupportedCondition(message); throw new Error(message); }
+      if (!correctPut.ok) {
+        const message = '服务器不支持有效的 If-Match：' + davHttp('条件写入探测', correctPut.status);
+        throw conditionProbeFailure(message, correctPut.status);
+      }
       const rewritten = await davGet(probeUrl, auth);
       if (!rewritten.exists || rewritten.text !== lockBody || !rewritten.etag || /^W\//i.test(rewritten.etag)) throw new Error('条件写入回读失败，已停止备份');
       const correctDelete = await davFetch(probeUrl, { method: 'DELETE', headers: { ...common, 'If-Match': rewritten.etag } });
@@ -908,8 +941,7 @@
         // This is our isolated, freshly read probe, not a real shared object
         // conflict. A rejected correct ETag proves the safety protocol cannot
         // be used; ordinary 412 responses on real slots remain conflicts.
-        if (correctDelete.status === 412) throw unsupportedCondition(message);
-        throw new Error(message);
+        throw conditionProbeFailure(message, correctDelete.status);
       }
       if ((await davGet(probeUrl, auth)).exists) throw new Error('条件删除探测后文件仍存在，已停止备份');
       probeOwned = false;
