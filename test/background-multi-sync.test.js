@@ -384,7 +384,7 @@ test('通过存储源设置启用同步组后可同步所有成员', async t => 
   const joined = await fake.send({type: 'sync:setMember', id: '1', enabled: true, key: session.key, revision: activated.revision});
   assert.equal(joined.ok, true, joined.error);
   let result = await fake.send({type: 'vault:sync'});
-  assert.equal(result.pending, true); assert.match(result.error, /验证同步密码/);
+  assert.equal(result.pending, true); assert.match(result.error, /验证密码库密码/);
   const missingAuthRevision = await fake.send({type: 'sync:authorizeMember', id: '1', password: 'master-password', key: session.key});
   assert.equal(missingAuthRevision.ok, false); assert.match(missingAuthRevision.error, /版本缺失/);
   const wrong = await fake.send({type: 'sync:authorizeMember', id: '1', password: 'incorrect', key: session.key, revision: joined.revision});
@@ -400,6 +400,59 @@ test('通过存储源设置启用同步组后可同步所有成员', async t => 
     const client = M.create({...source, mainSync: true}, P, C, V);
     assert.deepEqual((await client.read(key)).vault.entries.map(e => e.username).sort(), ['alice', 'remote']);
   }
+});
+
+test('验证来源主密码时区分缺失文件、明文库与密码不匹配', async t => {
+  const dav = await startWebDavServer();
+  t.after(() => dav.close());
+  const originalFetch = global.fetch;
+  global.fetch = (url, options) => {
+    const parsed = new URL(String(url));
+    if (parsed.hostname !== 'auth-source.example') throw new Error('unexpected host');
+    return originalFetch(dav.baseUrl + parsed.pathname + parsed.search, options);
+  };
+  t.after(() => { global.fetch = originalFetch; });
+
+  const fake = loadBackground();
+  const enabled = await fake.send({type: 'vault:enableEncryption', password: 'local-master-password'});
+  assert.equal(enabled.ok, true, enabled.error);
+  const initial = await fake.send({type: 'configBackup:session'});
+  const source = {
+    id: 'auth-source', name: 'auth-source', type: 'webdav', sharedSync: true, syncMember: true,
+    url: 'https://auth-source.example/vault.json', username: '', secret: '',
+  };
+  const saved = await fake.send({
+    type: 'configBackup:saveSources', sources: [source], key: initial.key, kdf: initial.kdf, revision: initial.revision,
+  });
+  assert.equal(saved.ok, true, saved.error);
+  const session = await fake.send({type: 'configBackup:session'});
+  const authorize = password => fake.send({
+    type: 'sync:authorizeMember', id: source.id, password, key: session.key, revision: session.revision,
+  });
+
+  dav.seed('/vault-config.json', JSON.stringify({ format: 'pwdmg-config', version: 1 }));
+  const missing = await authorize('source-password');
+  assert.equal(missing.ok, false);
+  assert.match(missing.error, /未找到密码库同步文件/);
+  assert.doesNotMatch(missing.error, /没有可验证的加密密码库/);
+
+  dav.seed('/vault.json', V.serialize(V.empty()));
+  const plaintext = await authorize('source-password');
+  assert.equal(plaintext.ok, false);
+  assert.match(plaintext.error, /明文或不是加密密码库/);
+
+  const sourceKdf = C.createKdf(10000);
+  const sourceKey = await C.deriveKey('correct-source-password', sourceKdf);
+  const vault = V.upsert(V.empty(), {url: 'https://remote.example', username: 'remote', password: 'pw'}).vault;
+  const envelope = C.serializeEnvelope(await C.encryptText(V.serialize(vault), sourceKey, sourceKdf));
+  dav.seed('/vault.json', envelope);
+  const wrongPassword = await authorize('wrong-source-password');
+  assert.equal(wrongPassword.ok, false);
+  assert.match(wrongPassword.error, /主密码不正确/);
+
+  const verified = await authorize('correct-source-password');
+  assert.equal(verified.ok, true, verified.error);
+  assert.ok(verified.sources[0].syncReadKey, '验证成功后只保存可加密保护的派生读取密钥');
 });
 
 test('多源替换恢复：离线来源恢复后生成删除标记并继续，重启不丢恢复意图', async t => {

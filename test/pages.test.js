@@ -470,7 +470,7 @@ test('设置页：保留已有连接配置并渲染密码库', { skip }, async (
 
   window.confirm = () => true;
   window.document.getElementById('btn-pull').click();
-  await until(() => /尚未配置同步源/.test(window.document.getElementById('sync-status').textContent), '显示主同步配置提示');
+  await until(() => /尚未配置主同步源/.test(window.document.getElementById('sync-status').textContent), '显示主同步配置提示');
 
   dom.window.close();
 });
@@ -1059,6 +1059,7 @@ function bootBackupSettings(overrides) {
   window.chrome = chrome;
   window.browser = undefined;
   window.eval(SHARED.api);
+  window.eval(SHARED.store);
   window.PwdmgBackupProviders = {};
   window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   window.HTMLDialogElement.prototype.close = function () {
@@ -1200,7 +1201,7 @@ test('设置页：连接配置备份与密码库同步分区，且不再显示�
   const document = dom.window.document;
   const cards = [...document.querySelectorAll('main > section.card')];
   assert.deepEqual(cards.map((card) => card.querySelector('h2').textContent.trim().replace(/\s+/g, ' ')), [
-    '1 · 主密码加密（AES-GCM）', '2 · 连接配置备份', '3 · 记录与填充', '4 · 同步与数据', '5 · 密码库',
+    '主密码与加密', '连接来源与配置备份', '自动记录与填充', '密码库同步与数据', '密码库',
   ]);
   assert.equal(document.querySelector('#wd-url'), null);
   assert.equal(document.querySelector('#main-webdav'), null);
@@ -1324,20 +1325,20 @@ test('同步与数据展示当前源名称，兼容原有源与未配置状态',
   const label = d.getElementById('current-sync-source');
   await until(() => label.textContent.includes('解锁后显示名称'), '旧源名称提示');
   w.dispatchEvent(new w.CustomEvent('pwdmg-backup-sources-updated', { detail: [{ id: 'other', name: 'Other' }, { id: 'id-1', name: 'S1' }] }));
-  assert.equal(label.textContent, '当前同步源：S1');
+  assert.equal(label.textContent, '当前主同步源：S1');
   w.dispatchEvent(new w.CustomEvent('pwdmg-backup-sources-updated', { detail: [{ id: 'id-1', name: '<b>新名称</b>' }] }));
-  assert.equal(label.textContent, '当前同步源：<b>新名称</b>'); assert.equal(label.querySelector('b'), null);
+  assert.equal(label.textContent, '当前主同步源：<b>新名称</b>'); assert.equal(label.querySelector('b'), null);
   w.dispatchEvent(new w.CustomEvent('pwdmg-backup-sources-updated', { detail: null }));
   assert.match(label.textContent, /解锁后显示名称/);
   storage.settings = { syncSourceId: 'id-2', syncSourceName: '云端', webdavUrl: 'https://example.com/vault.json' };
   w.dispatchEvent(new w.Event('pwdmg-sync-settings-changed'));
-  await until(() => label.textContent === '当前同步源：云端', '新源名称');
+  await until(() => label.textContent === '当前主同步源：云端', '新主同步源名称');
   storage.settings = { webdavUrl: 'https://example.com/vault.json' };
   w.dispatchEvent(new w.Event('pwdmg-sync-settings-changed'));
-  await until(() => label.textContent === '当前同步源：原 WebDAV 同步连接', '旧版 WebDAV');
+  await until(() => label.textContent === '当前主同步源：原 WebDAV 同步连接', '旧版 WebDAV');
   storage.settings = {};
   w.dispatchEvent(new w.Event('pwdmg-sync-settings-changed'));
-  await until(() => label.textContent === '当前同步源：未配置', '未配置');
+  await until(() => label.textContent === '当前主同步源：未配置', '未配置');
   dom.window.close();
 });
 
@@ -1449,7 +1450,7 @@ test('弹窗收到密码库存储变更时重新读取其他页面的更新', { 
   w.close();
 });
 
-test('设置页：验证同步密码显示进行状态、错误原因和成功结果', { skip }, async () => {
+test('设置页：验证密码库密码显示进行状态、错误原因和成功结果', { skip }, async () => {
   const source = {
     id: 'remote-source', name: '远端 WebDAV', type: 'webdav', enabled: true,
     sharedSync: true, syncMember: true, syncConsent: true,
@@ -1458,7 +1459,8 @@ test('设置页：验证同步密码显示进行状态、错误原因和成功�
   let authorizeCount = 0, releaseFirstAuthorization, markAuthorizationStarted;
   const firstAuthorizationStarted = new Promise(resolve => { markAuthorizationStarted = resolve; });
   const firstAuthorization = new Promise(resolve => { releaseFirstAuthorization = resolve; });
-  const { dom } = bootBackupSettings({ storage: {}, sendMessage: async message => {
+  const storage = { settings: { syncSourceId: 'another-source', syncGroupEnabled: true } };
+  const { dom, calls } = bootBackupSettings({ storage, sendMessage: async message => {
     if (message.type === 'configBackup:session') {
       return { ok: true, key: 'config-key', kdf: {}, revision: 'rev-1', sources: [source] };
     }
@@ -1481,21 +1483,46 @@ test('设置页：验证同步密码显示进行状态、错误原因和成功�
   };
   try {
     document.getElementById('backup-unlock').click();
-    await until(() => Array.from(document.querySelectorAll('.storage-row-actions button')).some(button => button.textContent === '验证同步密码'), '显示验证同步密码按钮');
+    await until(() => Array.from(document.querySelectorAll('.storage-row-actions button')).some(button => button.textContent === '验证密码库密码'), '显示验证密码库密码按钮');
     await until(() => document.getElementById('backup-status').textContent.includes('通过主密码解锁'), '打开连接来源设置');
+    let sourceRow = document.querySelector('[data-source-id="remote-source"]');
+    assert.match(sourceRow.querySelector('.source-status').textContent, /配置备份：已启用/);
+    assert.match(sourceRow.querySelector('.source-status').textContent, /同步组成员/);
+    storage.settings = { syncSourceId: 'remote-source', syncGroupEnabled: true };
+    for (const listener of calls.storageListeners) {
+      listener({ settings: { oldValue: { syncSourceId: 'another-source' }, newValue: storage.settings } }, 'local');
+    }
+    await until(() => document.querySelector('[data-source-id="remote-source"] .source-status').textContent.includes('当前主同步源'), '外部同步设置变化后更新来源角色');
+    sourceRow = document.querySelector('[data-source-id="remote-source"]');
+    const otherActions = sourceRow.querySelector('.source-more-actions');
+    assert.equal(otherActions.querySelector('summary').textContent, '其他操作');
+    assert.equal(otherActions.open, false, '次要的配置管理操作默认折叠');
+    assert.ok(sourceRow.querySelector('.source-sync-actions button'), '主同步操作应保持直接可见');
+    assert.equal(sourceRow.querySelector('.source-sync-actions').textContent.includes('检查配置备份位置'), false);
+    otherActions.open = true;
+    for (const title of ['编辑来源', '检查配置备份位置', '停用配置备份', '删除来源']) {
+      assert.ok(Array.from(otherActions.querySelectorAll('button')).some(button => button.textContent === title), '其他操作区应包含' + title);
+    }
+    const checkBackup = Array.from(otherActions.querySelectorAll('button')).find(button => button.textContent === '检查配置备份位置');
+    assert.ok(checkBackup, '连接测试需明确标记检查的是配置备份位置');
+    window.PwdmgBackupProviders.transfer = async () => ({ exists: false });
+    checkBackup.click();
+    await until(() => document.getElementById('backup-status').textContent.includes('未找到配置备份路径上的文件'), '区分连接可用与备份文件不存在');
+    assert.equal(document.getElementById('backup-status').dataset.state, 'warn');
 
-    let keyButton = Array.from(document.querySelectorAll('.storage-row-actions button')).find(button => button.textContent === '验证同步密码');
+    let keyButton = Array.from(document.querySelectorAll('.storage-row-actions button')).find(button => button.textContent === '验证密码库密码');
     keyButton.click();
     await submitPassword('wrong-password');
     await firstAuthorizationStarted;
-    assert.match(document.getElementById('backup-status').textContent, /正在验证/);
+    assert.match(document.getElementById('backup-status').textContent, /正在读取“远端 WebDAV”的WebDAV 密码库同步文件并验证主密码/);
     assert.equal(keyButton.disabled, true, '验证期间按钮应禁用，避免重复提交');
-    assert.match(document.querySelector('.backup-action-status').textContent, /正在连接来源并验证/);
+    assert.match(document.querySelector('.backup-action-status').textContent, /正在读取WebDAV 密码库同步文件并校验输入的来源主密码/);
 
-    releaseFirstAuthorization({ ok: false, error: '同步历史无法验证，可能密码错误或文件损坏' });
+    releaseFirstAuthorization({ ok: false, error: '读取并验证WebDAV 密码库同步文件失败：同步历史无法验证：1 个加密同步槽未通过主密码校验（主密码不正确，或密文已损坏；无法仅凭此校验区分）。远端文件未修改；请核对来源密码和文件路径，并保留所有历史槽' });
     await until(() => document.getElementById('backup-status').textContent.includes('验证失败'), '显示验证失败原因');
-    assert.match(document.getElementById('backup-status').textContent, /可能密码错误或文件损坏/);
-    assert.match(document.querySelector('.backup-action-status').textContent, /可能密码错误或文件损坏/);
+    assert.match(document.getElementById('backup-status').textContent, /1 个加密同步槽未通过主密码校验/);
+    assert.match(document.getElementById('backup-status').textContent, /无法仅凭此校验区分/);
+    assert.match(document.querySelector('.backup-action-status').textContent, /主密码不正确，或密文已损坏/);
     assert.equal(keyButton.disabled, false, '失败后应允许重试');
 
     keyButton.click();

@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-export const FIXED_VERSION = '1.10.0';
+export const FIXED_VERSION = '1.11.0';
 export const PACKAGE_JSON = path.join(ROOT, 'package.json');
 export const LOCKFILE = path.join(ROOT, 'package-lock.json');
 export const MANIFESTS = [

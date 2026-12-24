@@ -346,6 +346,32 @@
     u.pathname = path.slice(0, dot) + '-config' + path.slice(dot);
     return u.href;
   }
+  function objectHttpFailure(method, status) {
+    const action = method === 'HEAD' ? '检查对象' : method === 'GET' ? '读取对象' : method === 'PUT' ? '写入对象' : method === 'DELETE' ? '删除对象' : '访问对象';
+    let reason;
+    if (status === 401) reason = '访问密钥认证未通过，请核对 Access Key、Secret、Endpoint 和 Region；这不是密码库主密码校验结果';
+    else if (status === 403) reason = '存储服务拒绝访问，请核对 Bucket/Prefix 权限、Access Key/Secret、Endpoint 和 Region；这不是密码库主密码校验结果';
+    else if (status === 400) reason = '请求参数或签名被拒绝，常见原因是 Region、Endpoint 或系统时间不匹配';
+    else if (status === 301 || status === 302 || status === 307 || status === 308) reason = '服务端要求重定向；扩展不会跟随重定向，请填写正确的 S3/R2 Endpoint 和 Region';
+    else if ((status === 405 || status === 501) && method === 'HEAD') reason = '此端点不支持 HEAD 文件检查，无法判断对象是否存在；这不代表密码库主密码错误';
+    else if (status === 404) reason = '目标对象不存在，请核对 Bucket/Prefix，或先创建配置备份';
+    else if (status >= 500) reason = '存储服务暂时出错，请检查服务状态后重试';
+    else reason = '请检查 S3/R2 端点配置和对象权限';
+    const error = new Error('S3/R2 ' + action + '失败（HTTP ' + status + '）：' + reason);
+    error.code = status === 401 || status === 403 ? 'storage-auth' : 'storage-http';
+    error.status = status;
+    return error;
+  }
+  function objectNetworkFailure(method, cause) {
+    const action = method === 'HEAD' ? '检查对象' : method === 'GET' ? '读取对象' : method === 'PUT' ? '写入对象' : method === 'DELETE' ? '删除对象' : '访问对象';
+    const reason = cause && (cause.name === 'AbortError' || cause.name === 'TimeoutError')
+      ? '请求超过 15 秒仍未完成，请检查网络及服务状态'
+      : '网络/TLS 连接失败，或端点重定向、浏览器扩展访问权限受阻；请核对 Endpoint 并确认扩展获准访问该主机';
+    const suffix = method === 'PUT' || method === 'DELETE' ? '；远端结果未确认，重试前请先检查对象状态' : '；未能确认对象状态';
+    const error = new Error('S3/R2 ' + action + '网络请求失败：' + reason + suffix);
+    error.code = 'storage-network';
+    return error;
+  }
   async function s3(source, method, body, options) {
     if (method === 'PUT' && (typeof body !== 'string' || encoder.encode(body).length > limit)) throw new Error('对象内容无效或超过 10 MB，已停止写入');
     const base = endpoint(source);
@@ -370,15 +396,21 @@
       else if (options.createOnly) headers['if-none-match'] = '*';
     }
     if (method === 'PUT' && options && typeof options.beforeWrite === 'function') await options.beforeWrite();
-    const response = await fetchSafe(url.href, { method, headers, body: body == null ? undefined : body });
+    let response;
+    try { response = await fetchSafe(url.href, { method, headers, body: body == null ? undefined : body }); }
+    catch (error) {
+      if (error && (error.name === 'AbortError' || error.name === 'TimeoutError' || error instanceof TypeError)) throw objectNetworkFailure(method, error);
+      throw error;
+    }
     if (options && (options.sync || options.backupObject) && method === 'GET' && response.status === 404) return { exists: false, text: '', etag: null };
     if (options && options.syncLock && method === 'DELETE' && response.status === 404) return {};
     if (response.status === 412 || (options && (options.sync || options.backupObject) && response.status === 409)) {
       const err = new Error('对象已被其他设备修改（HTTP ' + response.status + '）'); err.code = 'conflict'; throw err;
     }
-    if (!response.ok && !(method === 'HEAD' && response.status === 404)) throw new Error('S3 请求失败（HTTP ' + response.status + '）');
+    if (!response.ok && !(method === 'HEAD' && response.status === 404)) throw objectHttpFailure(method, response.status);
     const etag = response.headers.get('etag');
     const lastModified = response.headers.get('last-modified');
+    if (method === 'HEAD') return { exists: response.status !== 404, etag, lastModified };
     if (options && (options.sync || options.backupObject)) return method === 'GET' ? { exists: true, text: await readLimited(response), etag, etagWeak: /^W\//i.test(etag || ''), lastModified } : { etag };
     return method === 'GET' ? { text: await readLimited(response) } : {};
   }
@@ -1022,6 +1054,26 @@
     }
     return { warning: completed ? releaseWarning : '' };
   }
+  function webdavTransferHttpFailure(method, status) {
+    const label = method === 'HEAD' ? '检查配置备份路径' : method === 'GET' ? '读取配置备份' : '访问配置备份';
+    let reason;
+    if (status === 401) reason = 'WebDAV 用户名或应用专用密码未通过认证；请检查 WebDAV 凭据，这不是密码库主密码错误';
+    else if (status === 403) reason = 'WebDAV 服务拒绝访问；请检查目录/文件权限和账号授权，这不是密码库主密码错误';
+    else if ((status === 405 || status === 501) && method === 'HEAD') reason = '服务器不支持 HEAD 文件检查，无法判断配置备份文件是否存在；这不代表密码库主密码错误';
+    else if (status === 404 && method === 'GET') reason = '未找到独立的 -config 配置备份文件；这与密码库同步文件分开存放，请先执行配置备份';
+    else if (status === 404) reason = '目标路径不存在，请检查 WebDAV 文件地址及父目录';
+    else if (status === 409) reason = '父目录可能不存在或服务器报告路径冲突';
+    else if (status >= 500) reason = 'WebDAV 服务暂时出错，请检查服务状态后重试';
+    else reason = '请检查 WebDAV 文件地址、账号权限和服务器响应';
+    return new Error('WebDAV ' + label + '失败（HTTP ' + status + '）：' + reason);
+  }
+  function webdavTransferNetworkFailure(method, cause) {
+    const label = method === 'HEAD' ? '检查配置备份路径' : '读取配置备份';
+    const reason = cause && (cause.name === 'AbortError' || cause.name === 'TimeoutError')
+      ? '请求超过 15 秒仍未完成，请检查网络及服务状态'
+      : '网络/TLS 连接失败，或浏览器扩展访问权限、服务器重定向受到阻止；请核对 HTTPS 地址和扩展站点访问权限';
+    return new Error('WebDAV ' + label + '网络请求失败：' + reason + '；本次未能确认目标文件状态');
+  }
   async function transfer(source, action, body, options) {
     validate(source);
     if (!['test', 'backup', 'restore'].includes(action)) throw new Error('不支持的操作');
@@ -1035,8 +1087,15 @@
     const auth = btoa(String.fromCharCode(...encoder.encode((source.username || '') + ':' + (source.secret || ''))));
     const url = configUrl(source.url);
     if (action === 'backup') throw new Error('WebDAV 备份必须使用安全历史轮换');
-    const response = await fetchSafe(url, { method, headers: { Authorization: 'Basic ' + auth, ...(body != null ? { 'Content-Type': 'application/json' } : {}) }, body: body == null ? undefined : body }, undefined, true);
-    if (!response.ok && !(method === 'HEAD' && response.status === 404)) throw new Error('WebDAV 请求失败（HTTP ' + response.status + '）');
+    let response;
+    try {
+      response = await fetchSafe(url, { method, headers: { Authorization: 'Basic ' + auth, ...(body != null ? { 'Content-Type': 'application/json' } : {}) }, body: body == null ? undefined : body }, undefined, true);
+    } catch (error) {
+      if (error && (error.name === 'AbortError' || error.name === 'TimeoutError' || error instanceof TypeError)) throw webdavTransferNetworkFailure(method, error);
+      throw error;
+    }
+    if (!response.ok && !(method === 'HEAD' && response.status === 404)) throw webdavTransferHttpFailure(method, response.status);
+    if (method === 'HEAD') return { exists: response.status !== 404 };
     return method === 'GET' ? { text: await readLimited(response) } : {};
   }
   function createSyncClient(source) {
