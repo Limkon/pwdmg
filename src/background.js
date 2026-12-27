@@ -3696,10 +3696,15 @@
         const unencryptedVaultMessage = source.type === 'webdav'
           ? '已找到远端文件，但它是明文或不是加密密码库；请确认该 WebDAV 地址指向密码库，而不是 -config 配置备份或旧明文文件。'
           : '已找到远端对象，但内容不是有效的加密密码库信封；可能是配置备份、旧明文库或服务器返回的网页/错误文档。请检查 pwdmg.json；配置备份对象 pwdmg-config.json 不能用于此验证。';
+        const verificationError = (message, code) => {
+          const error = new Error(message);
+          error.code = code;
+          return error;
+        };
         const requireEncryptedVault = candidate => {
-          if (!candidate || !candidate.exists) throw new Error(missingVaultMessage);
-          if (!candidate.encrypted) throw new Error(unencryptedVaultMessage);
-          if (!candidate.key || !candidate.vault) throw new Error('远端加密文件未能解密为有效密码库；请检查文件完整性。');
+          if (!candidate || !candidate.exists) throw verificationError(missingVaultMessage, 'source-not-found');
+          if (!candidate.encrypted) throw verificationError(unencryptedVaultMessage, 'source-unencrypted');
+          if (!candidate.key || !candidate.vault) throw verificationError('远端加密文件未能解密为有效密码库；请检查文件完整性。', 'invalid-source-vault');
           return candidate.key;
         };
         const validationTarget = source.type === 'webdav' ? 'WebDAV 密码库同步文件' : 'S3/R2 密码库对象';
@@ -3713,7 +3718,7 @@
             derived = requireEncryptedVault(remote);
           } else {
             remote = await g.PwdmgBackupProviders.createSyncClient(source).read();
-            if (!remote || !remote.exists) throw new Error(missingVaultMessage);
+            if (!remote || !remote.exists) throw verificationError(missingVaultMessage, 'source-not-found');
             const envelope = Crypto.parseEnvelope(remote.text);
             if (!envelope) throw new Error(unencryptedVaultMessage);
             derived = await Crypto.deriveKey(password, envelope.kdf);
@@ -3721,7 +3726,7 @@
             try { plaintext = await Crypto.decryptText(envelope, derived); }
             catch (error) {
               if (error && error.code === 'bad-key') {
-                throw new Error('已读取到有效的加密信封，但输入的主密码无法通过 AES-GCM 校验；主密码可能不正确，或文件数据已损坏，无法仅凭此校验区分。');
+                throw verificationError('已读取到有效的加密信封，但当前输入未能解密远端文件；可能是远端密钥/版本不同或文件数据已损坏，无法仅凭此结果判断密码是否正确。', 'bad-key');
               }
               throw error;
             }
@@ -3729,8 +3734,12 @@
             catch (error) { throw new Error('加密信封已通过密码校验，但解密内容不是有效密码库：' + errText(error)); }
           }
         } catch (error) {
-          const wrapped = new Error('读取并验证' + validationTarget + '失败：' + errText(error));
-          if (error && error.code) wrapped.code = error.code;
+          const rawDetail = errText(error);
+          const detail = error && error.code === 'bad-key'
+            ? rawDetail.replace(/主密码不正确，或(?:文件|密文)已损坏/g, '当前输入未能通过远端密文校验（可能是密码不匹配或密文损坏；无法仅凭此结果判断密码是否正确）')
+            : rawDetail;
+          const wrapped = new Error('读取并验证' + validationTarget + '失败：' + detail);
+          wrapped.code = (error && error.code) || 'source-verification';
           throw wrapped;
         }
         const raw = await Crypto.exportKey(derived);
@@ -4341,7 +4350,11 @@
         : ['credential:capture', 'credential:pending', 'credential:resolvePending'].includes(type) ? serializePending(() => handler(message, sender))
           : handler(message, sender))
       .then((result) => sendResponse(result || { ok: true }))
-      .catch((err) => sendResponse({ ok: false, error: errText(err) }));
+      .catch((err) => sendResponse({
+        ok: false,
+        error: errText(err),
+        ...(type === 'sync:authorizeMember' && err && typeof err.code === 'string' ? { code: err.code } : {}),
+      }));
     return true;
   });
 

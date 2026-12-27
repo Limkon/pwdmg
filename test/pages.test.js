@@ -1470,7 +1470,8 @@ test('设置页：验证密码库密码显示进行状态、错误原因和成�
         markAuthorizationStarted();
         return firstAuthorization;
       }
-      return { ok: true, sources: [source], revision: 'rev-2' };
+      if (authorizeCount === 2) return { ok: true, sources: [source], revision: 'rev-2' };
+      return { ok: false, code: 'source-not-found', error: '读取并验证WebDAV 密码库同步文件失败：未找到密码库同步文件（来源地址对应的文件或 -sync-history 历史槽）' };
     }
     return { ok: true };
   } });
@@ -1518,12 +1519,14 @@ test('设置页：验证密码库密码显示进行状态、错误原因和成�
     assert.equal(keyButton.disabled, true, '验证期间按钮应禁用，避免重复提交');
     assert.match(document.querySelector('.backup-action-status').textContent, /正在读取WebDAV 密码库同步文件并校验输入的来源主密码/);
 
-    releaseFirstAuthorization({ ok: false, error: '读取并验证WebDAV 密码库同步文件失败：同步历史无法验证：1 个加密同步槽未通过主密码校验（主密码不正确，或密文已损坏；无法仅凭此校验区分）。远端文件未修改；请核对来源密码和文件路径，并保留所有历史槽' });
-    await until(() => document.getElementById('backup-status').textContent.includes('验证失败'), '显示验证失败原因');
-    assert.match(document.getElementById('backup-status').textContent, /1 个加密同步槽未通过主密码校验/);
-    assert.match(document.getElementById('backup-status').textContent, /无法仅凭此校验区分/);
-    assert.match(document.querySelector('.backup-action-status').textContent, /主密码不正确，或密文已损坏/);
-    assert.equal(keyButton.disabled, false, '失败后应允许重试');
+    releaseFirstAuthorization({ ok: false, code: 'bad-key', error: '读取并验证WebDAV 密码库同步文件失败：同步历史无法验证：1 个加密同步槽未能通过当前输入的密码校验（可能是密码不匹配、远端密钥不同或密文已损坏；仅凭此结果无法判断密码是否正确）。远端文件未修改；请核对来源密码和文件路径，并保留所有历史槽' });
+    await until(() => document.getElementById('backup-status').textContent.includes('密码库密码尚未验证'), '显示非致命验证状态');
+    assert.equal(document.getElementById('backup-status').dataset.state, 'warn');
+    assert.match(document.getElementById('backup-status').textContent, /没有执行同步或改写远端数据/);
+    assert.match(document.querySelector('.backup-action-status').textContent, /输入未能通过远端密文校验/);
+    assert.match(document.querySelector('.backup-action-status').textContent, /无法判断密码是否正确/);
+    assert.match(document.querySelector('.backup-action-status').textContent, /1 个加密同步槽未能通过当前输入的密码校验/);
+    assert.equal(keyButton.disabled, false, '提示后应允许重试');
 
     keyButton.click();
     await submitPassword('correct-password');
@@ -1531,6 +1534,15 @@ test('设置页：验证密码库密码显示进行状态、错误原因和成�
     assert.equal(authorizeCount, 2);
     assert.match(document.getElementById('backup-status').textContent, /原密码不会保存/);
     assert.match(document.querySelector('.backup-action-status').textContent, /验证成功.*原密码不会保存/);
+
+    keyButton = Array.from(document.querySelectorAll('.storage-row-actions button')).find(button => button.textContent === '验证密码库密码');
+    keyButton.click();
+    await submitPassword('unused-password');
+    await until(() => document.getElementById('backup-status').textContent.includes('密码库密码尚未验证'), '未找到同步文件时显示非错误提示');
+    assert.equal(document.getElementById('backup-status').dataset.state, 'warn');
+    assert.match(document.querySelector('.backup-action-status').textContent, /未找到此来源地址对应的密码库文件或同步历史槽/);
+    assert.doesNotMatch(document.getElementById('backup-status').textContent, /验证失败|密码不正确/);
+    assert.equal(authorizeCount, 3);
   } finally { dom.window.close(); }
 });
 

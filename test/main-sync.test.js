@@ -133,8 +133,9 @@ test('同步历史验证失败时说明是主密码校验失败还是同步槽�
     dav.seed(paths.slots[0], slot);
     await assert.rejects(sync.read(null, 'wrong source password'), error => {
       assert.equal(error.code, 'bad-key');
-      assert.match(error.message, /1 个加密同步槽未通过主密码校验/);
-      assert.match(error.message, /主密码不正确，或密文已损坏/);
+      assert.match(error.message, /1 个加密同步槽未能通过当前输入的密码校验/);
+      assert.match(error.message, /可能是密码不匹配、远端密钥不同或密文已损坏/);
+      assert.match(error.message, /无法判断密码是否正确/);
       assert.match(error.message, /远端文件未修改/);
       return true;
     });

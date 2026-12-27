@@ -228,6 +228,18 @@
           keyStatus.setAttribute('role', 'status');
           keyStatus.setAttribute('aria-live', 'polite');
           keyStatus.hidden = true;
+          const showVerificationPending = (message, code) => {
+            const summary = code === 'source-not-found'
+              ? '未找到此来源地址对应的密码库文件或同步历史槽；当前没有文件可供密码校验。'
+              : code === 'bad-key'
+                ? '输入未能通过远端密文校验；可能是远端密钥/版本不同或文件损坏，不能据此判断密码错误。'
+                : code === 'source-unencrypted'
+                  ? '远端文件不是加密密码库，因此无法验证来源主密码。'
+                  : '目前无法验证此来源密码；这不等于密码错误。';
+            const detail = String(message || '').replace(/^读取并验证[^：]*失败：/, '');
+            actionStatus(keyStatus, summary + (detail ? ' 详情：' + detail : ''), 'warn');
+            status('来源“' + source.name + '”密码库密码尚未验证。本次没有执行同步或改写远端数据；只有密码库同步实际失败时才会显示同步错误。', 'warn');
+          };
           keyButton.onclick = () => {
             if (keyButton.disabled) return;
             keyButton.disabled = true;
@@ -250,16 +262,17 @@
               status('正在读取“' + source.name + '”的' + validationTarget + '并验证主密码…', 'pending');
               const result = await sendMessage({ type: 'sync:authorizeMember', id: source.id, password, key: configKey, revision: configRevision });
               if (epoch !== openEpoch) return;
-              if (!result || !result.ok) throw new Error((result && result.error) || '无法验证来源密码');
+              if (!result || !result.ok) {
+                showVerificationPending((result && result.error) || '无法验证来源密码', result && result.code);
+                return;
+              }
               sources = result.sources; configRevision = result.revision; render();
               const updatedRow = Array.from($('backup-sources').querySelectorAll('tr')).find(row => row.dataset.sourceId === source.id);
               const updatedStatus = updatedRow && updatedRow.querySelector('.backup-action-status');
               if (updatedStatus) actionStatus(updatedStatus, '来源密码验证成功，将自动读取并合并；原密码不会保存。', 'ok');
               status('来源密码验证成功，将自动读取并合并；原密码不会保存。', 'ok');
             }, 'sync-authorize-' + source.id, error => {
-              const message = error && error.message ? error.message : String(error);
-              actionStatus(keyStatus, '验证失败：' + message, 'error');
-              status('来源“' + source.name + '”验证失败：' + message, 'error');
+              showVerificationPending(error && error.message ? error.message : String(error), error && error.code);
             }).finally(() => {
               if (keyButton.isConnected) {
                 keyButton.disabled = false;
