@@ -117,6 +117,19 @@
     };
   }
 
+  // KDF metadata is persisted both beside local ciphertext and in remote
+  // envelopes. Compare the normalized algorithm parameters, not JSON property
+  // order or incidental extra fields.
+  function sameKdf(left, right) {
+    try {
+      const a = normalizeKdf(left), b = normalizeKdf(right);
+      return a.name === b.name && a.hash === b.hash &&
+        a.iterations === b.iterations && a.salt === b.salt;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /** 由主密码派生 AES-GCM-256 密钥 */
   async function deriveKey(password, kdf) {
     const params = normalizeKdf(kdf);
@@ -307,6 +320,7 @@
     deriveKey,
     createKdf,
     normalizeKdf,
+    sameKdf,
     encryptText,
     decryptText,
     parseEnvelope,

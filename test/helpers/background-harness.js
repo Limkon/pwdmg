@@ -114,11 +114,14 @@ function createFakeBrowserApi() {
   function send(message, sender) {
     return new Promise((resolve) => {
       let settled = false;
+      let timeout = null;
       const sendResponse = (value) => {
         if (settled) return;
         settled = true;
+        if (timeout) clearTimeout(timeout);
         resolve(value);
       };
+      timeout = setTimeout(() => sendResponse(null), 4000);
       try {
         const source = sender || {id: api.runtime.id};
         for (const fn of listeners.message) {
@@ -128,7 +131,6 @@ function createFakeBrowserApi() {
         sendResponse({ ok: false, error: String(err && err.message ? err.message : err) });
         return;
       }
-      setTimeout(() => sendResponse(null), 4000);
     });
   }
 

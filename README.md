@@ -335,12 +335,15 @@ WebDAV 上的 `vault.json` 就是密码库同步数据，所以扩展在写入�
 ```bash
 npm run check        # 语法 + JSON 校验
 npm test             # 单元 / 集成 / DOM 测试
+npm run test:sync-repro # 本机 loopback WebDAV 双设备同步与槽校验故障复现（仅合成数据）
 npm run build        # 生成 dist/chrome、dist/firefox 及 zip
 npm run verify       # 上面三步一起跑
 npm run release      # 校验 + 测试 + 打包 + 校验和（见「打包与发布」）
 npm run version:check# 只检查三处版本号是否一致
 npm run icons        # 重新生成 icons/*.png
 ```
+
+`npm run test:sync-repro` 使用真实后台同步逻辑、模拟浏览器存储和只绑定 `127.0.0.1` 的内存 WebDAV：先走两台设备的加密同步，再分别验证一次性读取异常可重读恢复，以及持久损坏的合成密文槽会停止写入并保留本机数据。所有账号均为测试合成值，不连接真实远端；故障注入只能证明相似报错在该模型下可复现，不能据此认定 W0 根因。
 
 - 测试默认零依赖；安装 `jsdom`（`npm install`）后会额外运行内容脚本与页面测试：
 

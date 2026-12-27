@@ -1447,7 +1447,7 @@ test('待确认密码会话写入失败不会假称成功或将旧提示当作�
   assert.equal(current.pending.password, 'one'); assert.equal(current.pendingToken, first.pendingToken);
 });
 
-test('启用加密会话密钥写入失败不会报告成功并提示状态不确定', async () => {
+test('启用加密时会话密钥写入失败仍保留已提交密文，可用新主密码恢复', async () => {
   const fake = loadBackground();
   await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.com', username: 'alice', password: 'saved' } });
   const set = fake.api.storage.session.set;
@@ -1456,8 +1456,18 @@ test('启用加密会话密钥写入失败不会报告成功并提示状态不�
   try { result = await fake.send({ type: 'vault:enableEncryption', password: 'master-password' }); }
   finally { fake.api.storage.session.set = set; }
   assert.equal(result.ok, false); assert.match(result.error, /无法保存会话密钥/);
-  assert.match(result.error, /加密结果未确认/);
-  assert.equal(fake.store.get('vaultCache').vault.entries[0].password, 'saved');
+  assert.match(result.error, /本地密码库已加密/);
+  const record = fake.store.get('vaultCache');
+  assert.ok(record.cipher);
+  assert.equal(record.vault, undefined);
+  assert.doesNotMatch(JSON.stringify(record), /saved/);
+  const key = await Crypto.deriveKey('master-password', record.cipher.kdf);
+  assert.equal(JSON.parse(await Crypto.decryptText(record.cipher, key)).entries[0].password, 'saved');
+
+  const restarted = loadBackground({ store: fake.store, session: fake.session });
+  const unlocked = await restarted.send({ type: 'vault:unlock', password: 'master-password' });
+  assert.equal(unlocked.ok, true, unlocked.error);
+  assert.equal((await restarted.send({ type: 'vault:list' })).vault.entries[0].password, 'saved');
 });
 
 test('并发学习不同站点的识别线索不会互相覆盖，读取失败不会清空旧记录', async () => {

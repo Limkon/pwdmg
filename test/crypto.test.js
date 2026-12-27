@@ -95,6 +95,16 @@ test('非法 KDF 参数会被拒绝', async () => {
   await assert.rejects(() => C.deriveKey('pw', { salt: 'AAAA', iterations: 10 }), /iterations/);
 });
 
+test('KDF 参数比较按规范化值进行，不受 JSON 属性顺序影响', () => {
+  const kdf = C.createKdf(10000);
+  const reordered = { salt: kdf.salt, iterations: String(kdf.iterations), hash: kdf.hash, name: kdf.name, ignored: 'legacy-metadata' };
+  assert.equal(C.sameKdf(kdf, reordered), true);
+  assert.equal(C.sameKdf(kdf, { ...kdf, salt: C.createKdf(10000).salt }), false);
+  assert.equal(C.sameKdf(kdf, { ...kdf, iterations: kdf.iterations + 1 }), false);
+  assert.equal(C.sameKdf(kdf, { ...kdf, hash: 'SHA-1' }), false);
+  assert.equal(C.sameKdf(kdf, { ...kdf, salt: 'invalid' }), false);
+});
+
 test('密码提示', () => {
   assert.equal(C.passwordHint('123'), '至少 8 位');
   assert.equal(C.passwordHint('12345678'), '建议 12 位以上');
