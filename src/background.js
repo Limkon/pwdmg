@@ -477,7 +477,10 @@
     base.rev = Number(record.rev) || 0;
     base.encrypted = !!record.encrypted;
     base.cipher = record.cipher || null;
-    base.kdf = record.kdf || (record.cipher && record.cipher.kdf) || null;
+    // The cipher envelope is the source of truth for how this local ciphertext
+    // was sealed. The record-level KDF is retained for older cache versions,
+    // but must not override the parameters needed to unlock record.cipher.
+    base.kdf = (record.cipher && record.cipher.kdf) || record.kdf || null;
     base.notice = typeof record.notice === 'string' ? record.notice : '';
     base.remoteKeyConflict = !!record.remoteKeyConflict || base.notice === '远端密码库已重加密（其他设备可能改过主密码），请重新输入当前主密码';
 
@@ -1363,7 +1366,7 @@
           const pair = clients.get(source.id);
           const targetEncrypted = encrypted && !disabling;
           const alreadyCurrent = remote.exists && !!remote.encrypted === targetEncrypted && V.serialize(remote.vault) === V.serialize(vault);
-          if (alreadyCurrent && (!targetEncrypted || (!rekey && remote.groupReadKey === key) || (rekey && remote.groupReadKey === rekey.newKey && JSON.stringify(remote.envelope && remote.envelope.kdf) === JSON.stringify(rekey.newKdf)))) return;
+          if (alreadyCurrent && (!targetEncrypted || (!rekey && remote.groupReadKey === key) || (rekey && remote.groupReadKey === rekey.newKey && Crypto.sameKdf(remote.envelope && remote.envelope.kdf, rekey.newKdf)))) return;
           if (remote.exists && remote.text) await snapshotRemoteBeforeWrite(pair.client.rotation ? V.serialize(remote.vault) : remote.text);
           assertSession();
           await writeVault(pair.client, pair.settings, vault, remote.etag, {
@@ -1499,6 +1502,16 @@
       const first = await readRemoteVault(client, key);
       if (vaultCommitInProgress) throw vaultCommitError();
       if (first.fallback) c.notice = '部分同步历史无法验证，已回退到可用版本；请保留所有远端文件并检查数据。';
+      // A cached raw AES key can decrypt ciphertext without consulting the
+      // envelope's public KDF metadata. Do not silently adopt different KDF
+      // parameters: a later password unlock could then fail even though this
+      // session appeared to sync successfully. Re-entering the master password
+      // takes the verification path in unlockVaultInternal.
+      if (first.encrypted && c.encrypted && c.kdf && first.envelope && !Crypto.sameKdf(c.kdf, first.envelope.kdf)) {
+        const error = new Error('远端加密参数与本地密钥状态不一致，无法确认主密码派生参数');
+        error.code = 'remote-kdf-mismatch';
+        throw error;
+      }
 
       if (first.locked) {
         c.encrypted = true;
@@ -1615,12 +1628,15 @@
       if (code === 'locked') {
         c.locked = true;
         c.lastError = null;
-      } else if (code === 'bad-key') {
+      } else if (code === 'bad-key' || code === 'remote-kdf-mismatch') {
         // A remote verification failure does not invalidate the local key.
-        // Preserve access to local data; never write the unverifiable remote.
+        // Preserve access to local data; never write unverifiable remote data.
         c.remoteKeyConflict = true;
         const detail = message || '远端加密数据未通过校验';
-        c.lastError = singleSyncFailure(settings, '读取远端', '密码库验证失败：' + detail + '。已停止写入，本地仍保持解锁；请核对当前主密码并保留所有远端文件');
+        const nextStep = code === 'remote-kdf-mismatch'
+          ? '已停止写入，本地仍保持解锁；请先导出本地备份，再输入主密码验证远端'
+          : '已停止写入，本地仍保持解锁；请核对当前主密码并保留所有远端文件';
+        c.lastError = singleSyncFailure(settings, '读取远端', detail + '。' + nextStep);
         c.notice = c.lastError;
       } else {
         c.lastError = singleSyncFailure(settings, syncPhase, message);
@@ -2193,7 +2209,7 @@
       if (c.dirty) return { ok: false, code: 'local-unsynced', error: '当前密码无法解密本机尚未同步的数据，已停止操作并保留本地及远端文件。请先用原主密码解锁并导出本机数据。' };
       if (!await rememberHistory('local-before-remote-rekey', Crypto.serializeEnvelope(c.cipher))) return { ok: false, error: '无法安全保存本地原加密数据，已停止解锁并保留原数据。' };
     }
-    const keyChanged = remoteVerified && localKey && JSON.stringify(c.kdf) !== JSON.stringify(kdf);
+    const keyChanged = remoteVerified && localKey && !Crypto.sameKdf(c.kdf, kdf);
     if (keyChanged) await prepareBackupMasterRekey(localKey, key, kdf);
 
     // Keep status/list callers fail-closed while the decrypted cache, history,
@@ -2327,37 +2343,58 @@
       await setLocalStorageConfirmed({ syncGroupEncryptedSources: sealed }, '多源加密设置迁移', () => { groupRekeyUnconfirmed = true; });
     }
     return withVaultSecurityTransition(async () => {
-    let localPersisted = false;
-    try {
-    c.encrypted = true;
-    c.kdf = kdf;
-    c.dirty = true;
-    bumpRev(c);
-    await rememberKey(c, key);
-    await encryptPlainHistory(c);
-    await persist(enableSettings.syncGroupEnabled ? { syncGroupPlainSources: null } : undefined);
-    localPersisted = true;
-    await refreshBadge();
-    await S.saveSettings({ encryptVault: true });
+      const previousCache = cacheMutationState(c);
+      let localPersisted = false, sessionKeySaved = false;
+      try {
+        // Keep the in-memory key/KDF pair coherent, and commit the encrypted
+        // cache before touching session storage. If that storage write fails,
+        // the user can still unlock the durable cipher with this password.
+        c.encrypted = true;
+        c.key = key;
+        c.kdf = kdf;
+        c.dirty = true;
+        bumpRev(c);
+        await encryptPlainHistory(c);
+        await persist(enableSettings.syncGroupEnabled ? { syncGroupPlainSources: null } : undefined, { transactionalMutation: true });
+        localPersisted = true;
+        await rememberKey(c, key);
+        sessionKeySaved = true;
+        await refreshBadge();
+        await S.saveSettings({ encryptVault: true });
 
-    c.notice = '';
-    const sync = await performSync();
-    if (!sync.ok) {
-      if (!sync.configured) {
-        // 还没配置远端：先本地加密，等配置好再上传
+        c.notice = '';
+        const sync = await performSync();
+        if (!sync.ok) {
+          if (!sync.configured) {
+            // 还没配置远端：先本地加密，等配置好再上传
+            notifyTabs();
+            return { ok: true, encrypted: true, localOnly: true, entries: c.vault.entries.length };
+          }
+          notifyTabs();
+          return { ok: false, encrypted: true, error: '本地已启用加密，但远端更新失败：' + (sync.error || '未知错误') + '。远端可能仍有明文，请检查远端并保留数据。' };
+        }
         notifyTabs();
-        return { ok: true, encrypted: true, localOnly: true, entries: c.vault.entries.length };
+        return { ok: true, encrypted: true, entries: c.vault.entries.length, pending: !!sync.pending, warning: sync.pending ? '部分来源尚未加密，将自动重试；远端可能仍保留明文' : '' };
+      } catch (err) {
+        if (localCacheWriteUnconfirmed) {
+          c.key = null;
+          c.locked = true;
+          c.vault = V.empty();
+        } else if (!localPersisted) {
+          const attemptedRev = c.rev || 0;
+          restoreCacheMutationState(c, previousCache);
+          c.rev = attemptedRev + 1;
+        } else if (!sessionKeySaved) {
+          // The encrypted local cipher is confirmed; do not roll it back just
+          // because the recoverable session-key cache could not be updated.
+          c.key = null;
+          c.locked = true;
+          c.vault = V.empty();
+        }
+        notifyTabs();
+        const status = localPersisted ? '本地密码库已加密' : '本地加密结果未确认';
+        return { ok: false, encrypted: c.encrypted, error: status + '，后续操作失败：' + errText(err) + '。本地或远端可能仍有明文，可能需要刚输入的主密码；请保留数据并检查后再操作。' };
       }
-      notifyTabs();
-      return { ok: false, encrypted: true, error: '本地已启用加密，但远端更新失败：' + (sync.error || '未知错误') + '。远端可能仍有明文，请检查远端并保留数据。' };
-    }
-    notifyTabs();
-    return { ok: true, encrypted: true, entries: c.vault.entries.length, pending: !!sync.pending, warning: sync.pending ? '部分来源尚未加密，将自动重试；远端可能仍保留明文' : '' };
-    } catch (err) {
-      notifyTabs();
-      const status = localPersisted ? '本地密码库已加密' : '本地加密结果未确认';
-      return { ok: false, encrypted: c.encrypted, error: status + '，后续操作失败：' + errText(err) + '。本地或远端可能仍有明文，可能需要刚输入的主密码；请保留数据并检查后再操作。' };
-    }
     });
   }
 
@@ -2599,18 +2636,30 @@
         kdf,
       }, () => { remoteAttempted = true; });
       remoteCommitted = true;
-      if (isLocked(c)) throw new Error('远端主密码已更改，但本地已锁定；请使用新主密码解锁并检查数据');
-      c.kdf = kdf;
-      await rememberKey(c, key);
+
+      // Local edits are allowed while the remote rewrite is in flight. Drain
+      // them before switching keys, then switch the key and KDF together and
+      // durably seal the cache before updating the session key. This prevents
+      // a transient storage failure or concurrent mutation from persisting an
+      // old AES key beside the new KDF parameters (an unrecoverable cache).
+      await withVaultSecurityTransition(async () => {
+        if (isLocked(c)) throw new Error('远端主密码已更改，但本地已锁定；请使用新主密码解锁并检查数据');
+        const changedDuringRewrite = (c.rev || 0) !== rewriteRev;
+        c.vault = changedDuringRewrite ? V.merge(rewritten.vault, c.vault) : rewritten.vault;
+        c.etag = rewritten.etag || c.etag;
+        c.dirty = changedDuringRewrite;
+        c.lastError = null;
+        c.lastSyncAt = U.nowIso();
+        // Keep this pair coherent before the first await. persist() now always
+        // encrypts with a key whose KDF metadata describes the same generation.
+        c.key = key;
+        c.kdf = kdf;
+        await persist(undefined, { transactionalMutation: true });
+        await rememberKey(c, key);
+      });
+
       await rekeyHistory(oldKey, { encrypted: true, key, kdf });
       if (isLocked(c)) throw new Error('远端主密码已更改，但本地已锁定；请使用新主密码解锁并检查数据');
-      const changedDuringRewrite = (c.rev || 0) !== rewriteRev;
-      c.vault = changedDuringRewrite ? V.merge(rewritten.vault, c.vault) : rewritten.vault;
-      c.etag = rewritten.etag || c.etag;
-      c.dirty = changedDuringRewrite;
-      c.lastError = null;
-      c.lastSyncAt = U.nowIso();
-      await persist();
       try { await finishBackupMasterRekey(key); }
       catch (_) { c.notice = '主密码已修改，但备份密钥迁移尚未完成；解锁后打开备份设置可重试，旧备份未删除。'; await persist(); }
       await refreshBadge();
@@ -2620,7 +2669,23 @@
     } catch (err) {
       const state = remoteCommitted ? '远端已使用新主密码，本机迁移可能未完成' : remoteAttempted ? '远端写入结果未确认，远端可能已使用新主密码' : '远端尚未开始写入';
       c.lastError = state + '：' + errText(err) + '。请保留新旧主密码及所有本地和远端数据，检查后再操作。';
-      try { await persist(); } catch (persistError) { c.lastError += ' 本机状态保存失败：' + errText(persistError); }
+      if (localCacheWriteUnconfirmed) {
+        // The committed local cache may be either side of the key transition.
+        // Do not overwrite it with another interpretation after an ambiguous
+        // storage result; require a fresh read/restart before further writes.
+        c.key = null;
+        c.locked = true;
+        c.vault = V.empty();
+      } else {
+        try { await persist(); } catch (persistError) {
+          c.lastError += ' 本机状态保存失败：' + errText(persistError);
+          if (localCacheWriteUnconfirmed) {
+            c.key = null;
+            c.locked = true;
+            c.vault = V.empty();
+          }
+        }
+      }
       try { await refreshBadge(); } catch (_) { /* retain the more important error */ }
       return { ok: false, encrypted: true, error: c.lastError };
     }

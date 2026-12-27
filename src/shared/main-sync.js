@@ -27,6 +27,9 @@
       }
     }
     async function read(key, password) {
+      return readAttempt(key, password, false);
+    }
+    async function readAttempt(key, password, retried) {
       const scan = await providers.readSyncRows(source);
       const candidates = [], invalid = [];
       for (const row of scan.rows) {
@@ -58,11 +61,25 @@
       for (let i = 1; i < candidates.length; i++) {
         if (candidates[i].hint.sequence === candidates[i - 1].hint.sequence && candidates[i].row.text !== candidates[i - 1].row.text) throw new Error('同步版本序号冲突；已保留所有文件');
       }
+      // A transiently truncated or inconsistent response can sometimes remain
+      // valid JSON but fail its payload authentication. For background reads
+      // using an already-derived key, re-fetch once when the newest slot failed
+      // validation. The second response is still fully authenticated; a stable
+      // failure follows the normal fail-closed path below. Password-entry reads
+      // skip this retry to avoid doubling expensive KDF work for a wrong input.
+      const newestVerifiedSequence = candidates.length ? candidates[0].hint.sequence : 0;
+      const newestInvalidRow = invalid.some(row => row.hint &&
+        row.hint.sequence >= newestVerifiedSequence && row.failureCode !== 'locked');
+      const newerKeyGeneration = candidates.length && invalid.some(row => row.hint &&
+        row.hint.sequence >= newestVerifiedSequence && row.hint.encrypted &&
+        !crypto.sameKdf(row.hint.envelope.kdf, candidates[0].hint.envelope && candidates[0].hint.envelope.kdf));
+      if (!retried && !password && newestInvalidRow && !newerKeyGeneration) return readAttempt(key, password, true);
+
       if (candidates.length) {
         const top = candidates[0];
         // A readable newer header with another key may be a password change.
         // Never silently use an older generation and then overwrite it.
-        if (invalid.some(x => x.hint && x.hint.sequence >= top.hint.sequence && x.hint.encrypted && JSON.stringify(x.hint.envelope.kdf) !== JSON.stringify(top.hint.envelope && top.hint.envelope.kdf))) {
+        if (invalid.some(x => x.hint && x.hint.sequence >= top.hint.sequence && x.hint.encrypted && !crypto.sameKdf(x.hint.envelope.kdf, top.hint.envelope && top.hint.envelope.kdf))) {
           const err = new Error('远端同步版本可能已改密，请使用当前主密码解锁'); err.code = 'bad-key'; throw err;
         }
         const envelope = top.hint.encrypted ? top.hint.envelope : null;
@@ -75,7 +92,15 @@
         const invalidEnvelopeCount = invalid.filter(row => row.failureCode === 'invalid-envelope').length;
         const invalidPayloadCount = invalid.filter(row => row.hint && !['bad-key', 'invalid-sync-slot', 'invalid-envelope'].includes(row.failureCode)).length;
         const reasons = [];
-        if (encryptedBadKeyCount) reasons.push(encryptedBadKeyCount + ' 个加密同步槽未能通过当前输入的密码校验（可能是密码不匹配、远端密钥不同或密文已损坏；仅凭此结果无法判断密码是否正确）');
+        if (encryptedBadKeyCount) {
+          const locations = invalid.filter(row => row.hint && row.hint.encrypted && row.failureCode === 'bad-key').map(row => {
+            const slotNumber = Number.isSafeInteger(row.slot) ? row.slot : scan.rows.findIndex(candidate => candidate.url === row.url) + 1;
+            return (slotNumber > 0 ? '槽位 ' + slotNumber : '同步槽') +
+              (Number.isSafeInteger(row.hint.sequence) ? '，序号 ' + row.hint.sequence : '');
+          });
+          const locationText = locations.length ? locations.join('、') + '；' : '';
+          reasons.push(encryptedBadKeyCount + ' 个加密同步槽未能通过当前输入的密码校验（' + locationText + '可能是密码不匹配、远端密钥不同或密文已损坏；仅凭此结果无法判断密码是否正确）');
+        }
         if (malformedCount) reasons.push(malformedCount + ' 个同步槽格式或完整性校验失败');
         if (invalidEnvelopeCount) reasons.push(invalidEnvelopeCount + ' 个同步槽的加密信封或 KDF 参数无效');
         if (invalidPayloadCount) reasons.push(invalidPayloadCount + ' 个同步槽未通过密码库内容校验');

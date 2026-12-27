@@ -84,6 +84,54 @@ test('启用加密：最新远端槽为密文，本地缓存也不含明文，�
   assert.equal(list.vault.entries[0].password, 'plain-text-password');
 });
 
+test('恢复本地缓存时以密文信封 KDF 为准，避免冗余字段不一致误报主密码错误', async () => {
+  const C = SHARED('crypto'), V = SHARED('vault');
+  const kdf = C.createKdf(10000), staleKdf = C.createKdf(12000);
+  const key = await C.deriveKey(MASTER, kdf);
+  const vault = V.upsert(V.empty(), { url: 'https://local.example', username: 'alice', password: 'local-secret' }).vault;
+  const cipher = await C.encryptText(V.serialize(vault), key, kdf);
+  const record = { encrypted: true, kdf: staleKdf, cipher, dirty: false, rev: 1 };
+  const store = new Map([['vaultCache', record], ['settings', { encryptVault: true }]]);
+  const session = new Map([['vaultKey', await C.exportKey(key)]]);
+  const fake = loadBackground({ store, session });
+
+  let status = await fake.send({ type: 'vault:list' });
+  assert.equal(status.locked, false);
+  assert.equal(status.kdfIterations, kdf.iterations);
+  assert.equal(status.vault.entries[0].password, 'local-secret');
+  assert.equal((await fake.send({ type: 'vault:lock' })).ok, true);
+  const unlocked = await fake.send({ type: 'vault:unlock', password: MASTER });
+  assert.equal(unlocked.ok, true, unlocked.error);
+  status = await fake.send({ type: 'vault:list' });
+  assert.equal(status.locked, false);
+  assert.equal(status.kdfIterations, kdf.iterations);
+  assert.equal(status.vault.entries[0].password, 'local-secret');
+});
+
+test('启用主密码时会先持久化密文，session 存储失败后仍可重新解锁', async (t) => {
+  const { server, fake } = await setup(t);
+  await seedCredential(fake, server, 'alice', 'pw-1');
+  const originalSet = fake.api.storage.session.set;
+  fake.api.storage.session.set = async items => {
+    if (items && typeof items.vaultKey === 'string') throw new Error('simulated session storage write failure');
+    return originalSet(items);
+  };
+
+  const enabled = await fake.send({ type: 'vault:enableEncryption', password: 'new-master-pass' });
+  assert.equal(enabled.ok, false);
+  assert.match(enabled.error, /本地密码库已加密/);
+  const record = fake.store.get('vaultCache');
+  assert.ok(record.cipher);
+  assert.equal(JSON.stringify(record).includes('pw-1'), false);
+
+  const restarted = loadBackground({ store: fake.store, session: fake.session });
+  const unlocked = await restarted.send({ type: 'vault:unlock', password: 'new-master-pass' });
+  assert.equal(unlocked.ok, true, unlocked.error);
+  const list = await restarted.send({ type: 'vault:list' });
+  assert.equal(list.locked, false);
+  assert.equal(list.vault.entries[0].password, 'pw-1');
+});
+
 test('新设备：远端加密需要先解锁，错误主密码被拒绝', async (t) => {
   const { server, fake } = await setup(t);
   await seedCredential(fake, server, 'alice', 'pw-1');
@@ -200,6 +248,74 @@ test('修改主密码：旧密码失效，新密码可解，远端仍是密文',
   const remote = server.latestSlot().content;
   assert.equal(JSON.parse(remote).encrypted, true);
   assert.equal(remote.includes('pw-1'), false);
+});
+
+test('远端改密时先提交匹配的新密文，再更新会话密钥；存储故障不会混用旧密钥与新 KDF', async (t) => {
+  const { server, fake } = await setup(t);
+  await seedCredential(fake, server, 'alice', 'pw-1');
+  const enabled = await fake.send({ type: 'vault:enableEncryption', password: 'old-master-pass' });
+  assert.equal(enabled.ok, true, enabled.error);
+
+  const C = SHARED('crypto');
+  const oldSessionKey = fake.session.get('vaultKey');
+  const originalSet = fake.api.storage.session.set;
+  let attemptedNewSessionKey = false;
+  let releaseSessionWrite;
+  const sessionWriteGate = new Promise(resolve => { releaseSessionWrite = resolve; });
+  fake.api.storage.session.set = async items => {
+    if (items && typeof items.vaultKey === 'string' && items.vaultKey !== oldSessionKey) {
+      attemptedNewSessionKey = true;
+      await sessionWriteGate;
+      throw new Error('simulated session storage write failure');
+    }
+    return originalSet(items);
+  };
+
+  const changePromise = fake.send({
+    type: 'vault:changeMasterPassword',
+    oldPassword: 'old-master-pass',
+    newPassword: 'new-master-pass',
+  });
+  try {
+    await waitFor(() => attemptedNewSessionKey, { timeout: 10000, label: '改密到达会话密钥提交阶段' });
+    // The main cache must already be durable and decryptable with the new
+    // password before the fallible session-storage update is attempted.
+    const committed = fake.store.get('vaultCache');
+    const newKey = await C.deriveKey('new-master-pass', committed.cipher.kdf);
+    const localText = await C.decryptText(committed.cipher, newKey);
+    assert.equal(JSON.parse(localText).entries[0].password, 'pw-1');
+
+    // A vault edit racing the key switch must not persist the old key with the
+    // new KDF while the transition is waiting on browser session storage.
+    const racedEdit = await fake.send({
+      type: 'vault:saveEntry',
+      entry: { url: 'https://race.example', username: 'alice', password: 'race-secret' },
+    });
+    assert.equal(racedEdit.ok, false);
+    assert.match(racedEdit.error, /正在更改加密状态/);
+  } finally {
+    releaseSessionWrite();
+    fake.api.storage.session.set = originalSet;
+  }
+
+  const changed = await changePromise;
+  assert.equal(changed.ok, false);
+  assert.match(changed.error, /无法保存会话密钥/);
+  const record = fake.store.get('vaultCache');
+  const newKey = await C.deriveKey('new-master-pass', record.cipher.kdf);
+  assert.equal(JSON.parse(await C.decryptText(record.cipher, newKey)).entries[0].password, 'pw-1');
+
+  // A restart may see the old session key, but it must fail closed and allow
+  // the newly selected master password to unlock the confirmed local cipher.
+  const restarted = loadBackground({ store: fake.store, session: fake.session });
+  const unlocked = await restarted.send({ type: 'vault:unlock', password: 'new-master-pass' });
+  assert.equal(unlocked.ok, true, unlocked.error);
+  const list = await restarted.send({ type: 'vault:list' });
+  assert.equal(list.locked, false);
+  assert.equal(list.vault.entries[0].password, 'pw-1');
+
+  const remote = server.latestSlot().content;
+  assert.equal(JSON.parse((await C.decodeSyncSlot(remote, newKey)).vault).entries[0].password, 'pw-1');
 });
 
 test('关闭加密：远端恢复明文，并清除会话密钥', async (t) => {
