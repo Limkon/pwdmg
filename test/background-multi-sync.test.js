@@ -433,6 +433,7 @@ test('验证来源主密码时区分缺失文件、明文库与密码不匹配',
   dav.seed('/vault-config.json', JSON.stringify({ format: 'pwdmg-config', version: 1 }));
   const missing = await authorize('source-password');
   assert.equal(missing.ok, false);
+  assert.equal(missing.code, 'source-not-found');
   assert.match(missing.error, /未找到密码库同步文件/);
   assert.doesNotMatch(missing.error, /没有可验证的加密密码库/);
 
@@ -448,7 +449,8 @@ test('验证来源主密码时区分缺失文件、明文库与密码不匹配',
   dav.seed('/vault.json', envelope);
   const wrongPassword = await authorize('wrong-source-password');
   assert.equal(wrongPassword.ok, false);
-  assert.match(wrongPassword.error, /主密码不正确/);
+  assert.match(wrongPassword.error, /当前输入未能通过远端密文校验/);
+  assert.match(wrongPassword.error, /无法仅凭此结果判断密码是否正确/);
 
   const verified = await authorize('correct-source-password');
   assert.equal(verified.ok, true, verified.error);

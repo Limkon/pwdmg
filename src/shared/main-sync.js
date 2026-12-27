@@ -75,7 +75,7 @@
         const invalidEnvelopeCount = invalid.filter(row => row.failureCode === 'invalid-envelope').length;
         const invalidPayloadCount = invalid.filter(row => row.hint && !['bad-key', 'invalid-sync-slot', 'invalid-envelope'].includes(row.failureCode)).length;
         const reasons = [];
-        if (encryptedBadKeyCount) reasons.push(encryptedBadKeyCount + ' 个加密同步槽未通过主密码校验（主密码不正确，或密文已损坏；无法仅凭此校验区分）');
+        if (encryptedBadKeyCount) reasons.push(encryptedBadKeyCount + ' 个加密同步槽未能通过当前输入的密码校验（可能是密码不匹配、远端密钥不同或密文已损坏；仅凭此结果无法判断密码是否正确）');
         if (malformedCount) reasons.push(malformedCount + ' 个同步槽格式或完整性校验失败');
         if (invalidEnvelopeCount) reasons.push(invalidEnvelopeCount + ' 个同步槽的加密信封或 KDF 参数无效');
         if (invalidPayloadCount) reasons.push(invalidPayloadCount + ' 个同步槽未通过密码库内容校验');
