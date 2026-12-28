@@ -1505,8 +1505,8 @@
       // A cached raw AES key can decrypt ciphertext without consulting the
       // envelope's public KDF metadata. Do not silently adopt different KDF
       // parameters: a later password unlock could then fail even though this
-      // session appeared to sync successfully. Re-entering the master password
-      // takes the verification path in unlockVaultInternal.
+      // session appeared to sync successfully. Keep the local vault unlocked,
+      // then let the extension page verify the remote in place with the password.
       if (first.encrypted && c.encrypted && c.kdf && first.envelope && !Crypto.sameKdf(c.kdf, first.envelope.kdf)) {
         const error = new Error('远端加密参数与本地密钥状态不一致，无法确认主密码派生参数');
         error.code = 'remote-kdf-mismatch';
@@ -2123,6 +2123,23 @@
     return withVaultSecurityTransition(() => unlockVaultInternal(message));
   }
 
+  async function verifyRemoteForUnlockedVault(message) {
+    const c = await getCache();
+    if (isLocked(c)) return { ok: false, code: 'locked', error: '本地密码库已锁定，请先解锁' };
+    if (!c.remoteKeyConflict) return { ok: false, code: 'remote-verify-not-required', error: '当前没有待验证的远端冲突' };
+    const result = await unlockVault(message);
+    if (!result.ok) return result;
+    if (!result.remoteVerificationRequired || !result.remoteVerified) {
+      return {
+        ok: false,
+        code: 'remote-verify',
+        localUnlocked: true,
+        error: '远端验证未通过：' + (result.remoteVerificationError || '远端密码库无法验证') + '。本地仍保持解锁，远端文件未修改。',
+      };
+    }
+    return result;
+  }
+
   async function unlockVaultInternal(message) {
     const password = String((message && message.password) || '');
     if (!password) return { ok: false, error: '请输入主密码' };
@@ -2132,8 +2149,8 @@
     let kdf = c.kdf || (c.cipher && c.cipher.kdf) || null;
     let envelope = null;
 
-    // 已有本地密文时直接用本地信封验证，不必每次访问远端（快路径）；
-    // 全新设备没有本地缓存，必须先从远端拿信封再解锁。
+    // 已有本地密文时优先用本地信封验证主密码；新设备没有本地缓存时，
+    // 必须先从远端拿信封，才能派生候选密钥。
     if (!kdf) {
       if (hasSyncSource(settings)) {
         try {
@@ -2170,14 +2187,36 @@
       }
     }
 
-    // 全新设备没有本地密文一种情形：本地验证失败时，
-    // 用远端信封兜底（另一台设备改过主密码时本地 KDF 已失效，
-    // 重新拿远端 KDF 可救回这次解锁；失败则按主密码错误处理）。
+    // 本地密文无法用当前 KDF 验证，或已有远端冲突需要复核时，
+    // 使用远端信封里的 KDF 验证输入的主密码。只有认证通过后才采用远端密钥代际。
     const localVerified = verified;
     const localKey = localVerified ? key : null;
     const mustVerifyRemote = !!c.remoteKeyConflict && hasSyncSource(settings);
+    let remoteVerificationRequired = mustVerifyRemote;
     let remoteVerified = false, remoteVerificationError = '';
-    if ((!verified || mustVerifyRemote) && hasSyncSource(settings)) {
+
+    // When the supplied password just verified the local ciphertext, inspect
+    // the remote envelope before the first background sync. A same-password
+    // re-key can use a new random KDF salt, so the already-derived local key
+    // will not authenticate the remote ciphertext even though the password is
+    // correct. If the KDF generation differs, verify the remote with the
+    // entered password now and adopt its authenticated key/KDF in this unlock.
+    if (localVerified && !remoteVerificationRequired && hasSyncSource(settings) && !settings.syncGroupEnabled) {
+      try {
+        const client = syncClient(settings);
+        const probe = client.rotation ? await client.rotation.read() : await client.read();
+        const remoteEnvelope = probe.exists
+          ? (client.rotation ? probe.envelope : Crypto.parseEnvelope(probe.text))
+          : null;
+        if (remoteEnvelope && !Crypto.sameKdf(kdf, remoteEnvelope.kdf)) remoteVerificationRequired = true;
+      } catch (_) {
+        // Keep local unlock available when the source cannot be probed. The
+        // normal sync path will report transport/format failures without
+        // overwriting either side.
+      }
+    }
+
+    if ((!verified || remoteVerificationRequired) && hasSyncSource(settings)) {
       try {
         const client = syncClient(settings);
         const remote = client.rotation ? await client.rotation.read(null, password) : await client.read();
@@ -2191,14 +2230,15 @@
           remoteVerified = true;
         }
       } catch (err) {
-        if (mustVerifyRemote) remoteVerificationError = errText(err);
+        if (remoteVerificationRequired) remoteVerificationError = errText(err);
       }
     }
-    if (mustVerifyRemote && !remoteVerified) {
+    if (remoteVerificationRequired && !remoteVerified) {
       if (!localVerified) return { ok: false, code: 'remote-verify', error: '无法验证远端密码库（密码可能不同、历史损坏或连接失败）：' + (remoteVerificationError || '未找到加密密码库') + '。本地及远端数据均未覆盖。' };
       // Offline/local recovery must remain possible, including exporting
       // unsynced changes with the old local password.
       key = localKey; kdf = c.kdf; verified = true;
+      c.remoteKeyConflict = true;
       const detail = remoteVerificationError || '远端没有可验证的加密密码库文件';
       c.lastError = '本地已解锁，但远端密码库无法验证：' + detail + '。同步已暂停；请核对主密码、连接权限和同步文件，并先导出或备份本地数据。';
       c.notice = c.lastError;
@@ -2231,7 +2271,7 @@
         c.vault = V.merge(localVault, c.vault);
         if (V.serialize(c.vault) !== before) c.dirty = true;
       }
-      if (!mustVerifyRemote || remoteVerified) c.lastError = null;
+      if (!remoteVerificationRequired || remoteVerified) c.lastError = null;
       if (remoteVerified) {
         c.remoteKeyConflict = false;
         if (c.notice && /远端同步历史无法验证|远端密码库已重加密|本地已解锁，但远端密码库无法验证/.test(c.notice)) c.notice = '';
@@ -2265,7 +2305,7 @@
     await refreshBadge().catch(() => undefined);
 
     // 解锁立即返回，同步在后台继续执行，避免因远端/写入慢而卡住界面
-    if (!mustVerifyRemote || remoteVerified) requestSync().catch(() => undefined);
+    if (!remoteVerificationRequired || remoteVerified) requestSync().catch(() => undefined);
     notifyTabs();
     // 共享电脑模式：解锁后按当前分钟数设好闲置检测
     syncIdleWatch().catch(() => undefined);
@@ -2274,6 +2314,11 @@
       encrypted: true,
       locked: false,
       entries: c.vault.entries.length,
+      remoteVerificationRequired,
+      remoteVerified,
+      remoteVerificationError: remoteVerificationRequired && !remoteVerified
+        ? (remoteVerificationError || '远端没有可验证的加密密码库')
+        : '',
     };
   }
 
@@ -3574,6 +3619,7 @@
         locked,
         kdfIterations: c.kdf ? c.kdf.iterations : null,
         notice: reportedCacheNotice(c),
+        remoteKeyConflict: !!c.remoteKeyConflict,
         remember: await rememberedStatus(c),
         vault: locked ? V.empty() : V.normalize(c.vault),
         settings: {
@@ -4298,6 +4344,10 @@
       return serialize(() => unlockVault(message));
     },
 
+    async 'vault:verifyRemote'(message) {
+      return serialize(() => verifyRemoteForUnlockedVault(message));
+    },
+
     async 'vault:lock'() {
       return lockVault();
     },
@@ -4404,7 +4454,7 @@
       sendResponse({ ok: false, error: '页面无权执行此操作' });
       return false;
     }
-    const securityTypes = new Set(['vault:unlock', 'vault:lock', 'vault:enableEncryption', 'vault:disableEncryption', 'vault:changeMasterPassword', 'vault:rememberDevice', 'vault:pull', 'vault:restoreHistory', 'settings:saveBehavior', 'configBackup:session', 'configBackup:migrateSources', 'configBackup:export', 'configBackup:decode', 'configBackup:restore', 'configBackup:run', 'configBackup:setAuto', 'configBackup:saveSources', 'sync:setMember']);
+    const securityTypes = new Set(['vault:unlock', 'vault:verifyRemote', 'vault:lock', 'vault:enableEncryption', 'vault:disableEncryption', 'vault:changeMasterPassword', 'vault:rememberDevice', 'vault:pull', 'vault:restoreHistory', 'settings:saveBehavior', 'configBackup:session', 'configBackup:migrateSources', 'configBackup:export', 'configBackup:decode', 'configBackup:restore', 'configBackup:run', 'configBackup:setAuto', 'configBackup:saveSources', 'sync:setMember']);
     const safeDuringUnconfirmedWrite = new Set(['ping', 'ui:openOptions', 'vault:list', 'vault:status', 'vault:export', 'vault:lock']);
     Promise.resolve()
       .then(() => {

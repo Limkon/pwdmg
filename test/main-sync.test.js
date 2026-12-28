@@ -599,16 +599,17 @@ test('远端 KDF 元数据与本地密钥状态不一致时保留本地 KDF 并�
   assert.equal(status.locked, false);
   assert.equal(status.kdfIterations, kdf.iterations);
   assert.equal(status.vault.entries[0].password, 'local-secret');
-  assert.equal((await fake.send({ type: 'vault:lock' })).ok, true);
-  const unlocked = await fake.send({ type: 'vault:unlock', password: 'master-password' });
-  assert.equal(unlocked.ok, true, unlocked.error);
+  const rejected = await fake.send({ type: 'vault:verifyRemote', password: 'master-password' });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.code, 'remote-verify');
   status = await fake.send({ type: 'vault:list' });
-  assert.equal(status.locked, false);
+  assert.equal(status.locked, false, '遠端驗證失敗也保留本地解鎖狀態');
+  assert.equal(status.kdfIterations, kdf.iterations);
   assert.equal(status.vault.entries[0].password, 'local-secret');
   assert.equal(dav.files.get('/vault-sync-history-1.json').content, remoteBefore);
 });
 
-test('远端使用同一密码重新派生密钥时，同步失败不锁定本地，重新解锁后可恢复同步', async t => {
+test('远端使用同一主密码重新派生密钥时，可在本地保持解锁下验证并恢复同步', async t => {
   const { loadBackground, waitFor } = require('./helpers/background-harness');
   const { startWebDavServer } = require('./helpers/webdav-server');
   const dav = await startWebDavServer(); t.after(() => dav.close());
@@ -634,16 +635,114 @@ test('远端使用同一密码重新派生密钥时，同步失败不锁定本�
   let list = await fake.send({ type: 'vault:list' });
   assert.equal(list.locked, false); assert.equal(list.vault.entries[0].username, 'alice');
   assert.deepEqual([...dav.files.entries()].map(([p,v]) => [p,v.content]), before);
-  assert.equal((await fake.send({ type: 'vault:lock' })).ok, true);
-  const unlocked = await fake.send({ type: 'vault:unlock', password: 'same-password' });
-  assert.equal(unlocked.ok, true, unlocked.error);
+  const rejected = await fake.send({ type: 'vault:verifyRemote', password: 'not-the-master-password' });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.code, 'remote-verify');
+  list = await fake.send({ type: 'vault:list' });
+  assert.equal(list.locked, false, '驗證失敗也不能鎖定本機');
+  assert.equal(list.remoteKeyConflict, true);
+  assert.deepEqual([...dav.files.entries()].map(([p,v]) => [p,v.content]), before);
+
+  const verified = await fake.send({ type: 'vault:verifyRemote', password: 'same-password' });
+  assert.equal(verified.ok, true, verified.error);
+  assert.equal(verified.remoteVerificationRequired, true);
+  assert.equal(verified.remoteVerified, true);
+  list = await fake.send({ type: 'vault:list' });
+  assert.equal(list.locked, false, '驗證遠端期間沒有鎖定本機');
+  assert.equal(list.remoteKeyConflict, false);
   await waitFor(async () => (await fake.send({ type: 'vault:sync' })).ok, { timeout: 6000 });
   list = await fake.send({ type: 'vault:list' });
   assert.equal(list.locked, false); assert.equal(list.vault.entries[0].username, 'alice');
+  assert.deepEqual([...dav.files.entries()].map(([p,v]) => [p,v.content]), before,
+    '验证并合并相同内容不应改写任何远端历史槽');
   const next = await fake.send({ type: 'configBackup:session' }); assert.equal(next.ok, true, next.error); assert.equal(next.key, session.key);
 });
 
-test('远端不同密码时同步不锁本地或覆盖文件，重新解锁不会假报成功', async t => {
+test('本地缓存 KDF 落后时，解锁阶段用同一主密码验证远端新 KDF 并直接恢复同步', async t => {
+  const { loadBackground } = require('./helpers/background-harness');
+  const { startWebDavServer } = require('./helpers/webdav-server');
+  const dav = await startWebDavServer(); t.after(() => dav.close());
+  const url = dav.baseUrl + '/vault.json';
+  const password = 'same-master-password';
+  const localKdf = C.createKdf(10000), remoteKdf = C.createKdf(10000);
+  const localKey = await C.deriveKey(password, localKdf);
+  const remoteKey = await C.deriveKey(password, remoteKdf);
+  assert.equal(C.sameKdf(localKdf, remoteKdf), false);
+
+  const localVault = V.upsert(V.empty(), {
+    url: 'https://local.example', username: 'alice', password: 'local-secret',
+  }).vault;
+  const localCipher = await C.encryptText(V.serialize(localVault), localKey, localKdf);
+  const remoteSlot = await C.encodeSyncSlot(
+    V.serialize(localVault), 1, { encrypted: true, key: remoteKey, kdf: remoteKdf }, [],
+  );
+  dav.seed('/vault-sync-history-1.json', remoteSlot);
+  const remoteBefore = dav.files.get('/vault-sync-history-1.json').content;
+
+  const fake = loadBackground({ store: new Map([
+    ['settings', { webdavUrl: url, authType: 'none', createDirs: true, encryptVault: true }],
+    ['vaultCache', {
+      encrypted: true, kdf: localKdf, cipher: localCipher, dirty: false, rev: 1,
+      lastSyncAt: null, notice: '', remoteKeyConflict: false,
+    }],
+  ]) });
+  const unlocked = await fake.send({ type: 'vault:unlock', password });
+  assert.equal(unlocked.ok, true, unlocked.error);
+  const synced = await fake.send({ type: 'vault:sync' });
+  assert.equal(synced.ok, true, synced.error);
+  assert.equal(C.sameKdf(fake.store.get('vaultCache').cipher.kdf, remoteKdf), true,
+    '解锁时已将本机缓存迁移到远端信封所用的 KDF 代际');
+  assert.equal((await fake.send({ type: 'vault:list' })).vault.entries[0].username, 'alice');
+  assert.equal(dav.files.get('/vault-sync-history-1.json').content, remoteBefore,
+    '原有远端历史槽必须保留');
+  const latest = dav.latestSlot('/vault.json');
+  assert.ok(latest);
+  const decoded = await C.decodeSyncSlot(latest.content, remoteKey);
+  assert.equal(V.parseStrict(decoded.vault).entries[0].username, 'alice');
+});
+
+test('本地密码正确但远端 KDF 属于另一主密码时，首次解锁保留本机并暂停写入', async t => {
+  const { loadBackground } = require('./helpers/background-harness');
+  const { startWebDavServer } = require('./helpers/webdav-server');
+  const dav = await startWebDavServer(); t.after(() => dav.close());
+  const url = dav.baseUrl + '/vault.json';
+  const localPassword = 'local-master-password', remotePassword = 'remote-master-password';
+  const localKdf = C.createKdf(10000), remoteKdf = C.createKdf(10000);
+  const localKey = await C.deriveKey(localPassword, localKdf);
+  const remoteKey = await C.deriveKey(remotePassword, remoteKdf);
+  const localVault = V.upsert(V.empty(), {
+    url: 'https://local.example', username: 'local', password: 'keep-local',
+  }).vault;
+  const remoteVault = V.upsert(V.empty(), {
+    url: 'https://remote.example', username: 'remote', password: 'keep-remote',
+  }).vault;
+  const cipher = await C.encryptText(V.serialize(localVault), localKey, localKdf);
+  const slot = await C.encodeSyncSlot(
+    V.serialize(remoteVault), 1, { encrypted: true, key: remoteKey, kdf: remoteKdf }, [],
+  );
+  dav.seed('/vault-sync-history-1.json', slot);
+  const remoteBefore = dav.files.get('/vault-sync-history-1.json').content;
+  const fake = loadBackground({ store: new Map([
+    ['settings', { webdavUrl: url, authType: 'none', createDirs: true, encryptVault: true }],
+    ['vaultCache', {
+      encrypted: true, kdf: localKdf, cipher, dirty: true, rev: 1,
+      lastSyncAt: null, notice: '', remoteKeyConflict: false,
+    }],
+  ]) });
+
+  const unlocked = await fake.send({ type: 'vault:unlock', password: localPassword });
+  assert.equal(unlocked.ok, true, unlocked.error);
+  const list = await fake.send({ type: 'vault:list' });
+  assert.equal(list.locked, false);
+  assert.equal(list.vault.entries[0].password, 'keep-local');
+  assert.match(list.notice, /本地已解锁，但远端密码库无法验证/);
+  assert.equal(fake.store.get('vaultCache').remoteKeyConflict, true);
+  assert.equal(dav.files.get('/vault-sync-history-1.json').content, remoteBefore);
+  assert.equal(dav.calls.some(call => call.method === 'PUT'), false,
+    '无法用已输入的密码验证新 KDF 时不得同步覆盖远端');
+});
+
+test('远端不同密码时在位验证不锁本地、不覆盖文件也不假报成功', async t => {
   const { loadBackground } = require('./helpers/background-harness');
   const { startWebDavServer } = require('./helpers/webdav-server');
   const dav = await startWebDavServer(); t.after(() => dav.close());
@@ -660,10 +759,9 @@ test('远端不同密码时同步不锁本地或覆盖文件，重新解锁不�
   assert.ok(available);
   const remoteText = await C.encodeSyncSlot(plain, seq + 1, { encrypted: true, key, kdf }, []); dav.seed(available, remoteText);
   const conflict = await fake.send({ type: 'vault:sync' }); assert.equal(conflict.code, 'bad-key');
-  assert.equal((await fake.send({ type: 'vault:list' })).locked, false);
-  await fake.send({ type: 'vault:lock' });
-  const wrong = await fake.send({ type: 'vault:unlock', password: 'old-password' });
-  assert.equal(wrong.ok, true);
+  const rejected = await fake.send({ type: 'vault:verifyRemote', password: 'old-password' });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.code, 'remote-verify');
   const local = await fake.send({ type: 'vault:list' });
   assert.equal(local.locked, false); assert.match(local.notice, /本地已解锁，但远端密码库无法验证/);
   assert.equal(local.vault.entries[0].username, 'alice');

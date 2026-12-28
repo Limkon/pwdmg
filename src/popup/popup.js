@@ -157,6 +157,14 @@
       action.onclick = openOptions;
       return;
     }
+    if (res.remoteKeyConflict) {
+      banner.hidden = false;
+      text.textContent = '本地仍保持解锁。请打开设置输入主密码验证远端；验证成功后恢复同步，无需手动锁定。';
+      action.hidden = false;
+      action.textContent = '验证远端';
+      action.onclick = openOptions;
+      return;
+    }
     if (res.notice) {
       banner.hidden = false;
       text.textContent = res.notice;
@@ -564,6 +572,9 @@
       }
       if (res.ok) {
         setStatus(res.pending && res.error ? res.error + '；失败来源将自动重试。' : '同步完成 · ' + (res.entries || 0) + ' 个账号' + (res.pending ? '；本地变更待同步' : ''), { transient: true });
+        await load();
+      } else if (res.code === 'bad-key' || res.code === 'remote-kdf-mismatch') {
+        setStatus('本地仍保持解锁。请打开设置输入主密码验证远端；无需手动锁定。', { error: true });
         await load();
       } else {
         setStatus(syncFailureText(res.error), { error: true });

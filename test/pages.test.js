@@ -627,6 +627,50 @@ test('设置页：加密状态下可以解锁，未启用时可以设置主密�
   dom.window.close();
 });
 
+test('设置页：已解锁且远端冲突时可直接验证，不要求手动锁定', { skip }, async () => {
+  const settings = { autoSave: true, autoPrompt: true, autoOpenPanel: false, autoFillSingle: true,
+    allowSubdomains: true, confirmPasswordChange: true, syncIntervalMin: 15 };
+  let listResponse = {
+    ok: true, configured: true, dirty: true, lastSyncAt: null, lastError: '远端同步槽校验失败',
+    encrypted: true, locked: false, remoteKeyConflict: true, kdfIterations: 310000,
+    vault: VAULT, settings,
+  };
+  const verifications = [];
+  let lockCalls = 0, unlockCalls = 0;
+  const { chrome, calls } = makeChrome({
+    storage: { settings },
+    sendMessage: async message => {
+      if (message.type === 'vault:list') return listResponse;
+      if (message.type === 'vault:verifyRemote') {
+        verifications.push(message.password);
+        listResponse = Object.assign({}, listResponse, { remoteKeyConflict: false, lastError: null });
+        return { ok: true, remoteVerificationRequired: true, remoteVerified: true };
+      }
+      if (message.type === 'vault:lock') { lockCalls += 1; return { ok: true }; }
+      if (message.type === 'vault:unlock') { unlockCalls += 1; return { ok: true }; }
+      return { ok: true };
+    },
+  });
+  const dom = new JSDOM(read('src/options/options.html'), { url: 'https://localhost/options.html', pretendToBeVisual: true, runScripts: 'outside-only' });
+  const w = dom.window; w.chrome = chrome; w.confirm = () => true;
+  w.eval(SHARED.api); w.eval(SHARED.util); w.eval(SHARED.vault); w.eval(SHARED.webdav); w.eval(SHARED.csv); w.eval(SHARED.store);
+  w.eval(read('src/options/options.js'));
+
+  await until(() => w.document.getElementById('enc-unlock').hidden === false, '显示远端验证输入');
+  assert.equal(w.document.getElementById('enc-manage').hidden, false);
+  assert.equal(w.document.getElementById('enc-verify-hint').hidden, false);
+  assert.match(w.document.getElementById('enc-unlock-btn').textContent, /验证远端/);
+  w.document.getElementById('enc-unlock-pass').value = 'same-master-password';
+  w.document.getElementById('enc-unlock-btn').click();
+  await until(() => verifications.length === 1, '发送远端验证');
+  await until(() => w.document.getElementById('enc-unlock').hidden, '验证成功后隐藏输入');
+  assert.deepEqual(verifications, ['same-master-password']);
+  assert.equal(unlockCalls, 0);
+  assert.equal(lockCalls, 0);
+  assert.equal(calls.messages.some(message => message.type === 'vault:lock'), false);
+  w.close();
+});
+
 test('设置页：未加密时可以设置主密码启用加密', { skip }, async () => {
   const settingsPlain = {
     webdavUrl: 'https://dav.example.com/pwdmg/vault.json',
