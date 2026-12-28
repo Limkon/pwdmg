@@ -64,9 +64,10 @@
         </div>
 
         <div id="enc-unlock" hidden>
+          <p id="enc-verify-hint" class="hint" hidden>远端加密槽需要验证主密码和密文完整性。验证成功后恢复同步；失败时本机仍保持解锁，远端文件不会被覆盖。</p>
           <div class="grid">
             <label class="span2">
-              <span>主密码</span>
+              <span id="enc-unlock-label">主密码</span>
               <input id="enc-unlock-pass" type="password" autocomplete="current-password" placeholder="输入主密码解锁" />
             </label>
           </div>

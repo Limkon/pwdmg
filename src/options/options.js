@@ -244,18 +244,25 @@
   function renderEncryption(status) {
     const encrypted = !!status.encrypted;
     const locked = !!status.locked;
+    const remoteVerify = encrypted && !locked && !!status.remoteKeyConflict;
     const node = el('enc-status');
 
     el('enc-enable').hidden = encrypted;
-    el('enc-unlock').hidden = !(encrypted && locked);
+    el('enc-unlock').hidden = !(encrypted && (locked || remoteVerify));
     el('enc-manage').hidden = !(encrypted && !locked);
     el('enc-remember').hidden = !encrypted;
+    el('enc-verify-hint').hidden = !remoteVerify;
+    el('enc-unlock-label').textContent = remoteVerify ? '主密码（验证远端）' : '主密码';
+    el('enc-unlock-pass').placeholder = remoteVerify ? '输入当前主密码以验证远端' : '输入主密码解锁';
+    el('enc-unlock-btn').textContent = remoteVerify ? '验证远端并恢复同步' : '解锁';
     renderRemember(status && status.remember);
 
     if (!encrypted) {
       setResult(node, '当前未启用加密：密码库以明文 JSON 保存。', 'warn');
     } else if (locked) {
       setResult(node, '已启用加密，当前处于锁定状态。解锁后才能填充与同步。', 'ok');
+    } else if (remoteVerify) {
+      setResult(node, '本地密码库仍保持解锁，但远端需要主密码验证；验证时不会锁定本机。', 'warn');
     } else {
       const bits = ['已启用加密（PBKDF2 ' + (status.kdfIterations || 0) + ' 次 + AES-GCM）'];
       bits.push('会话内已解锁');
@@ -303,15 +310,32 @@
       setMsg('enc-unlock-msg', '请输入主密码', 'error');
       return;
     }
+    const encryption = state.encryption || {};
+    const verifyingRemote = !encryption.locked && !!encryption.remoteKeyConflict;
     const btn = el('enc-unlock-btn');
     btn.disabled = true;
-    setMsg('enc-unlock-msg', '正在解锁…');
-    const res = await sendMessage({ type: 'vault:unlock', password });
+    setMsg('enc-unlock-msg', verifyingRemote ? '正在验证远端…' : '正在解锁…');
+    const res = await sendMessage({ type: verifyingRemote ? 'vault:verifyRemote' : 'vault:unlock', password });
     btn.disabled = false;
-    if (res && res.ok) {
-      input.value = '';
-      setMsg('enc-unlock-msg', '已解锁', 'ok');
+    input.value = '';
+
+    if (verifyingRemote) {
+      if (res && res.ok) {
+        await refreshAll();
+        setMsg('enc-unlock-msg', '远端已验证，正在恢复同步', 'ok');
+      } else {
+        await refreshVault({ keepStatus: true });
+        setMsg('enc-unlock-msg', '本地仍保持解锁；远端验证未通过：' + ((res && res.error) || '请检查连接和密码库文件'), 'error');
+      }
+      return;
+    }
+
+    if (res && res.ok && res.remoteVerificationRequired && !res.remoteVerified) {
       await refreshAll();
+      setMsg('enc-unlock-msg', '本地已解锁；远端验证未通过：' + (res.remoteVerificationError || '请检查连接和密码库文件'), 'error');
+    } else if (res && res.ok) {
+      await refreshAll();
+      setMsg('enc-unlock-msg', '已解锁', 'ok');
     } else {
       setMsg('enc-unlock-msg', (res && res.error) || '解锁失败', 'error');
     }
@@ -376,7 +400,11 @@
       setResult(el('sync-status'), res.pending && res.error ? res.error + '；失败来源将自动重试。' : '同步完成 · 共 ' + (res.entries || 0) + ' 个账号' + (res.pending ? '；本地变更待同步' : ''), res.pending && res.error ? 'error' : 'ok');
     } else {
       const message = res.configured === false ? '尚未配置主同步源，请在「连接来源与配置备份」中选择共享存储源并设为主同步源。' : (res.error || '未知错误');
-      setResult(el('sync-status'), syncFailureText(message), 'error');
+      const detail = syncFailureText(message);
+      const recoveryHint = res.code === 'bad-key' || res.code === 'remote-kdf-mismatch'
+        ? '本地仍保持解锁。请在上方输入主密码验证远端；无需手动锁定。'
+        : '';
+      setResult(el('sync-status'), recoveryHint + (recoveryHint ? ' ' : '') + detail, 'error');
     }
     await refreshVault({ keepStatus: true });
   }
@@ -872,6 +900,7 @@
     state.encryption = {
       encrypted: !!res.encrypted,
       locked: !!res.locked,
+      remoteKeyConflict: !!res.remoteKeyConflict,
       kdfIterations: res.kdfIterations,
       remember: res.remember || null,
     };
