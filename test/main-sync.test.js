@@ -424,6 +424,117 @@ test('手动强制推送以本地为准并保留远端历史快照', async t => 
   assert.deepEqual(V.parse(remoteSnapshot.text).entries.map(entry => entry.username), ['remote-user']);
 });
 
+test('WebDAV 不执行条件创建时，手动本地推送只追加空槽并保留原历史', async t => {
+  const { loadBackground } = require('./helpers/background-harness');
+  const { startWebDavServer } = require('./helpers/webdav-server');
+  const dav = await startWebDavServer({ ignoreIfNoneMatch: true, return201OnOverwrite: true }); t.after(() => dav.close());
+  const url = dav.baseUrl + '/vault.json';
+  const source = { name: 'main', type: 'webdav', mainSync: true, url };
+  const remoteVault = V.upsert(V.empty(), {
+    url: 'https://remote.example', username: 'remote-user', password: 'remote-secret',
+  }).vault;
+  const oldSlotPath = '/vault-sync-history-1.json';
+  const oldSlotText = await C.encodeSyncSlot(V.serialize(remoteVault), 1, { encrypted: false }, [], '2026-01-01T00:00:00.000Z');
+  dav.seed(oldSlotPath, oldSlotText);
+
+  const fake = loadBackground();
+  await fake.send({ type: 'vault:saveEntry', entry: {
+    url: 'https://local.example', username: 'local-user', password: 'local-secret',
+  } });
+  const noSourceSync = await fake.send({ type: 'vault:sync' });
+  assert.equal(noSourceSync.configured, false);
+  fake.store.set('settings', { webdavUrl: url, authType: 'none', createDirs: true });
+
+  const pushed = await fake.send({ type: 'vault:push' });
+  assert.equal(pushed.ok, true, pushed.error);
+  assert.equal(dav.files.get(oldSlotPath).content, oldSlotText, '不支持条件创建时也不能覆盖已有历史槽');
+  const paths = P.rotationUrls(source).slots.map(value => new URL(value).pathname);
+  const newPath = paths.find(path => path !== oldSlotPath && dav.files.has(path));
+  assert.ok(newPath, '新版本写入另一个空槽');
+  const newest = await M.create(source, P, C, V).read();
+  assert.deepEqual(newest.vault.entries.map(entry => entry.username), ['local-user']);
+  assert.equal([...dav.files.keys()].some(path => path.includes('-probe-')), false, '条件探测临时文件已清理');
+  const newPut = dav.calls.find(call => call.method === 'PUT' && call.path === newPath);
+  assert.ok(newPut);
+  assert.equal(newPut.ifNoneMatch, null, '兼容路径直接写入已检查为空的槽');
+  const status = await fake.send({ type: 'vault:list' });
+  assert.match(status.notice, /没有跨设备写入锁/);
+});
+
+test('条件创建不支持且远端密钥不匹配时，手动本地推送追加新密文并保留旧槽', async t => {
+  const { loadBackground } = require('./helpers/background-harness');
+  const { startWebDavServer } = require('./helpers/webdav-server');
+  const dav = await startWebDavServer({ ignoreIfNoneMatch: true, return201OnOverwrite: true }); t.after(() => dav.close());
+  const url = dav.baseUrl + '/vault.json';
+  const source = { name: 'main', type: 'webdav', mainSync: true, url };
+  const localKdf = C.createKdf(10000), remoteKdf = C.createKdf(10000);
+  const localKey = await C.deriveKey('local-master-password', localKdf);
+  const remoteKey = await C.deriveKey('remote-master-password', remoteKdf);
+  const localVault = V.upsert(V.empty(), {
+    url: 'https://local.example', username: 'local-user', password: 'local-secret',
+  }).vault;
+  const remoteVault = V.upsert(V.empty(), {
+    url: 'https://remote.example', username: 'remote-user', password: 'remote-secret',
+  }).vault;
+  const localCipher = await C.encryptText(V.serialize(localVault), localKey, localKdf);
+  const oldSlotPath = '/vault-sync-history-1.json';
+  const oldSlotText = await C.encodeSyncSlot(V.serialize(remoteVault), 1, {
+    encrypted: true, key: remoteKey, kdf: remoteKdf,
+  }, [], '2026-01-01T00:00:00.000Z');
+  dav.seed(oldSlotPath, oldSlotText);
+  const store = new Map([
+    ['settings', { webdavUrl: url, webdavRotationConsent: url, authType: 'none', createDirs: true, encryptVault: true }],
+    ['vaultCache', { encrypted: true, kdf: localKdf, cipher: localCipher, dirty: true, rev: 1,
+      lastSyncAt: null, lastError: '远端密钥未通过校验', notice: '', remoteKeyConflict: true }],
+  ]);
+  const session = new Map([['vaultKey', await C.exportKey(localKey)]]);
+  const fake = loadBackground({ store, session });
+
+  const pushed = await fake.send({ type: 'vault:push' });
+  assert.equal(pushed.ok, true, pushed.error);
+  assert.equal(dav.files.get(oldSlotPath).content, oldSlotText, '无法用本地密钥解密的旧槽仍原样保留');
+  const paths = P.rotationUrls(source).slots.map(value => new URL(value).pathname);
+  const newPath = paths.find(path => path !== oldSlotPath && dav.files.has(path));
+  assert.ok(newPath);
+  const latest = await M.create(source, P, C, V).read(localKey);
+  assert.deepEqual(latest.vault.entries.map(entry => entry.username), ['local-user']);
+  const status = await fake.send({ type: 'vault:list' });
+  assert.equal(status.remoteKeyConflict, false);
+  assert.equal(status.locked, false);
+  assert.equal(status.vault.entries[0].password, 'local-secret');
+});
+
+test('WebDAV 条件创建不可用且历史槽全满时，不覆盖任何旧槽', async t => {
+  const { loadBackground } = require('./helpers/background-harness');
+  const { startWebDavServer } = require('./helpers/webdav-server');
+  const dav = await startWebDavServer({ ignoreIfNoneMatch: true, return201OnOverwrite: true }); t.after(() => dav.close());
+  const url = dav.baseUrl + '/vault.json';
+  const source = { name: 'main', type: 'webdav', mainSync: true, url };
+  const oldVault = V.upsert(V.empty(), {
+    url: 'https://remote.example', username: 'remote-user', password: 'remote-secret',
+  }).vault;
+  const paths = P.rotationUrls(source).slots.map(value => new URL(value).pathname);
+  const before = new Map();
+  for (let index = 0; index < paths.length; index++) {
+    const text = await C.encodeSyncSlot(V.serialize(oldVault), index + 1, { encrypted: false }, [], new Date(Date.now() - (paths.length - index) * 1000).toISOString());
+    dav.seed(paths[index], text);
+    before.set(paths[index], text);
+  }
+  const fake = loadBackground();
+  await fake.send({ type: 'vault:saveEntry', entry: {
+    url: 'https://local.example', username: 'local-user', password: 'local-secret',
+  } });
+  const noSourceSync = await fake.send({ type: 'vault:sync' });
+  assert.equal(noSourceSync.configured, false);
+  fake.store.set('settings', { webdavUrl: url, authType: 'none', createDirs: true });
+
+  const pushed = await fake.send({ type: 'vault:push' });
+  assert.equal(pushed.ok, false);
+  assert.match(pushed.error, /没有空同步历史槽/);
+  for (const [path, text] of before) assert.equal(dav.files.get(path).content, text, '满槽时保留每一份旧历史');
+  assert.equal(dav.calls.some(call => call.method === 'PUT' && paths.includes(call.path)), false);
+});
+
 test('后台 WebDAV 同步保留原始 vault.json，并把新版本写入独立历史文件', async t => {
   const { loadBackground } = require('./helpers/background-harness');
   const { startWebDavServer } = require('./helpers/webdav-server');
@@ -962,6 +1073,46 @@ test('远端 KDF 元数据与本地密钥状态不一致时保留本地 KDF 并�
   assert.equal(status.kdfIterations, kdf.iterations);
   assert.equal(status.vault.entries[0].password, 'local-secret');
   assert.equal(dav.files.get('/vault-sync-history-1.json').content, remoteBefore);
+});
+
+test('远端已清空时验证入口提示从本地重建，不假称密码错误或改动远端', async t => {
+  const { loadBackground } = require('./helpers/background-harness');
+  const { startWebDavServer } = require('./helpers/webdav-server');
+  const dav = await startWebDavServer({ ignoreIfNoneMatch: true, return201OnOverwrite: true }); t.after(() => dav.close());
+  const url = dav.baseUrl + '/vault.json';
+  const kdf = C.createKdf(10000), key = await C.deriveKey('master-password', kdf);
+  const localVault = V.upsert(V.empty(), {
+    url: 'https://local.example', username: 'local-user', password: 'local-secret',
+  }).vault;
+  const cipher = await C.encryptText(V.serialize(localVault), key, kdf);
+  const store = new Map([
+    ['settings', { webdavUrl: url, webdavRotationConsent: url, authType: 'none', createDirs: true, encryptVault: true }],
+    ['vaultCache', { encrypted: true, kdf, cipher, dirty: true, rev: 1, lastSyncAt: null, notice: '', remoteKeyConflict: true }],
+  ]);
+  const session = new Map([['vaultKey', await C.exportKey(key)]]);
+  const fake = loadBackground({ store, session });
+
+  const result = await fake.send({ type: 'vault:verifyRemote', password: 'master-password' });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'remote-verify');
+  assert.match(result.error, /远端同步文件不存在，无法验证主密码/);
+  assert.match(result.error, /立即同步（以本地为准）/);
+  assert.match(result.error, /本地仍保持解锁/);
+  assert.equal(dav.files.size, 0, '验证远端不会向空远端写入任何文件');
+  assert.equal(dav.calls.some(call => call.method === 'PUT'), false);
+  const status = await fake.send({ type: 'vault:list' });
+  assert.equal(status.locked, false);
+  assert.equal(status.remoteKeyConflict, true);
+  assert.equal(status.vault.entries[0].password, 'local-secret');
+
+  const pushed = await fake.send({ type: 'vault:push' });
+  assert.equal(pushed.ok, true, pushed.error);
+  const source = { name: 'main', type: 'webdav', mainSync: true, url };
+  const latest = await M.create(source, P, C, V).read(key);
+  assert.deepEqual(latest.vault.entries.map(entry => entry.username), ['local-user']);
+  const recoveredStatus = await fake.send({ type: 'vault:list' });
+  assert.equal(recoveredStatus.remoteKeyConflict, false, '本地重建成功后清除远端冲突状态');
+  assert.match(recoveredStatus.notice, /没有跨设备写入锁/);
 });
 
 test('远端使用同一主密码重新派生密钥时，可在本地保持解锁下验证并恢复同步', async t => {

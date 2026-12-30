@@ -8,6 +8,7 @@
  *  - weakEtag：返回 W/"..."，但接受去掉 W/ 的强形式（Apache 做 gzip 时的常见行为）
  *  - rotatingEtag：每次请求 ETag 都变（ETag 不是稳定校验符）
  *  - rejectIfMatch：只要带 If-Match 就 412（完全不支持条件写入）
+ *  - ignoreIfNoneMatch：忽略 create-only 条件；return201OnOverwrite 可模拟重复 PUT 仍返回 201 的端点
  */
 const http = require('node:http');
 const crypto = require('node:crypto');
@@ -20,6 +21,8 @@ async function startWebDavServer(options) {
   const omitEtag = !!opts.omitEtag;
   const rotatingEtag = !!opts.rotatingEtag;
   const rejectIfMatch = !!opts.rejectIfMatch;
+  const ignoreIfNoneMatch = !!opts.ignoreIfNoneMatch;
+  const return201OnOverwrite = !!opts.return201OnOverwrite;
   let etagNonce = 0;
 
   function etagOf(file) {
@@ -88,7 +91,7 @@ async function startWebDavServer(options) {
       const commit = () => {
         const current = files.get(pathname);
         const ifMatch = req.headers['if-match'];
-        if (req.headers['if-none-match'] === '*' && current) {
+        if (!ignoreIfNoneMatch && req.headers['if-none-match'] === '*' && current) {
           res.writeHead(412); res.end('precondition failed'); return;
         }
         if (ifMatch) {
@@ -111,7 +114,7 @@ async function startWebDavServer(options) {
         }
         version += 1;
         files.set(pathname, { content: body, version, modifiedAt: Date.now() });
-        res.writeHead(current ? 204 : 201, { ETag: etagOf(files.get(pathname)) });
+        res.writeHead(current && !return201OnOverwrite ? 204 : 201, { ETag: etagOf(files.get(pathname)) });
         res.end();
       };
 

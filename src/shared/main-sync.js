@@ -271,9 +271,11 @@
       }, {
         expectedText: expectedText || null,
         forceReplace: !!(mode && mode.forceReplace),
-        // Ordinary sync never falls back to overwriting existing history when
-        // the server cannot safely enforce conditional operations. The
-        // confirmed local-replacement path still keeps the lock/read-back checks.
+        // Only an explicitly confirmed local replacement may use the WebDAV
+        // append-only compatibility path when conditional creation is unsupported.
+        // It writes to an empty slot, never overwrites or prunes history, and warns about races.
+        allowUnsafeAppend: !!(mode && mode.forceReplace),
+        // Ordinary sync never falls back to overwriting existing history.
         allowUnsafeFallback: false,
         verifyNew: verify(mode.encrypted ? mode.key : null),
         checkRows: newerUnknown,

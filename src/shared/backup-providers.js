@@ -1090,6 +1090,77 @@
     if (!verified || verified.sequence !== sequence) throw new Error('对象同步直接覆盖后校验失败');
     return { warning: '对象存储条件操作不可用，已直接覆盖最新有效版本；并发可能丢失更新，网络中断可能损坏最新版本', unsafe: true };
   }
+  async function appendMainSyncVersionWithoutConditionalCreate(source, verify, makeText, options) {
+    const opts = options || {};
+    validate(source);
+    if (!source.mainSync || source.type === 's3' || source.type === 'r2') {
+      throw new Error('无条件追加仅适用于 WebDAV 主同步');
+    }
+    const auth = davAuth(source);
+    const forceReplace = opts.forceReplace === true;
+    if (!forceReplace) throw new Error('无条件追加仅允许在明确确认以本地为准后使用');
+    const scan = await readSyncRows(source, { forceReplace });
+    const rows = scan.rows;
+    for (const row of rows) {
+      if (!row.exists) continue;
+      try {
+        row.verified = await verify(row.text);
+        if (!row.verified || !Number.isSafeInteger(row.verified.sequence) || row.verified.sequence < 0) throw new Error('无效同步版本');
+        row.sequence = row.verified.sequence;
+        row.sequenceHint = row.verified.sequence;
+        row.createdAt = row.verified.createdAt || row.createdAt;
+        row.valid = true;
+      } catch (_) { row.valid = false; }
+    }
+    const valid = forceReplace
+      ? rows.filter(row => row.valid).sort(newestHistoryFirst)
+      : orderedVersions(rows, true);
+    if (!forceReplace) {
+      if (!valid.length && rows.some(row => row.exists)) throw new Error('远端历史无法验证，普通同步不会覆盖已有文件');
+      if (opts.checkRows) await opts.checkRows(rows, valid);
+      const current = valid.length ? valid[0].text : scan.legacy.exists ? scan.legacy.text : null;
+      if (current !== opts.expectedText) { const error = new Error('远端同步版本已变化，请重新读取并合并'); error.code = 'conflict'; throw error; }
+    }
+
+    // This compatibility path is deliberately append-only: it never targets an
+    // existing slot and never prunes history. If the endpoint cannot enforce
+    // create-only semantics, a GET-before-PUT still has a cross-device race;
+    // use an empty slot and report that limitation instead of overwriting data.
+    const empty = rows.filter(row => !row.exists);
+    if (!empty.length) throw new Error('服务器不支持条件创建，且没有空同步历史槽；为保留已有文件，本次未写入');
+    const randomSlot = Number.parseInt(crypto.randomUUID().slice(0, 8), 16) % empty.length;
+    const candidate = empty[randomSlot];
+    const highestSequence = rows.reduce((max, row) => Math.max(max,
+      Number.isSafeInteger(row.sequence) ? row.sequence : 0,
+      forceReplace && Number.isSafeInteger(row.sequenceHint) ? row.sequenceHint : 0), 0);
+    const sequence = highestSequence + 1;
+    if (!Number.isSafeInteger(sequence)) throw new Error('同步序号已用尽；为保留已有文件，本次未写入');
+    const createdAt = forceReplace ? nextForceHistoryTimestamp(rows) : nextHistoryTimestamp(rows);
+    const scanForWrite = { rows, valid, candidate, createdAt };
+    const text = await makeText(sequence, scanForWrite);
+    const verifyNew = opts.verifyNew || verify;
+    const prepared = await verifyNew(text);
+    if (!prepared || prepared.sequence !== sequence || prepared.createdAt !== createdAt) throw new Error('新同步版本写入前校验失败，未更改历史文件');
+
+    const currentSlot = await davGet(candidate.url, auth, 32 * 1024 * 1024, '确认空同步槽');
+    if (currentSlot.exists) { const error = new Error('所选同步槽在写入前已被占用；没有覆盖该文件，请重试'); error.code = 'conflict'; throw error; }
+    await beforeRemoteWrite(opts);
+    const put = await davFetch(candidate.url, {
+      method: 'PUT',
+      headers: { Authorization: auth, 'Content-Type': 'application/json' },
+      body: text,
+    }, '追加新同步历史');
+    if (put.status === 412) { const error = new Error(davHttp('追加新同步历史', put.status)); error.code = 'conflict'; throw error; }
+    if (!put.ok) throw new Error(davHttp('追加新同步历史', put.status) + '；已有历史文件未修改');
+    const readback = await davGet(candidate.url, auth, 32 * 1024 * 1024, '追加后回读新同步历史');
+    if (!readback.exists || readback.text !== text) throw new Error('新同步文件回读不一致；已有历史文件未修改，写入结果未确认');
+    const checked = await verifyNew(readback.text);
+    if (!checked || checked.sequence !== sequence || checked.createdAt !== createdAt) throw new Error('新同步文件回读校验失败；已有历史文件未修改');
+    return {
+      warning: '服务器未可靠执行条件创建；本次已追加到空历史槽并回读校验，未覆盖或清理已有历史。此模式没有跨设备写入锁，请避免多设备同时写入；空槽用尽后会停止。',
+      unsafe: true,
+    };
+  }
   async function writeRotated(source, verify, makeText, options) {
     if (source.mainSync && (source.type === 's3' || source.type === 'r2')) {
       try { return await writeObjectSyncRotated(source, verify, makeText, options); }
@@ -1100,6 +1171,9 @@
     }
     try { return await writeRotatedSafely(source, verify, makeText, options); }
     catch (error) {
+      if (options && options.allowUnsafeAppend && options.forceReplace === true && source && source.mainSync && error && error.code === 'unsupported-condition') {
+        return appendMainSyncVersionWithoutConditionalCreate(source, verify, makeText, options);
+      }
       if (!options || !options.allowUnsafeFallback || !error || error.code !== 'unsupported-condition') throw error;
       return writeRotatedUnconditionally(source, verify, makeText, options);
     }

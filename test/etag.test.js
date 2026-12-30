@@ -132,17 +132,19 @@ test('勾选兼容模式仍要探测并使用条件请求', async t => {
   assert.equal(entriesOf(server).length, 1);
 });
 
-test('条件操作不可用时强制推送失败且不覆盖旧文件', async t => {
+test('条件操作不可用时手动本地推送只追加新槽并保留旧文件', async t => {
   const server = await startWebDavServer({ rejectIfMatch: true }); t.after(() => server.close());
   const original = JSON.stringify({ version: 1, entries: [], tombstones: {} });
   server.seed('/pwdmg/vault.json', original);
   const fake = loadBackground(); fake.store.set('settings', settingsFor(server, { noIfMatch: true }));
   await capture(fake, 'alice', 'pw-1');
   const result = await fake.send({ type: 'vault:push' });
-  assert.equal(result.ok, false); assert.match(result.error, /条件/);
-  assert.equal(server.files.get('/pwdmg/vault.json').content, original);
-  assert.equal(server.latestSlot(), null);
-  assert.equal((await fake.send({ type: 'vault:list' })).dirty, true);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(server.files.get('/pwdmg/vault.json').content, original, '原始文件保持不变');
+  assert.ok(server.latestSlot(), '替换版本追加到新的空历史槽');
+  const status = await fake.send({ type: 'vault:list' });
+  assert.equal(status.dirty, false);
+  assert.match(status.notice, /没有跨设备写入锁/);
 });
 
 test('弱 ETag 的设备可拉取旧文件，但安全历史写入停止并保留原文件', async t => {
