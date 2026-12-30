@@ -684,6 +684,8 @@ test('设置页：已解锁且远端冲突时可直接验证，不要求手动�
     vault: VAULT, settings,
   };
   const verifications = [];
+  const verificationError = '远端验证未通过：远端没有可验证的加密密码库。本地仍保持解锁，远端文件未修改。';
+  let failVerification = true;
   let lockCalls = 0, unlockCalls = 0;
   const { chrome, calls } = makeChrome({
     storage: { settings },
@@ -691,6 +693,9 @@ test('设置页：已解锁且远端冲突时可直接验证，不要求手动�
       if (message.type === 'vault:list') return listResponse;
       if (message.type === 'vault:verifyRemote') {
         verifications.push(message.password);
+        if (failVerification) {
+          return { ok: false, code: 'remote-verify', localUnlocked: true, error: verificationError };
+        }
         listResponse = Object.assign({}, listResponse, { remoteKeyConflict: false, lastError: null });
         return { ok: true, remoteVerificationRequired: true, remoteVerified: true };
       }
@@ -711,8 +716,16 @@ test('设置页：已解锁且远端冲突时可直接验证，不要求手动�
   w.document.getElementById('enc-unlock-pass').value = 'same-master-password';
   w.document.getElementById('enc-unlock-btn').click();
   await until(() => verifications.length === 1, '发送远端验证');
+  await until(() => w.document.getElementById('enc-unlock-msg').textContent === verificationError, '显示远端验证原始错误');
+  assert.equal(w.document.getElementById('enc-unlock-msg').textContent, verificationError, '页面不重复拼接后台已经返回的错误前缀');
+  assert.equal(w.document.getElementById('enc-unlock').hidden, false, '失败后保留远端验证入口');
+
+  failVerification = false;
+  w.document.getElementById('enc-unlock-pass').value = 'same-master-password';
+  w.document.getElementById('enc-unlock-btn').click();
+  await until(() => verifications.length === 2, '再次发送远端验证');
   await until(() => w.document.getElementById('enc-unlock').hidden, '验证成功后隐藏输入');
-  assert.deepEqual(verifications, ['same-master-password']);
+  assert.deepEqual(verifications, ['same-master-password', 'same-master-password']);
   assert.equal(unlockCalls, 0);
   assert.equal(lockCalls, 0);
   assert.equal(calls.messages.some(message => message.type === 'vault:lock'), false);
@@ -982,7 +995,7 @@ test('设置页：手动立即同步确认后以本地为准替换远端', { ski
   syncButton.click();
   assert.equal(confirmations.length, 1);
   assert.match(confirmations[0], /远端独有账号/);
-  assert.match(confirmations[0], /条件写入/);
+  assert.match(confirmations[0], /条件创建/);
   await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(calls.messages.some(m => m.type === 'vault:push'), false, '取消确认后不触发替换');
 

@@ -2180,6 +2180,11 @@
         const client = syncClient(settings);
         const remote = client.rotation ? await client.rotation.read(null, password) : await client.read();
         envelope = remote.exists ? (client.rotation ? remote.envelope : Crypto.parseEnvelope(remote.text)) : null;
+        if (!remote.exists) {
+          remoteVerificationError = '远端同步文件不存在，无法验证主密码；如已清空远端，可在本地确认数据后使用“立即同步（以本地为准）”创建新版本';
+        } else if (!envelope) {
+          remoteVerificationError = '远端没有可验证的加密密码库文件';
+        }
         if (envelope) {
           kdf = envelope.kdf;
           key = client.rotation ? remote.key : await Crypto.deriveKey(password, kdf);
