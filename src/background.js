@@ -855,6 +855,8 @@
     if (c.encrypted && (!key || !c.kdf)) return { ok: false, code: 'locked', error: '请先解锁' };
 
     const client = syncClient(settings);
+    const directRotationReplace = !!client.rotation;
+    const previousSyncError = c.lastError;
     let written = null;
     let writtenRev = c.rev || 0;
 
@@ -864,23 +866,35 @@
       for (let attempt = 0; attempt < maxAttempts && !written; attempt++) {
         const conditional = !compat;
         let etag = null;
-        let remoteText = '';
         let remoteSnapshot = '';
         let remoteMissing = false;
         let remoteExists = false;
-        try {
-          const remote = client.rotation ? await client.rotation.readForForce(key) : await client.read();
-          remoteExists = remote.exists;
-          remoteMissing = !remote.exists;
-          if (remote.exists) {
-            etag = remote.etag || null;
-            remoteText = remote.text || '';
-            remoteSnapshot = client.rotation && remote.vault ? V.serialize(remote.vault) : remoteText;
+        if (directRotationReplace) {
+          // This button is an explicit user-authorized replacement. A readable
+          // remote snapshot is still useful for recovery, but probing/decoding
+          // old slots is best-effort only and can never block the local write.
+          remoteExists = true;
+          if (!c.remoteKeyConflict && !c.lastError) {
+            try {
+              const remote = await client.rotation.readForForce(key);
+              remoteExists = remote.exists;
+              if (remote.exists) remoteSnapshot = remote.vault ? V.serialize(remote.vault) : (remote.text || '');
+            } catch (_) { /* unreadable, mismatched-key, or full history is replaceable */ }
           }
-        } catch (err) {
-          // HTML 响应无法获取可靠的条件写入标识，仅允许用户明确选择兼容模式后覆盖。
-          if (!err || err.code !== 'html' || !compat) {
-            return { ok: false, error: errText(err) };
+        } else {
+          try {
+            const remote = await client.read();
+            remoteExists = remote.exists;
+            remoteMissing = !remote.exists;
+            if (remote.exists) {
+              etag = remote.etag || null;
+              remoteSnapshot = remote.text || '';
+            }
+          } catch (err) {
+            // HTML 响应无法获取可靠的条件写入标识，仅允许用户明确选择兼容模式后覆盖。
+            if (!err || err.code !== 'html' || !compat) {
+              return { ok: false, error: errText(err) };
+            }
           }
         }
 
@@ -896,6 +910,7 @@
             conditional,
             createOnly: remoteMissing,
             remoteExists,
+            forceReplace: directRotationReplace,
           });
         } catch (err) {
           // 后台自动同步可能正在上传，etag 过期就拿最新的再覆盖一次
@@ -908,6 +923,8 @@
       c.etag = client.rotation ? null : written.etag || null;
       c.dirty = (c.rev || 0) !== writtenRev;
       c.lastError = null;
+      c.remoteKeyConflict = false;
+      if (c.notice && c.notice === previousSyncError) c.notice = '';
       c.lastSyncAt = U.nowIso();
       await persist();
       await refreshBadge();

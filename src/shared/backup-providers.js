@@ -593,6 +593,26 @@
       return value && typeof value.createdAt === 'string' ? value.createdAt : null;
     } catch (_) { return null; }
   }
+  function extractSequenceHint(text) {
+    try {
+      const value = JSON.parse(String(text || ''));
+      return value && Number.isSafeInteger(value.sequence) && value.sequence >= 1 ? value.sequence : null;
+    } catch (_) { return null; }
+  }
+  function nextForceHistoryTimestamp(rows) {
+    // A manual replacement is explicitly allowed to discard unreadable remote
+    // history. Use visible timestamps only to ensure every replacement sorts
+    // after the files it overwrites; no password/decryption is needed here.
+    const maxCanonical = Date.parse('9999-12-31T23:59:59.999Z');
+    let latest = Math.min(Date.now(), maxCanonical);
+    for (const row of rows || []) {
+      for (const value of [row && row.createdAt, row && row.lastModified]) {
+        const parsed = historyTimestamp(value);
+        if (parsed !== null && parsed <= maxCanonical) latest = Math.max(latest, parsed);
+      }
+    }
+    return new Date(Math.min(maxCanonical, latest + 1)).toISOString();
+  }
 
   // Fixed names make history discoverable without directory listing or MOVE.
   // Main-sync uses an append-only pool: an existing file is deleted before its
@@ -642,19 +662,22 @@
       return davTimeout(error, operation);
     }
   }
-  async function scanRotation(source, verify) {
+  async function scanRotation(source, verify, options) {
+    const opts = options || {};
     const auth = davAuth(source), paths = rotationUrls(source);
     const rows = await Promise.all(paths.slots.map(async (url, index) => {
       let file;
       try { file = await davGet(url, auth, source.mainSync ? 32 * 1024 * 1024 : undefined); }
       catch (err) {
-        if (err && (err.code === 'invalid-utf8' || err.code === 'too-large')) {
-          return { url, slot: index + 1, exists: true, valid: false, etag: err.etag, lastModified: err.lastModified };
+        if (opts.forceReplace || (err && (err.code === 'invalid-utf8' || err.code === 'too-large'))) {
+          return { url, slot: index + 1, exists: true, text: '', valid: false, unreadable: true,
+            etag: err && err.etag, lastModified: err && err.lastModified, sequenceHint: null };
         }
         throw err;
       }
       if (!file.exists) return { url, slot: index + 1, exists: false };
-      const base = { url, slot: index + 1, exists: true, text: file.text, etag: file.etag, lastModified: file.lastModified, createdAt: extractCreatedAtHint(file.text) };
+      const base = { url, slot: index + 1, exists: true, text: file.text, etag: file.etag, lastModified: file.lastModified,
+        createdAt: extractCreatedAtHint(file.text), sequenceHint: extractSequenceHint(file.text) };
       try {
         const verified = await verify(file.text);
         if (!verified || !Number.isSafeInteger(verified.sequence) || verified.sequence < 0) throw new Error('无效备份');
@@ -676,6 +699,16 @@
       if (!previous) bySequence.set(row.sequence, row);
     }
     return valid;
+  }
+  function conflictingSequenceRows(rows) {
+    const bySequence = new Map(), conflicts = new Set();
+    for (const row of rows || []) {
+      if (!row || !row.valid || !Number.isSafeInteger(row.sequence)) continue;
+      const previous = bySequence.get(row.sequence);
+      if (previous && previous.text !== row.text) conflicts.add(row.sequence);
+      else if (!previous) bySequence.set(row.sequence, row);
+    }
+    return (rows || []).filter(row => row && row.valid && conflicts.has(row.sequence));
   }
   const isStrongEtag = value => typeof value === 'string' && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(value);
   function retentionShortfall(rows, selected) {
@@ -726,29 +759,35 @@
   }
   // Internal primitive for main sync: callers must authenticate candidates
   // before treating the visible sequence as authoritative.
-  async function readSyncRows(source) {
+  async function readSyncRows(source, options) {
     validate(source);
     if (!source.mainSync) throw new Error('不是主同步存储源');
+    const forceReplace = !!(options && options.forceReplace);
     if (source.type === 's3' || source.type === 'r2') {
       const slots = Array.from({ length: SYNC_HISTORY_SLOT_COUNT }, (_, index) => index + 1);
       const rows = await Promise.all(slots.map(async slot => {
         try {
           const file = await s3(source, 'GET', null, { sync: true, historySlot: slot });
-          return { slot, url: String(slot), ...file, createdAt: extractCreatedAtHint(file.text) };
+          return { slot, url: String(slot), ...file, createdAt: extractCreatedAtHint(file.text), sequenceHint: extractSequenceHint(file.text) };
         } catch (error) {
-          if (error && (error.code === 'invalid-utf8' || error.code === 'too-large')) return { slot, url: String(slot), exists: true, valid: false, etag: error.etag, lastModified: error.lastModified };
+          if (forceReplace || (error && (error.code === 'invalid-utf8' || error.code === 'too-large'))) {
+            return { slot, url: String(slot), exists: true, text: '', valid: false, unreadable: true,
+              etag: error && error.etag, lastModified: error && error.lastModified, sequenceHint: null };
+          }
           throw error;
         }
       }));
-      const legacy = rows.some(row => row.exists) ? { exists: false } : await s3(source, 'GET', null, { sync: true });
+      const legacy = rows.some(row => row.exists) || forceReplace
+        ? { exists: false } : await s3(source, 'GET', null, { sync: true });
       return { rows, legacy };
     }
-    const scan = await scanRotation(source, async () => { throw new Error('not verified'); });
+    const scan = await scanRotation(source, async () => { throw new Error('not verified'); }, { forceReplace });
     // Once any rotation slot exists, the old file is not a candidate: it may
     // be stale, and even an unreadable slot must not silently fall back to it.
     // Avoid an unnecessary GET of that potentially large or slow file on
-    // every later sync. Read errors on the slots still stop the operation.
-    const legacy = scan.rows.some(row => row.exists)
+    // every later sync. Normal reads still stop on slot errors; only an
+    // explicitly confirmed local replacement may treat them as overwriteable.
+    const legacy = forceReplace || scan.rows.some(row => row.exists)
       ? { exists: false }
       : await davGet(scan.paths.base, scan.auth, 32 * 1024 * 1024);
     return { rows: scan.rows, legacy };
@@ -905,42 +944,84 @@
         write: (text, etag) => s3(source, 'PUT', text, { sync: true, syncLock: lock, etag }),
       });
       lockHeartbeat.start();
-      const scan = await readSyncRows(source);
+      const forceReplace = source.mainSync && opts.forceReplace === true;
+      const scan = await readSyncRows(source, { forceReplace });
       const rows = scan.rows;
       for (const row of rows) {
         if (!row.exists) continue;
-        try { row.verified = await verify(row.text); row.sequence = row.verified.sequence; row.createdAt = row.verified.createdAt || row.createdAt; row.valid = true; }
-        catch (_) { row.valid = false; }
+        try {
+          row.verified = await verify(row.text);
+          row.sequence = row.verified.sequence;
+          row.sequenceHint = row.verified.sequence;
+          row.createdAt = row.verified.createdAt || row.createdAt;
+          row.valid = true;
+        } catch (_) { row.valid = false; }
       }
-      const valid = orderedVersions(rows, true);
-      if (!valid.length && rows.some(row => row.exists)) throw new Error('对象同步历史均无法验证，已保留全部文件');
-      if (opts.checkRows) await opts.checkRows(rows, valid);
-      const current = valid.length ? valid[0].text : scan.legacy.exists ? scan.legacy.text : null;
-      if (current !== opts.expectedText) { const error = new Error('对象同步版本已变化，请重新读取并合并'); error.code = 'conflict'; throw error; }
-      const candidate = rows.find(row => !row.exists);
-      if (!candidate) throw new Error('对象同步历史文件池已满；为避免在新版本验证前删除历史，未更改任何文件');
-      const sequence = rows.reduce((max, row) => Math.max(max, Number.isSafeInteger(row.sequence) ? row.sequence : 0), 0) + 1;
-      if (!Number.isSafeInteger(sequence)) throw new Error('同步序号已用尽');
-      const createdAt = nextHistoryTimestamp(rows);
-      const text = await makeText(sequence, { rows, valid, candidate, createdAt });
-      const verified = await (opts.verifyNew || verify)(text);
-      if (!verified || verified.sequence !== sequence || verified.createdAt !== createdAt) throw new Error('新同步版本校验失败，未更改历史文件');
-      await lockHeartbeat.assertOwned();
-      await s3(source, 'PUT', text, {
-        sync: true,
-        historySlot: candidate.slot,
-        createOnly: true,
-        beforeWrite: async () => {
-          await beforeRemoteWrite(opts);
-          await lockHeartbeat.assertOwned();
-        },
-      });
-      const readback = await s3(source, 'GET', null, { sync: true, historySlot: candidate.slot });
-      if (!readback.exists || readback.text !== text) throw new Error('对象同步写入后回读不一致，结果未确认');
-      const checked = await (opts.verifyNew || verify)(readback.text);
-      if (!checked || checked.sequence !== sequence || checked.createdAt !== createdAt) throw new Error('对象同步写入后校验失败');
-      const appended = { ...candidate, exists: true, valid: true, text: readback.text, etag: readback.etag, lastModified: readback.lastModified, sequence, createdAt, verified: checked };
-      const cleanup = await pruneObjectHistory(source, rows.filter(row => row.exists).concat(appended));
+      const valid = forceReplace
+        ? rows.filter(row => row.valid).sort(newestHistoryFirst)
+        : orderedVersions(rows, true);
+      const sequenceConflicts = forceReplace ? conflictingSequenceRows(valid) : [];
+      if (!forceReplace) {
+        if (!valid.length && rows.some(row => row.exists)) throw new Error('对象同步历史均无法验证，已保留全部文件');
+        if (opts.checkRows) await opts.checkRows(rows, valid);
+        const current = valid.length ? valid[0].text : scan.legacy.exists ? scan.legacy.text : null;
+        if (current !== opts.expectedText) { const error = new Error('对象同步版本已变化，请重新读取并合并'); error.code = 'conflict'; throw error; }
+      }
+      const empty = rows.find(row => !row.exists);
+      let candidate = empty;
+      if (forceReplace) {
+        const invalid = rows.find(row => row.exists && !row.valid && strong(row.etag)) ||
+          rows.find(row => row.exists && !row.valid);
+        const oldestValid = valid.slice().reverse();
+        candidate = invalid || empty || oldestValid.find(row => strong(row.etag)) || oldestValid[0] || rows.find(row => row.exists);
+      }
+      if (!candidate) throw new Error(forceReplace
+        ? '没有可覆盖的同步槽'
+        : '对象同步历史文件池已满；为避免在新版本验证前删除历史，未更改任何文件');
+
+      const highestSequence = rows.reduce((max, row) => Math.max(max,
+        Number.isSafeInteger(row.sequence) ? row.sequence : 0,
+        forceReplace && Number.isSafeInteger(row.sequenceHint) ? row.sequenceHint : 0), 0);
+      let targets = [candidate];
+      if (forceReplace) {
+        for (const row of rows) {
+          if (row.exists && row !== candidate && (!row.valid || sequenceConflicts.includes(row))) targets.push(row);
+        }
+      }
+      const rebase = forceReplace && highestSequence + targets.length > Number.MAX_SAFE_INTEGER;
+      if (rebase) targets = [candidate, ...rows.filter(row => row.exists && row !== candidate)];
+      let sequence = rebase ? 0 : highestSequence;
+      for (const row of targets) {
+        sequence += 1;
+        if (!Number.isSafeInteger(sequence)) throw new Error('同步序号已用尽');
+        const createdAt = forceReplace ? nextForceHistoryTimestamp(rows) : nextHistoryTimestamp(rows);
+        const text = await makeText(sequence, { rows, valid: rows.filter(item => item.valid), candidate: row, createdAt });
+        const verifyNew = opts.verifyNew || verify;
+        const prepared = await verifyNew(text);
+        if (!prepared || prepared.sequence !== sequence || prepared.createdAt !== createdAt) throw new Error('新同步版本校验失败，未更改历史文件');
+        await lockHeartbeat.assertOwned();
+        const writeOptions = {
+          sync: true,
+          historySlot: row.slot,
+          beforeWrite: async () => {
+            await beforeRemoteWrite(opts);
+            await lockHeartbeat.assertOwned();
+          },
+        };
+        if (!row.exists) writeOptions.createOnly = true;
+        else if (strong(row.etag)) writeOptions.etag = row.etag;
+        else if (forceReplace) writeOptions.conditional = false;
+        const put = await s3(source, 'PUT', text, writeOptions);
+        const readback = await s3(source, 'GET', null, { sync: true, historySlot: row.slot });
+        if (!readback.exists || readback.text !== text) throw new Error('对象同步写入后回读不一致，结果未确认');
+        const checked = await verifyNew(readback.text);
+        if (!checked || checked.sequence !== sequence || checked.createdAt !== createdAt) throw new Error('对象同步写入后校验失败');
+        Object.assign(row, {
+          exists: true, valid: true, text: readback.text, etag: readback.etag || put.etag,
+          lastModified: readback.lastModified, sequence, sequenceHint: sequence, createdAt, verified: checked,
+        });
+      }
+      const cleanup = await pruneObjectHistory(source, rows.filter(row => row.exists));
       if (cleanup.warning) retentionWarning = cleanup.warning;
     } catch (error) { failure = error; }
     finally {
@@ -1130,18 +1211,22 @@
         },
       });
       lockHeartbeat.start();
-      const { rows } = await scanRotation(source, verify);
-      const valid = orderedVersions(rows, !!source.mainSync);
-      if (source.mainSync) {
-        // A main-sync writer must compare the version it merged with the one
-        // observed under the lock. Otherwise a concurrent device's changes
-        // could be lost even though the individual slot PUT is conditional.
+      const forceReplace = source.mainSync && opts.forceReplace === true;
+      const { rows } = await scanRotation(source, verify, { forceReplace });
+      const valid = forceReplace
+        ? rows.filter(row => row.valid).sort(newestHistoryFirst)
+        : orderedVersions(rows, !!source.mainSync);
+      const sequenceConflicts = forceReplace ? conflictingSequenceRows(valid) : [];
+      if (source.mainSync && !forceReplace) {
+        // A normal sync must compare the merged version with the one observed
+        // under the lock. An explicitly confirmed local replacement does not
+        // decrypt or compare old history; it replaces unreadable rows instead.
         if (!Object.prototype.hasOwnProperty.call(opts, 'expectedText')) throw new Error('缺少同步版本比较条件，已停止写入');
         if (!valid.length && rows.some(x => x.exists)) throw new Error('同步历史均无法验证，已停止写入并保留所有文件');
         if (opts.checkRows) await opts.checkRows(rows, valid);
         let current = valid[0] ? valid[0].text : null;
         if (current === null) {
-          const legacy = await davGet(paths.base, auth, source.mainSync ? 32 * 1024 * 1024 : undefined);
+          const legacy = await davGet(paths.base, auth, 32 * 1024 * 1024);
           current = legacy.exists ? legacy.text : null;
         }
         if (current !== opts.expectedText) {
@@ -1150,7 +1235,7 @@
           throw err;
         }
       }
-      if (!valid.length && rows.some(x => x.exists)) {
+      if (!forceReplace && !valid.length && rows.some(x => x.exists)) {
         if (!source.mainSync) throw new Error('配置备份历史均无法验证，已停止备份并保留所有文件');
         // A main-vault sync may still read its original file while adopting
         // the dedicated sync history. Config backups have no legacy fallback.
@@ -1159,7 +1244,14 @@
         try { await verify(legacy.text); } catch (_) { throw new Error('同步历史和主密码库文件均无法验证，已停止写入'); }
       }
       let candidate;
-      if (source.mainSync) {
+      if (source.mainSync && forceReplace) {
+        const invalid = rows.find(row => row.exists && !row.valid && isStrongEtag(row.etag)) ||
+          rows.find(row => row.exists && !row.valid);
+        const oldestValid = valid.slice().reverse();
+        candidate = invalid || rows.find(row => !row.exists) ||
+          oldestValid.find(row => isStrongEtag(row.etag)) || oldestValid[0] || rows.find(row => row.exists);
+        if (!candidate) throw new Error('没有可覆盖的同步槽');
+      } else if (source.mainSync) {
         candidate = rows.find(row => !row.exists);
         if (!candidate) throw new Error('同步历史文件池已满；为避免在新版本验证前删除历史，未更改任何文件');
       } else {
@@ -1175,30 +1267,49 @@
         if (!candidate) throw new Error('没有可安全覆盖的历史槽位；损坏或无法解密的文件已保留');
       }
       const highestSequence = source.mainSync
-        ? rows.reduce((max, row) => Math.max(max, Number.isSafeInteger(row.sequence) ? row.sequence : 0), 0)
+        ? rows.reduce((max, row) => Math.max(max,
+          Number.isSafeInteger(row.sequence) ? row.sequence : 0,
+          forceReplace && Number.isSafeInteger(row.sequenceHint) ? row.sequenceHint : 0), 0)
         : valid.reduce((max, row) => Math.max(max, row.sequence), 0);
-      const sequence = highestSequence + 1;
-      if (!Number.isSafeInteger(sequence)) throw new Error('备份序号已用尽');
-      const createdAt = source.mainSync ? nextHistoryTimestamp(rows) : null;
-      const body = await makeText(sequence, { rows, valid, candidate, createdAt });
-      if (typeof body !== 'string' || encoder.encode(body).length > (source.mainSync ? 32 * 1024 * 1024 : limit)) throw new Error('备份文件无效或超过 10 MB');
-      const prepared = await (opts.verifyNew || verify)(body);
-      if (!prepared || prepared.sequence !== sequence) throw new Error('新版本写入前校验失败，未更改历史文件');
-      await lockHeartbeat.assertOwned();
-      const headers = { ...common, 'Content-Type': 'application/json' };
-      if (candidate.exists) headers['If-Match'] = candidate.etag;
-      else headers['If-None-Match'] = '*';
-      await beforeRemoteWrite(opts);
-      await lockHeartbeat.assertOwned();
-      const put = await davFetch(candidate.url, { method: 'PUT', headers, body });
-      if (!put.ok) throw new Error(davHttp(source.mainSync ? '写入新同步文件' : '写入历史槽', put.status) + '，其他版本未更改');
-      const readback = await davGet(candidate.url, auth, source.mainSync ? 32 * 1024 * 1024 : undefined, source.mainSync ? '写入后回读新同步文件' : '写入后回读历史槽');
-      if (!readback.exists || readback.text !== body) throw new Error('新备份回读不一致，其他版本已保留');
-      const checked = await (opts.verifyNew || verify)(readback.text);
-      if (!checked || checked.sequence !== sequence || (createdAt && checked.createdAt !== createdAt)) throw new Error('新备份验证失败，其他版本已保留');
+      let targets = [candidate];
+      if (forceReplace) {
+        for (const row of rows) {
+          if (row.exists && row !== candidate && (!row.valid || sequenceConflicts.includes(row))) targets.push(row);
+        }
+      }
+      const rebase = forceReplace && highestSequence + targets.length > Number.MAX_SAFE_INTEGER;
+      if (rebase) targets = [candidate, ...rows.filter(row => row.exists && row !== candidate)];
+      let sequence = rebase ? 0 : highestSequence;
+      for (const row of targets) {
+        sequence += 1;
+        if (!Number.isSafeInteger(sequence)) throw new Error('备份序号已用尽');
+        const createdAt = forceReplace ? nextForceHistoryTimestamp(rows) : source.mainSync ? nextHistoryTimestamp(rows) : null;
+        const body = await makeText(sequence, { rows, valid: rows.filter(item => item.valid), candidate: row, createdAt });
+        if (typeof body !== 'string' || encoder.encode(body).length > (source.mainSync ? 32 * 1024 * 1024 : limit)) throw new Error('备份文件无效或超过大小限制');
+        const verifyNew = opts.verifyNew || verify;
+        const prepared = await verifyNew(body);
+        if (!prepared || prepared.sequence !== sequence || (createdAt && prepared.createdAt !== createdAt)) throw new Error('新版本写入前校验失败，未更改历史文件');
+        await lockHeartbeat.assertOwned();
+        const headers = { ...common, 'Content-Type': 'application/json' };
+        if (!row.exists) headers['If-None-Match'] = '*';
+        else if (!forceReplace || isStrongEtag(row.etag)) headers['If-Match'] = row.etag;
+        await beforeRemoteWrite(opts);
+        await lockHeartbeat.assertOwned();
+        const put = await davFetch(row.url, { method: 'PUT', headers, body }, forceReplace ? '覆盖同步槽' : undefined);
+        if (put.status === 412) { const error = new Error(davHttp(forceReplace ? '覆盖同步槽' : '写入同步文件', put.status)); error.code = 'conflict'; throw error; }
+        if (!put.ok) throw new Error(davHttp(forceReplace ? '覆盖同步槽' : source.mainSync ? '写入新同步文件' : '写入历史槽', put.status) + '，其他版本未更改');
+        const readback = await davGet(row.url, auth, source.mainSync ? 32 * 1024 * 1024 : undefined, forceReplace ? '覆盖后回读同步槽' : source.mainSync ? '写入后回读新同步文件' : '写入后回读历史槽');
+        if (!readback.exists || readback.text !== body) throw new Error('新备份回读不一致，其他版本已保留');
+        const checked = await verifyNew(readback.text);
+        if (!checked || checked.sequence !== sequence || (createdAt && checked.createdAt !== createdAt)) throw new Error('新备份验证失败，其他版本已保留');
+        Object.assign(row, {
+          exists: true, valid: true, text: readback.text, etag: readback.etag || null,
+          lastModified: readback.lastModified, sequence, sequenceHint: sequence,
+          createdAt: checked.createdAt || createdAt || row.createdAt, verified: checked,
+        });
+      }
       if (source.mainSync) {
-        const appended = { ...candidate, exists: true, valid: true, text: readback.text, etag: readback.etag, lastModified: readback.lastModified, sequence, createdAt, verified: checked };
-        const cleanup = await pruneWebDavHistory(auth, rows.filter(row => row.exists).concat(appended));
+        const cleanup = await pruneWebDavHistory(auth, rows.filter(row => row.exists));
         if (cleanup.warning) retentionWarning = cleanup.warning;
       }
       completed = true;
