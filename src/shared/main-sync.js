@@ -270,8 +270,10 @@
         return crypto.encodeSyncSlot(vaultText, sequence, mode, [], scan.createdAt);
       }, {
         expectedText: expectedText || null,
-        // The append-only scheme must never fall back to overwriting an older
-        // file when the server cannot safely enforce conditional operations.
+        forceReplace: !!(mode && mode.forceReplace),
+        // Ordinary sync never falls back to overwriting existing history when
+        // the server cannot safely enforce conditional operations. The
+        // confirmed local-replacement path still keeps the lock/read-back checks.
         allowUnsafeFallback: false,
         verifyNew: verify(mode.encrypted ? mode.key : null),
         checkRows: newerUnknown,

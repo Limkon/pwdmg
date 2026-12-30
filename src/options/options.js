@@ -873,7 +873,9 @@
       updateSharedUi(state.settings);
     }
     state.vault = Vault.normalize(res.vault);
-    renderNotice(res.notice);
+    // Sync failures already appear in the status line; don't repeat an identical
+    // persisted copy in the separate notice banner.
+    renderNotice(res.notice && res.notice !== res.lastError ? res.notice : '');
     state.encryption = {
       encrypted: !!res.encrypted,
       locked: !!res.locked,

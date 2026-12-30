@@ -619,6 +619,144 @@ test('强制上传绕开损坏的原始文件并写入新同步版本', async t 
   assert.equal((await M.create(source, P, C, V).read()).vault.entries[0].username, 'alice');
 });
 
+test('vault:push 在远端满槽、密钥不匹配且含损坏槽时仍只写入本地数据', async t => {
+  const { loadBackground } = require('./helpers/background-harness');
+  const { startWebDavServer } = require('./helpers/webdav-server');
+  const dav = await startWebDavServer(); t.after(() => dav.close());
+  const url = dav.baseUrl + '/vault.json';
+  const source = { name: 'main', type: 'webdav', mainSync: true, url };
+  const paths = P.rotationUrls(source);
+  const localPassword = 'local-master-password', remotePassword = 'other-master-password';
+  const localKdf = C.createKdf(10000), remoteKdf = C.createKdf(10000);
+  const localKey = await C.deriveKey(localPassword, localKdf), remoteKey = await C.deriveKey(remotePassword, remoteKdf);
+  const localVault = V.upsert(V.empty(), {
+    url: 'https://local.example', username: 'local-user', password: 'local-secret',
+  }).vault;
+  const remoteVault = V.upsert(V.empty(), {
+    url: 'https://remote.example', username: 'remote-user', password: 'remote-secret',
+  }).vault;
+  const localCipher = await C.encryptText(V.serialize(localVault), localKey, localKdf);
+  const remoteText = V.serialize(remoteVault);
+
+  for (let index = 0; index < paths.slots.length; index++) {
+    const path = new URL(paths.slots[index]).pathname;
+    if (index === 4) dav.seed(path, '{ damaged encrypted history');
+    else {
+      const createdAt = new Date(Date.now() - 60_000 + index * 1000).toISOString();
+      dav.seed(path, await C.encodeSyncSlot(remoteText, index + 1, {
+        encrypted: true, key: remoteKey, kdf: remoteKdf,
+      }, [], createdAt));
+    }
+  }
+
+  const fake = loadBackground({ store: new Map([
+    ['settings', { webdavUrl: url, webdavRotationConsent: url, authType: 'none', createDirs: true, encryptVault: true }],
+    ['vaultCache', {
+      encrypted: true, kdf: localKdf, cipher: localCipher, dirty: true, rev: 1,
+      lastSyncAt: null, lastError: null, notice: '', remoteKeyConflict: false,
+    }],
+  ]) });
+  const unlocked = await fake.send({ type: 'vault:unlock', password: localPassword });
+  assert.equal(unlocked.ok, true, unlocked.error);
+  const pushed = await fake.send({ type: 'vault:push' });
+  assert.equal(pushed.ok, true, pushed.error);
+
+  const latest = await M.create(source, P, C, V).read(localKey);
+  assert.deepEqual(latest.vault.entries.map(entry => entry.username), ['local-user'], '远端独有账号不会被合并进本地权威版本');
+  const retained = paths.slots.filter(slot => dav.files.has(new URL(slot).pathname));
+  assert.equal(retained.length, 10, '已满的历史池可以覆盖并按保留策略清理');
+  for (const path of retained) {
+    const row = await C.decodeSyncSlot(dav.files.get(new URL(path).pathname).content, localKey);
+    assert.deepEqual(V.parseStrict(row.vault).entries.map(entry => entry.username), ['local-user']);
+  }
+  const list = await fake.send({ type: 'vault:list' });
+  assert.equal(list.dirty, false);
+  assert.equal(list.remoteKeyConflict, false, '成功强制替换后清除旧远端密钥冲突状态');
+});
+
+test('对象存储 vault:push 覆盖满槽且无法用本地密钥验证的历史', async () => {
+  for (const type of ['s3', 'r2']) {
+    const originalFetch = global.fetch, object = objectServer(); global.fetch = object.fetch;
+    try {
+      const source = objectSource(type), sync = M.create(source, P, C, V);
+      const root = type === 's3'
+        ? 'https://test-bucket.s3.us-east-1.amazonaws.com/test/'
+        : 'https://' + source.accountId + '.r2.cloudflarestorage.com/test-bucket/test/';
+      const paths = Array.from({ length: 12 }, (_, index) => root + 'pwdmg-history-' + (index + 1) + '.json');
+      const localKdf = C.createKdf(10000), remoteKdf = C.createKdf(10000);
+      const localKey = await C.deriveKey('local-object-password', localKdf);
+      const remoteKey = await C.deriveKey('remote-object-password', remoteKdf);
+      const localText = V.serialize(V.upsert(V.empty(), {
+        url: 'https://local.example', username: 'local-user', password: 'local-secret',
+      }).vault);
+      const remoteText = V.serialize(V.upsert(V.empty(), {
+        url: 'https://remote.example', username: 'remote-user', password: 'remote-secret',
+      }).vault);
+      for (let index = 0; index < paths.length; index++) {
+        if (index === 4) object.seed(paths[index], '{ damaged object history');
+        else object.seed(paths[index], await C.encodeSyncSlot(remoteText, index + 1, {
+          encrypted: true, key: remoteKey, kdf: remoteKdf,
+        }, [], new Date(Date.now() - 60_000 + index * 1000).toISOString()));
+      }
+
+      const written = await sync.write('stale expected text is ignored for an explicit replacement', localText, {
+        encrypted: true, key: localKey, kdf: localKdf, forceReplace: true,
+      }, localKey);
+      assert.ok(written);
+      const latest = await sync.read(localKey);
+      assert.deepEqual(latest.vault.entries.map(entry => entry.username), ['local-user'], type + ' 未合并远端独有数据');
+      const retained = paths.filter(path => object.files.has(path));
+      assert.equal(retained.length, 10, type + ' 已满历史池允许覆盖并按保留策略清理');
+      for (const path of retained) {
+        const row = await C.decodeSyncSlot(object.files.get(path).text, localKey);
+        assert.deepEqual(V.parseStrict(row.vault).entries.map(entry => entry.username), ['local-user']);
+      }
+    } finally { global.fetch = originalFetch; }
+  }
+});
+
+test('明确本地替换可修复重复序号冲突的同步历史', async () => {
+  const originalFetch = global.fetch, dav = server(); global.fetch = dav.fetch;
+  const source = { name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' };
+  const paths = P.rotationUrls(source), sync = M.create(source, P, C, V);
+  const remoteA = V.serialize(V.upsert(V.empty(), { url: 'https://a.example', username: 'remote-a', password: 'a' }).vault);
+  const remoteB = V.serialize(V.upsert(V.empty(), { url: 'https://b.example', username: 'remote-b', password: 'b' }).vault);
+  const local = V.serialize(V.upsert(V.empty(), { url: 'https://local.example', username: 'local-user', password: 'local' }).vault);
+  try {
+    dav.seed(paths.slots[0], await C.encodeSyncSlot(remoteA, 4, { encrypted: false }, [], '2026-01-01T00:00:00.000Z'));
+    dav.seed(paths.slots[1], await C.encodeSyncSlot(remoteB, 4, { encrypted: false }, [], '2026-01-02T00:00:00.000Z'));
+    await assert.rejects(sync.read(), /序号冲突/);
+    await sync.write('ignored', local, { encrypted: false, forceReplace: true }, null);
+    assert.deepEqual((await sync.read()).vault.entries.map(entry => entry.username), ['local-user']);
+  } finally { global.fetch = originalFetch; }
+});
+
+test('明确本地替换不会因单个历史槽读取错误而中止', async () => {
+  const originalFetch = global.fetch, dav = server();
+  const source = { name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' };
+  const paths = P.rotationUrls(source), text = V.serialize(V.upsert(V.empty(), {
+    url: 'https://local.example', username: 'local-user', password: 'local-secret',
+  }).vault);
+  let failedSlotRead = false, slotWritten = false;
+  global.fetch = async (input, options) => {
+    if (String(input) === paths.slots[0] && options.method === 'GET' && !slotWritten && !failedSlotRead) {
+      failedSlotRead = true;
+      return new Response('temporarily unreadable', { status: 503 });
+    }
+    if (String(input) === paths.slots[0] && options.method === 'PUT') slotWritten = true;
+    return dav.fetch(String(input), options);
+  };
+  try {
+    const result = await M.create(source, P, C, V).write('ignored expected version', text, {
+      encrypted: false, forceReplace: true,
+    }, null);
+    assert.ok(result);
+    assert.equal(failedSlotRead, true);
+    assert.equal(slotWritten, true);
+    assert.equal((await M.create(source, P, C, V).read()).vault.entries[0].username, 'local-user');
+  } finally { global.fetch = originalFetch; }
+});
+
 test('后台拉取损坏历史时回退并显示提示，不删除受损槽', async t => {
   const { loadBackground } = require('./helpers/background-harness');
   const { startWebDavServer } = require('./helpers/webdav-server');

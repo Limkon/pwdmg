@@ -1089,6 +1089,34 @@ test('设置页：后台留下严重提示时显示横幅，点「知道了」�
   dom.window.close();
 });
 
+test('设置页：同步状态与提示横幅不重复显示同一错误', { skip }, async () => {
+  const error = '同步历史无法验证：当前主密码不匹配；远端文件未修改';
+  const settings = { autoSave: true, autoPrompt: true, autoOpenPanel: false, autoFillSingle: true,
+    allowSubdomains: true, confirmPasswordChange: true, syncIntervalMin: 15 };
+  const { chrome } = makeChrome({
+    storage: { settings },
+    sendMessage: async message => {
+      if (message.type === 'vault:list') return {
+        ok: true, configured: true, lastError: error, notice: error, encrypted: false,
+        locked: false, vault: VAULT, settings,
+      };
+      if (message.type === 'vault:history') return { ok: true, items: [] };
+      return { ok: true };
+    },
+  });
+  const dom = new JSDOM(read('src/options/options.html'), {
+    url: 'https://localhost/options.html', pretendToBeVisual: true, runScripts: 'outside-only',
+  });
+  const w = dom.window; w.chrome = chrome;
+  w.eval(SHARED.api); w.eval(SHARED.util); w.eval(SHARED.vault); w.eval(SHARED.webdav); w.eval(SHARED.csv); w.eval(SHARED.store);
+  w.eval(read('src/options/options.js'));
+
+  await until(() => w.document.getElementById('sync-status').textContent.includes(error), '显示同步错误');
+  assert.equal(w.document.getElementById('notice-bar').hidden, true, '同一错误已在同步状态显示，不重复显示横幅');
+  assert.equal(w.document.getElementById('notice-text').textContent, '');
+  w.close();
+});
+
 test('弹窗：后台提示（如加密参数丢失）会在横幅里显示', { skip }, async () => {
   const notice = '远端密码库是明文，本地也找不到主密码参数，主密码加密已失效。';
   const { chrome } = makeChrome({
