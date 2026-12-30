@@ -1,8 +1,7 @@
 'use strict';
 
 /**
- * ETag 兼容性：有的 WebDAV 服务器 ETag 是弱校验符、每次都在变，或者干脆不接受 If-Match。
- * 这些服务器上「第一次建文件能成功、之后每次同步都 412」，本文件锁住降级逻辑。
+ * ETag 兼容性：覆盖底层 WebDAV 客户端行为，并确保主同步历史在条件写入不可用时 fail closed。
  */
 
 const test = require('node:test');
@@ -92,14 +91,15 @@ test('write：弱 ETag 用强形式发送，能写入', async (t) => {
  * 同步层
  * ------------------------------------------------------------------ */
 
-test('服务器返回弱 ETag 时降级写入并提示风险', async t => {
+test('服务器返回弱 ETag 时拒绝安全历史写入并保留文件', async t => {
   const server = await startWebDavServer({ weakEtag: true }); t.after(() => server.close());
   const fake = loadBackground(); fake.store.set('settings', settingsFor(server));
   await capture(fake, 'alice', 'pw-1');
   const sync = await fake.send({ type: 'vault:sync' });
-  assert.equal(sync.ok, true, sync.error);
-  assert.ok(server.latestSlot());
-  assert.match((await fake.send({ type: 'vault:list' })).notice, /并发可能丢失/);
+  assert.equal(sync.ok, false);
+  assert.match(sync.error, /强 ETag/);
+  assert.equal(server.latestSlot(), null);
+  assert.equal([...server.files.keys()].some(path => /-sync-history-\d+\.json$/.test(path)), false);
 });
 
 test('ETag 不稳定时兼容模式也不能绕过安全保护', async t => {
@@ -111,14 +111,14 @@ test('ETag 不稳定时兼容模式也不能绕过安全保护', async t => {
   assert.equal((await fake.send({ type: 'vault:list' })).dirty, true);
 });
 
-test('独立探测确认服务器拒绝有效 If-Match 时降级写入', async t => {
+test('独立探测确认服务器拒绝有效 If-Match 时停止且不创建历史', async t => {
   const server = await startWebDavServer({ rejectIfMatch: true }); t.after(() => server.close());
   const fake = loadBackground(); fake.store.set('settings', settingsFor(server));
   await capture(fake, 'alice', 'pw-1');
   const result = await fake.send({ type: 'vault:sync' });
-  assert.equal(result.ok, true, result.error);
-  assert.ok(server.latestSlot());
-  assert.match((await fake.send({ type: 'vault:list' })).notice, /直接覆盖/);
+  assert.equal(result.ok, false);
+  assert.match(result.error, /If-Match/);
+  assert.equal(server.latestSlot(), null);
 });
 
 test('勾选兼容模式仍要探测并使用条件请求', async t => {
@@ -132,31 +132,31 @@ test('勾选兼容模式仍要探测并使用条件请求', async t => {
   assert.equal(entriesOf(server).length, 1);
 });
 
-test('条件操作不可用时强制推送不覆盖旧文件', async t => {
+test('条件操作不可用时强制推送失败且不覆盖旧文件', async t => {
   const server = await startWebDavServer({ rejectIfMatch: true }); t.after(() => server.close());
   const original = JSON.stringify({ version: 1, entries: [], tombstones: {} });
   server.seed('/pwdmg/vault.json', original);
   const fake = loadBackground(); fake.store.set('settings', settingsFor(server, { noIfMatch: true }));
   await capture(fake, 'alice', 'pw-1');
   const result = await fake.send({ type: 'vault:push' });
-  assert.equal(result.ok, true, result.error); assert.equal(server.files.get('/pwdmg/vault.json').content, original);
-  assert.ok(server.latestSlot());
+  assert.equal(result.ok, false); assert.match(result.error, /条件/);
+  assert.equal(server.files.get('/pwdmg/vault.json').content, original);
+  assert.equal(server.latestSlot(), null);
+  assert.equal((await fake.send({ type: 'vault:list' })).dirty, true);
 });
 
-test('弱 ETag 的设备可拉取旧文件、写入多槽并尽力刷新旧副本', async t => {
+test('弱 ETag 的设备可拉取旧文件，但安全历史写入停止并保留原文件', async t => {
   const server = await startWebDavServer({ weakEtag: true }); t.after(() => server.close());
   const original = JSON.stringify({ version: 1, entries: [], tombstones: {} }); server.seed('/pwdmg/vault.json', original);
   const fake = loadBackground(); fake.store.set('settings', settingsFor(server, { noIfMatch: true }));
   assert.equal((await fake.send({ type: 'vault:pull' })).ok, true);
   await capture(fake, 'alice', 'pw-1');
   const synced = await fake.send({ type: 'vault:sync' });
-  assert.equal(synced.ok, true, synced.error);
-  const legacy = server.files.get('/pwdmg/vault.json').content;
-  assert.notEqual(legacy, original, '候选文件更大时应更新现有兼容副本');
-  assert.equal(JSON.parse(legacy).entries[0].username, 'alice');
-  assert.ok(server.calls.some(call => call.method === 'PUT' && call.path === '/pwdmg/vault.json' && call.ifMatch === '"1"'),
-    '弱 ETag 会通过 WebDAV 客户端兼容转换后用于条件写入');
-  assert.ok(server.latestSlot());
+  assert.equal(synced.ok, false);
+  assert.match(synced.error, /强 ETag/);
+  assert.equal(server.files.get('/pwdmg/vault.json').content, original, '旧单文件保持只读');
+  assert.equal(server.latestSlot(), null);
+  assert.equal(server.calls.some(call => call.method === 'PUT' && /-sync-history-\d+\.json$/.test(call.path)), false);
 });
 
 test('可靠条件服务器上加密最新槽不包含明文且可由另一设备解锁', async t => {

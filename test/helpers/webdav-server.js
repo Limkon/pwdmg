@@ -192,7 +192,8 @@ async function startWebDavServer(options) {
       const dot = base.lastIndexOf('.');
       const stem = dot > base.lastIndexOf('/') ? base.slice(0, dot) : base;
       const ext = dot > base.lastIndexOf('/') ? base.slice(dot) : '.json';
-      const rows = [1, 2, 3].map(n => files.get(stem + '-sync-history-' + n + ext)).filter(Boolean)
+      const rows = Array.from({ length: 12 }, (_, index) => index + 1)
+        .map(n => files.get(stem + '-sync-history-' + n + ext)).filter(Boolean)
         .map(file => { try { return { file, slot: JSON.parse(file.content) }; } catch (_) { return null; } })
         .filter(x => x && x.slot.format === 'pwdmg-sync-slot' && Number.isSafeInteger(x.slot.sequence))
         .sort((a, b) => b.slot.sequence - a.slot.sequence);

@@ -129,6 +129,18 @@ test('主同步槽版本序号经过加密认证，明文校验可发现截断�
   await assert.rejects(C.decodeSyncSlot(plain.slice(0, -2)), /格式/);
 });
 
+test('同步槽 createdAt 必须规范且与认证 payload 一致', async () => {
+  const createdAt = '2026-12-13T00:00:00.000Z';
+  const plain = await C.encodeSyncSlot('{"entries":[]}', 7, {encrypted: false}, [], createdAt);
+  assert.equal((await C.decodeSyncSlot(plain)).createdAt, createdAt);
+  const tampered = JSON.parse(plain);
+  tampered.createdAt = '2026-12-14T00:00:00.000Z';
+  await assert.rejects(C.decodeSyncSlot(JSON.stringify(tampered)), /时间戳校验失败/);
+  await assert.rejects(C.encodeSyncSlot('{}', 8, {}, [], '2026-12-13'), /时间戳无效/);
+  const legacy = await C.encodeSyncSlot('{"entries":[]}', 9, {});
+  assert.equal((await C.decodeSyncSlot(legacy)).createdAt, null, '旧格式没有时间戳仍可读取');
+});
+
 test('认证成功但明文含无效 UTF-8 时不静默替换密码字符', async () => {
   const kdf = C.createKdf(10000), key = await C.deriveKey('master-password', kdf);
   const iv = C.randomBytes(12);

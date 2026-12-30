@@ -237,19 +237,34 @@
     return bytesToBase64(new Uint8Array(bytes));
   }
 
-  async function encodeSyncSlot(vaultText, sequence, mode, retire) {
+  function canonicalSyncTimestamp(value) {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return false;
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) && new Date(parsed).toISOString() === value;
+  }
+
+  async function encodeSyncSlot(vaultText, sequence, mode, retire, createdAt) {
     if (!Number.isSafeInteger(sequence) || sequence < 1 || typeof vaultText !== 'string') {
       throw new CryptoError('同步版本数据无效', 'invalid-sync-slot');
     }
+    if (createdAt !== undefined && createdAt !== null && !canonicalSyncTimestamp(createdAt)) {
+      throw new CryptoError('同步版本时间戳无效', 'invalid-sync-slot');
+    }
     const retired = retire || [];
     if (!Array.isArray(retired) || retired.length > 3 || retired.some(x => typeof x !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(x))) throw new CryptoError('同步历史认证数据无效', 'invalid-sync-slot');
-    const payload = JSON.stringify({ format: SYNC_FORMAT, version: 1, sequence, vault: vaultText, retired });
+    const payloadValue = { format: SYNC_FORMAT, version: 1, sequence, vault: vaultText, retired };
+    if (createdAt) payloadValue.createdAt = createdAt;
+    const payload = JSON.stringify(payloadValue);
     if (mode && mode.encrypted) {
       if (!mode.key || !mode.kdf) throw new CryptoError('缺少同步加密密钥', 'invalid-key');
       const envelope = await encryptText(payload, mode.key, mode.kdf);
-      return JSON.stringify({ format: SYNC_FORMAT, version: 1, sequence, encrypted: true, envelope });
+      const slot = { format: SYNC_FORMAT, version: 1, sequence, encrypted: true, envelope };
+      if (createdAt) slot.createdAt = createdAt;
+      return JSON.stringify(slot);
     }
-    return JSON.stringify({ format: SYNC_FORMAT, version: 1, sequence, encrypted: false, payload, checksum: await syncChecksum(payload) });
+    const slot = { format: SYNC_FORMAT, version: 1, sequence, encrypted: false, payload, checksum: await syncChecksum(payload) };
+    if (createdAt) slot.createdAt = createdAt;
+    return JSON.stringify(slot);
   }
 
   function inspectSyncSlot(text) {
@@ -258,6 +273,7 @@
     if (!slot || slot.format !== SYNC_FORMAT || slot.version !== 1 || !Number.isSafeInteger(slot.sequence) || slot.sequence < 1 || typeof slot.encrypted !== 'boolean') {
       throw new CryptoError('同步版本格式无效', 'invalid-sync-slot');
     }
+    if (slot.createdAt !== undefined && !canonicalSyncTimestamp(slot.createdAt)) throw new CryptoError('同步版本时间戳无效', 'invalid-sync-slot');
     if (slot.encrypted && (!slot.envelope || !parseEnvelope(JSON.stringify(slot.envelope)))) {
       throw new CryptoError('同步版本加密信封无效', 'invalid-sync-slot');
     }
@@ -282,9 +298,14 @@
     if (!payload || payload.format !== SYNC_FORMAT || payload.version !== 1 || payload.sequence !== slot.sequence || typeof payload.vault !== 'string') {
       throw new CryptoError('同步版本序号或内容校验失败', 'invalid-sync-slot');
     }
+    if (payload.createdAt !== undefined && !canonicalSyncTimestamp(payload.createdAt)) throw new CryptoError('同步版本时间戳无效', 'invalid-sync-slot');
+    if ((slot.createdAt === undefined) !== (payload.createdAt === undefined) ||
+        (slot.createdAt !== undefined && slot.createdAt !== payload.createdAt)) {
+      throw new CryptoError('同步版本时间戳校验失败', 'invalid-sync-slot');
+    }
     const retired = payload.retired === undefined ? [] : payload.retired;
     if (!Array.isArray(retired) || retired.length > 3 || retired.some(x => typeof x !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(x))) throw new CryptoError('同步历史认证数据无效', 'invalid-sync-slot');
-    return { sequence: slot.sequence, vault: payload.vault, encrypted: slot.encrypted, envelope: slot.envelope || null, retired };
+    return { sequence: slot.sequence, createdAt: payload.createdAt || null, vault: payload.vault, encrypted: slot.encrypted, envelope: slot.envelope || null, retired };
   }
 
   /** 导出 / 导入原始密钥（base64），用于 storage.session 缓存 */

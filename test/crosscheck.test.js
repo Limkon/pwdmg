@@ -166,7 +166,7 @@ test('两个方向的强制覆盖都能让两边重新一致', async (t) => {
     updatedAt: new Date().toISOString(),
     entries: [{ id: 'x1', host: 'c.org', url: 'https://c.org/', username: 'carol', password: 'pw-3' }],
     tombstones: {},
-  }), nextSequence, {}));
+  }), nextSequence, {}, [], new Date(Date.now() + 5000).toISOString()));
   const pulled = await fake.send({ type: 'vault:pull' });
   assert.equal(pulled.ok, true, pulled.error);
   const after = summary((await fake.send({ type: 'vault:list' })).vault);

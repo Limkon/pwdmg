@@ -210,7 +210,7 @@
           const historyButton = document.createElement('button'); historyButton.type = 'button'; historyButton.className = 'btn ghost'; historyButton.textContent = '确认并启用同步历史';
           historyButton.onclick = () => run(async () => {
             requireUnlocked();
-            if (!confirm('启用对象同步历史后将写入独立多槽文件。请确认旧版对象客户端已停止写入旧对象；服务器条件操作不可用时可能丢失并发更新。继续？')) return;
+            if (!confirm('启用对象同步历史后将写入独立同步文件，并按时间保留最近 10 份。请确认旧版对象客户端已停止写入旧对象；若服务器不支持可靠条件创建/删除或回读校验，同步会停止且不会覆盖旧历史。继续？')) return;
             const epoch = openEpoch;
             const result = await sendMessage({ type: 'sync:setMember', id: source.id, enabled: true, consent: true, key: configKey, revision: configRevision });
             if (epoch !== openEpoch) return;

@@ -475,6 +475,54 @@ test('设置页：保留已有连接配置并渲染密码库', { skip }, async (
   dom.window.close();
 });
 
+test('弹窗：手动立即同步确认后以本地为准替换整个同步组', { skip }, async () => {
+  const { chrome, calls } = makeChrome({ sendMessage: async message => {
+    if (message.type === 'vault:list') return {
+      ok: true,
+      configured: true,
+      dirty: false,
+      lastSyncAt: new Date().toISOString(),
+      lastError: null,
+      vault: VAULT,
+      settings: { syncGroupEnabled: true },
+    };
+    if (message.type === 'vault:push') return { ok: true, entries: 3 };
+    return { ok: true };
+  } });
+  const dom = new JSDOM(read('src/popup/popup.html'), {
+    url: 'https://localhost/popup.html',
+    pretendToBeVisual: true,
+    runScripts: 'outside-only',
+  });
+  const w = dom.window;
+  w.chrome = chrome;
+  const prompts = [];
+  w.confirm = message => { prompts.push(message); return prompts.length > 1; };
+  w.eval(SHARED.api);
+  w.eval(SHARED.util);
+  w.eval(SHARED.vault);
+  w.eval(read('src/popup/popup.js'));
+
+  await until(() => w.document.querySelectorAll('.entry').length === 2, '弹窗加载');
+  const syncButton = w.document.getElementById('sync-btn');
+  assert.match(syncButton.getAttribute('aria-label'), /以本地为准/);
+
+  syncButton.click();
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0], /整个同步组/);
+  assert.match(prompts[0], /远端独有账号/);
+  assert.match(prompts[0], /无法验证的来源不会被覆盖/);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(calls.messages.some(message => message.type === 'vault:push'), false, '取消时不替换远端');
+
+  syncButton.click();
+  await until(() => calls.messages.some(message => message.type === 'vault:push'), '发送强制替换请求');
+  await until(() => calls.messages.filter(message => message.type === 'vault:list').length > 1, '替换后刷新密码库');
+  assert.equal(calls.messages.some(message => message.type === 'vault:sync'), false, '手动点击不触发合并同步');
+  assert.equal(prompts.length, 2);
+  w.close();
+});
+
 test('弹窗：加密未解锁时只显示解锁框，解锁后恢复账号列表', { skip }, async () => {
   const emptyVault = { version: 1, updatedAt: new Date().toISOString(), entries: [], tombstones: {} };
   const responses = [
@@ -850,7 +898,7 @@ test('设置页：导入 Chrome 密码 CSV（预览统计 + 跳过已存在）',
   dom.window.close();
 });
 
-test('设置页：渲染快照列表、导出提醒与「以本地覆盖远端」', { skip }, async () => {
+test('设置页：手动立即同步确认后以本地为准替换远端', { skip }, async () => {
   const old = new Date(Date.now() - 30 * 86400000).toISOString();
   const settings = {
     webdavUrl: 'https://dav.example.com/pwdmg/vault.json',
@@ -903,7 +951,9 @@ test('设置页：渲染快照列表、导出提醒与「以本地覆盖远端�
   const { window } = dom;
   window.chrome = chrome;
   window.browser = undefined;
-  window.confirm = () => true;
+  const confirmations = [];
+  let acceptConfirmation = false;
+  window.confirm = message => { confirmations.push(message); return acceptConfirmation; };
 
   window.eval(SHARED.api);
   window.eval(SHARED.util);
@@ -925,10 +975,23 @@ test('设置页：渲染快照列表、导出提醒与「以本地覆盖远端�
   assert.match(hint.textContent, /超过一周/);
   assert.equal(hint.dataset.state, 'warn');
 
-  // 点「以本地覆盖远端」→ 二次确认后发送 vault:push
-  window.document.getElementById('btn-push').click();
+  // 手动同步确认后使用强制本地替换；取消时不发请求。
+  const syncButton = window.document.getElementById('btn-sync');
+  assert.equal(syncButton.textContent, '立即同步（以本地为准）');
+  assert.equal(window.document.getElementById('btn-push'), null, '移除重复的单独覆盖按钮');
+  syncButton.click();
+  assert.equal(confirmations.length, 1);
+  assert.match(confirmations[0], /远端独有账号/);
+  assert.match(confirmations[0], /条件写入/);
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(calls.messages.some(m => m.type === 'vault:push'), false, '取消确认后不触发替换');
+
+  acceptConfirmation = true;
+  syncButton.click();
   await until(() => calls.messages.some((m) => m.type === 'vault:push'), '发送 vault:push');
-  await until(() => /已用本地覆盖远端/.test(window.document.getElementById('sync-status').textContent), '显示覆盖结果');
+  await until(() => /已用本地覆盖远端/.test(window.document.getElementById('sync-status').textContent), '显示替换结果');
+  assert.equal(confirmations.length, 2);
+  assert.equal(calls.messages.some(m => m.type === 'vault:sync'), false, '手动点击不走合并同步');
 
   dom.window.close();
 });
@@ -1409,11 +1472,11 @@ test('弹窗收到锁定通知立即清空密码及编辑框，旧加载响应�
   const response = { ok: true, configured: true, encrypted: true, locked: false, vault: VAULT, settings: {} };
   const { chrome, calls } = makeChrome({ sendMessage: async message => {
     if (message.type === 'vault:list') { if (++listCalls === 2) { arrived(); await gate; } return response; }
-    if (message.type === 'vault:sync') return { ok: true, entries: 3 };
+    if (message.type === 'vault:push') return { ok: true, entries: 3 };
     return { ok: true };
   } });
   const dom = new JSDOM(read('src/popup/popup.html'), { url: 'https://localhost/popup.html', pretendToBeVisual: true, runScripts: 'outside-only' });
-  const w = dom.window; w.chrome = chrome; w.eval(SHARED.api); w.eval(SHARED.util); w.eval(SHARED.vault); w.eval(read('src/popup/popup.js'));
+  const w = dom.window; w.chrome = chrome; w.confirm = () => true; w.eval(SHARED.api); w.eval(SHARED.util); w.eval(SHARED.vault); w.eval(read('src/popup/popup.js'));
   await until(() => w.document.querySelectorAll('.entry').length === 2, '弹窗加载');
   const row = w.document.querySelector('.entry');
   const pwLine = row.querySelector('.pw-line');
@@ -1422,6 +1485,7 @@ test('弹窗收到锁定通知立即清空密码及编辑框，旧加载响应�
   [...row.querySelectorAll('button')].find(b => b.textContent === '编辑').click();
   assert.ok(w.document.getElementById('f-password').value);
   w.document.getElementById('sync-btn').click(); await wait;
+  assert.equal(calls.messages.some(message => message.type === 'vault:push'), true);
   calls.runtimeListeners.forEach(fn => fn({ type: 'vault:locked' }));
   assert.equal(w.document.getElementById('f-password').value, '');
   assert.equal(pwLine.textContent, '');

@@ -12,11 +12,11 @@ function server() {
     files, setInterrupt(v) { interrupt = v; },
     async fetch(url, options) {
       const file = files.get(url), headers = options.headers || {};
-      if (options.method === 'GET') return file ? new Response(file.text, { headers: { etag: file.etag } }) : new Response('', { status: 404 });
+      if (options.method === 'GET') return file ? new Response(file.text, { headers: { etag: file.etag, 'last-modified': new Date(file.modifiedAt || Date.now()).toUTCString() } }) : new Response('', { status: 404 });
       if (options.method === 'PUT') {
         if ((headers['If-None-Match'] === '*' && file) || (headers['If-Match'] && (!file || file.etag !== headers['If-Match']))) return new Response('', { status: 412 });
         const broken = interrupt && /-sync-history-\d/.test(url);
-        files.set(url, { text: broken ? options.body.slice(0, 12) : options.body, etag: '"' + ++version + '"' });
+        files.set(url, { text: broken ? options.body.slice(0, 12) : options.body, etag: '"' + ++version + '"', modifiedAt: Date.now() });
         if (broken) throw new Error('interrupted');
         return new Response('', { status: 201 });
       }
@@ -26,9 +26,18 @@ function server() {
       }
       throw new Error('unexpected method');
     },
-    seed(url, text) { files.set(url, { text, etag: '"' + ++version + '"' }); },
+    seed(url, text, modifiedAt = Date.now()) { files.set(url, { text, etag: '"' + ++version + '"', modifiedAt }); },
   };
 }
+
+test('vault:list 暴露同步组状态供手动替换确认使用', async () => {
+  const { loadBackground } = require('./helpers/background-harness');
+  const fake = loadBackground();
+  fake.store.set('settings', { syncGroupEnabled: true });
+  const result = await fake.send({ type: 'vault:list' });
+  assert.equal(result.ok, true);
+  assert.equal(result.settings.syncGroupEnabled, true);
+});
 
 test('主同步保留旧文件，写后回读，拒绝过时版本，断网回退', async () => {
   const old = global.fetch, dav = server(); global.fetch = dav.fetch;
@@ -47,7 +56,155 @@ test('主同步保留旧文件，写后回读，拒绝过时版本，断网回�
   } finally { global.fetch = old; }
 });
 
-test('WebDAV临时条件探测被不同响应拒绝时回退到版本复核后的兼容写入', async () => {
+test('主同步按已验证的 createdAt 从新到旧读取，而不是按槽号或序号', async () => {
+  const old = global.fetch, dav = server(); global.fetch = dav.fetch;
+  const source = { name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' };
+  const paths = P.rotationUrls(source), sync = M.create(source, P, C, V);
+  const older = V.serialize(V.upsert(V.empty(), {url: 'https://older.example', username: 'older', password: 'old'}).vault);
+  const newer = V.serialize(V.upsert(V.empty(), {url: 'https://newer.example', username: 'newer', password: 'new'}).vault);
+  const originalDecode = C.decodeSyncSlot, attempts = [];
+  try {
+    dav.seed(paths.slots[0], await C.encodeSyncSlot(newer, 4, {encrypted: false}, [], '2026-01-03T00:00:00.000Z'));
+    dav.seed(paths.slots[1], await C.encodeSyncSlot(older, 99, {encrypted: false}, [], '2026-01-02T00:00:00.000Z'));
+    C.decodeSyncSlot = async (text, key) => {
+      attempts.push(JSON.parse(text).sequence);
+      return originalDecode(text, key);
+    };
+    const result = await sync.read();
+    C.decodeSyncSlot = originalDecode;
+    assert.deepEqual(attempts, [4, 99], '先尝试 createdAt 较新的版本，再回退验证较旧版本');
+    assert.equal(result.vault.entries[0].username, 'newer');
+    assert.equal((await C.decodeSyncSlot(result.text)).sequence, 4);
+  } finally { C.decodeSyncSlot = originalDecode; global.fetch = old; }
+});
+
+test('最新时间戳对应的损坏同步文件回退到旧版本，修复同步只追加新文件', async () => {
+  const old = global.fetch, dav = server(); global.fetch = dav.fetch;
+  const source = { name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' };
+  const paths = P.rotationUrls(source), sync = M.create(source, P, C, V);
+  const older = V.serialize(V.upsert(V.empty(), {url: 'https://older.example', username: 'older', password: 'old'}).vault);
+  const current = V.serialize(V.upsert(V.empty(), {url: 'https://current.example', username: 'current', password: 'current'}).vault);
+  const repaired = V.serialize(V.upsert(V.empty(), {url: 'https://repaired.example', username: 'repaired', password: 'repaired'}).vault);
+  try {
+    const good = await C.encodeSyncSlot(older, 1, {encrypted: false}, [], '2026-01-01T00:00:00.000Z');
+    const badSlot = JSON.parse(await C.encodeSyncSlot(current, 2, {encrypted: false}, [], '2026-01-02T00:00:00.000Z'));
+    badSlot.checksum = 'A'.repeat(44);
+    dav.seed(paths.slots[0], good);
+    dav.seed(paths.slots[1], JSON.stringify(badSlot));
+    const fallback = await sync.read();
+    assert.equal(fallback.vault.entries[0].username, 'older');
+    assert.equal(fallback.fallback, true);
+    const oldGood = dav.files.get(paths.slots[0]).text, damaged = dav.files.get(paths.slots[1]).text;
+    await sync.write(fallback.text, repaired, {encrypted: false}, null);
+    assert.equal(dav.files.get(paths.slots[0]).text, oldGood);
+    assert.equal(dav.files.get(paths.slots[1]).text, damaged);
+    assert.equal((await C.decodeSyncSlot(dav.files.get(paths.slots[2]).text)).sequence, 3);
+    assert.equal((await sync.read()).vault.entries[0].username, 'repaired');
+  } finally { global.fetch = old; }
+});
+
+test('WebDAV 同步验证新文件后清理到最近 10 份', async () => {
+  const old = global.fetch, dav = server(); global.fetch = dav.fetch;
+  const source = { name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' };
+  const paths = P.rotationUrls(source), sync = M.create(source, P, C, V), text = V.serialize(V.empty());
+  try {
+    let remote = await sync.read();
+    for (let index = 1; index <= 11; index++) {
+      await sync.write(remote.etag, text, {encrypted: false}, null);
+      remote = await sync.read();
+      const count = paths.slots.filter(url => dav.files.has(url)).length;
+      assert.equal(count, Math.min(index, 10), '第 ' + index + ' 次新版本验证后历史数量符合 10 份保留');
+    }
+    const sequences = paths.slots.filter(url => dav.files.has(url))
+      .map(url => JSON.parse(dav.files.get(url).text).sequence).sort((a, b) => a - b);
+    assert.deepEqual(sequences, [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+  } finally { global.fetch = old; }
+});
+
+test('未验证的历史文件不会因为其未认证时间戳而被清理', async () => {
+  const old = global.fetch, dav = server(); global.fetch = dav.fetch;
+  const source = { name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' };
+  const paths = P.rotationUrls(source), sync = M.create(source, P, C, V), text = V.serialize(V.empty());
+  const base = Date.now() - 20 * 24 * 60 * 60 * 1000;
+  try {
+    for (let index = 0; index < 10; index++) {
+      const createdAt = new Date(base + index * 24 * 60 * 60 * 1000).toISOString();
+      dav.seed(paths.slots[index], await C.encodeSyncSlot(text, index + 1, { encrypted: false }, [], createdAt), base + index * 24 * 60 * 60 * 1000);
+    }
+    const damaged = JSON.parse(await C.encodeSyncSlot(text, 11, { encrypted: false }, [], new Date(base - 24 * 60 * 60 * 1000).toISOString()));
+    damaged.checksum = 'A'.repeat(44);
+    const damagedText = JSON.stringify(damaged);
+    dav.seed(paths.slots[10], damagedText, base - 24 * 60 * 60 * 1000);
+
+    const remote = await sync.read();
+    await sync.write(remote.text, text, { encrypted: false }, null);
+
+    assert.equal(dav.files.get(paths.slots[10]).text, damagedText, '无法验证的文件不会按未认证 createdAt 被误删');
+    assert.equal(paths.slots.filter(url => dav.files.has(url)).length, 11, '未知历史保留时允许暂时超过 10 份');
+    const validSequences = [];
+    for (const url of paths.slots) {
+      const file = dav.files.get(url);
+      if (!file) continue;
+      try { validSequences.push((await C.decodeSyncSlot(file.text)).sequence); } catch (_) { /* damaged history is retained */ }
+    }
+    assert.deepEqual(validSequences.sort((a, b) => a - b), [2, 3, 4, 5, 6, 7, 8, 9, 10, 12]);
+    assert.equal((await sync.read()).text, dav.files.get(paths.slots[11]).text);
+  } finally { global.fetch = old; }
+});
+
+test('S3/R2 清理时保留无法验证时间戳的历史文件', async () => {
+  const old = global.fetch, object = objectServer(); global.fetch = object.fetch;
+  const source = objectSource('s3'), sync = M.create(source, P, C, V), text = V.serialize(V.empty());
+  const base = Date.now() - 20 * 24 * 60 * 60 * 1000;
+  const historyUrl = slot => 'https://test-bucket.s3.us-east-1.amazonaws.com/test/pwdmg-history-' + slot + '.json';
+  try {
+    for (let index = 0; index < 10; index++) {
+      const createdAt = new Date(base + index * 24 * 60 * 60 * 1000).toISOString();
+      object.seed(historyUrl(index + 1), await C.encodeSyncSlot(text, index + 1, { encrypted: false }, [], createdAt), { modifiedAt: base + index * 24 * 60 * 60 * 1000 });
+    }
+    const damaged = JSON.parse(await C.encodeSyncSlot(text, 11, { encrypted: false }, [], new Date(base - 24 * 60 * 60 * 1000).toISOString()));
+    damaged.checksum = 'A'.repeat(44);
+    const damagedText = JSON.stringify(damaged);
+    object.seed(historyUrl(11), damagedText, { modifiedAt: base - 24 * 60 * 60 * 1000 });
+
+    const remote = await sync.read(null);
+    const result = await sync.write(remote.etag, text, { encrypted: false }, null);
+
+    assert.equal(object.files.get(historyUrl(11)).text, damagedText);
+    const retained = [...object.files.entries()].filter(([url]) => /pwdmg-history-\d+\.json$/.test(url));
+    assert.equal(retained.length, 11, '保留未知历史时可暂时超过 10 份');
+    assert.match(result.warning, /未删除以免误删可恢复版本/);
+    const validSequences = [];
+    for (const [, file] of retained) {
+      try { validSequences.push((await C.decodeSyncSlot(file.text)).sequence); } catch (_) { /* damaged history is retained */ }
+    }
+    assert.deepEqual(validSequences.sort((a, b) => a - b), [2, 3, 4, 5, 6, 7, 8, 9, 10, 12]);
+    const latest = await sync.read(null);
+    assert.equal((await C.decodeSyncSlot(latest.text)).sequence, 12);
+  } finally { global.fetch = old; }
+});
+
+test('S3/R2 同步各自验证新文件后清理到最近 10 份', async () => {
+  for (const type of ['s3', 'r2']) {
+    const old = global.fetch, object = objectServer(); global.fetch = object.fetch;
+    try {
+      const sync = M.create(objectSource(type), P, C, V), text = V.serialize(V.empty());
+      let remote = await sync.read(null);
+      for (let index = 1; index <= 11; index++) {
+        await sync.write(remote.etag, text, {encrypted:false}, null);
+        remote = await sync.read(null);
+        const snapshots = [...object.files.entries()].filter(([url]) => /pwdmg-history-\d+\.json$/.test(url));
+        assert.equal(snapshots.length, Math.min(index, 10), type + ' 第 ' + index + ' 次写入后保留正确数量');
+      }
+      const sequences = await Promise.all([...object.files.entries()]
+        .filter(([url]) => /pwdmg-history-\d+\.json$/.test(url))
+        .map(([, file]) => C.decodeSyncSlot(file.text).then(slot => slot.sequence)));
+      assert.deepEqual(sequences.sort((a, b) => a - b), [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+    } finally { global.fetch = old; }
+  }
+});
+
+test('WebDAV 条件写入能力不足时拒绝同步，不回退覆盖任何历史文件', async () => {
   const originalFetch = global.fetch;
   const statuses = [400, 401, 403, 404, 405, 409, 412, 501];
   try {
@@ -57,29 +214,25 @@ test('WebDAV临时条件探测被不同响应拒绝时回退到版本复核后�
       global.fetch = async (url, options) => {
         const pathname = new URL(String(url)).pathname;
         if (options.method === 'PUT' && pathname.includes('-probe-')) {
-          probePuts++;
-          probePath = pathname;
+          probePuts++; probePath = pathname;
           return new Response('', { status: probeStatus });
         }
-        if (options.method === 'PUT' && /-sync-history-\d\.json$/.test(pathname)) slotPuts++;
+        if (options.method === 'PUT' && /-sync-history-\d+\.json$/.test(pathname)) slotPuts++;
         return dav.fetch(String(url), options);
       };
       const source = { name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' };
       const sync = M.create(source, P, C, V);
-      const result = await sync.write(null, V.serialize(V.empty()), { encrypted: false }, null);
-      assert.equal(result.unsafe, true, 'HTTP ' + probeStatus + ' 应进入显式标记的兼容模式');
-      assert.match(result.warning, /多设备并发可能丢失/);
+      await assert.rejects(sync.write(null, V.serialize(V.empty()), { encrypted: false }, null), error => error.code === 'unsupported-condition');
       assert.equal(probePuts, 1);
       assert.match(probePath, /-sync-history-probe-[a-f0-9-]+\.json$/);
-      assert.equal(slotPuts, 1);
-      assert.ok([...dav.files.keys()].some(url => /-sync-history-1\.json$/.test(new URL(url).pathname)));
+      assert.equal(slotPuts, 0, '安全能力探测失败时不创建或覆盖同步文件');
       assert.ok(![...dav.files.keys()].some(url => url.includes('-probe-')));
-      assert.equal((await sync.read()).vault.entries.length, 0);
+      assert.equal([...dav.files.keys()].some(url => /-sync-history-\d+\.json$/.test(new URL(url).pathname)), false);
     }
   } finally { global.fetch = originalFetch; }
 });
 
-test('WebDAV兼容写入仍对实际目标拒绝及服务器离线明确报错', async () => {
+test('WebDAV 条件探测或网络失败时不尝试无条件写入', async () => {
   const originalFetch = global.fetch;
   const source = { name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' };
   const text = V.serialize(V.empty());
@@ -87,7 +240,7 @@ test('WebDAV兼容写入仍对实际目标拒绝及服务器离线明确报错',
   global.fetch = async (url, options) => {
     const pathname = new URL(String(url)).pathname;
     if (options.method === 'PUT' && pathname.includes('-probe-')) return new Response('', { status: 401 });
-    if (options.method === 'PUT' && /-sync-history-\d\.json$/.test(pathname)) {
+    if (options.method === 'PUT' && /-sync-history-\d+\.json$/.test(pathname)) {
       slotPuts++;
       return new Response('', { status: 401 });
     }
@@ -95,10 +248,9 @@ test('WebDAV兼容写入仍对实际目标拒绝及服务器离线明确报错',
   };
   try {
     const sync = M.create(source, P, C, V);
-    await assert.rejects(sync.write(null, text, { encrypted: false }, null), /HTTP 401.*WebDAV 凭据/);
-    assert.equal(slotPuts, 1, '只在真实同步槽也被服务器拒绝时报告写入失败');
+    await assert.rejects(sync.write(null, text, { encrypted: false }, null), /HTTP 401/);
+    assert.equal(slotPuts, 0, '条件安全能力探测失败后不触碰真实同步文件');
 
-    slotPuts = 0;
     global.fetch = async () => { throw new TypeError('Failed to fetch'); };
     await assert.rejects(sync.write(null, text, { encrypted: false }, null), /网络请求失败/);
     assert.equal(slotPuts, 0, '服务器离线时不尝试无条件写入');
@@ -203,7 +355,76 @@ test('同步历史验证失败时说明是主密码校验失败还是同步槽�
   } finally { global.fetch = originalFetch; }
 });
 
-test('后台 WebDAV 同步不要求旧设备确认，使用多槽并按大小与时间更新旧文件', async t => {
+test('常规 vault:sync 仍合并本地与远端独有账号', async t => {
+  const { loadBackground } = require('./helpers/background-harness');
+  const { startWebDavServer } = require('./helpers/webdav-server');
+  const dav = await startWebDavServer(); t.after(() => dav.close());
+  const url = dav.baseUrl + '/vault.json';
+  const source = { name: 'main', type: 'webdav', mainSync: true, url };
+  const remoteClient = M.create(source, P, C, V);
+  const fake = loadBackground();
+
+  await fake.send({ type: 'vault:saveEntry', entry: {
+    url: 'https://local.example', username: 'local-user', password: 'local-secret',
+  } });
+  const noSourceSync = await fake.send({ type: 'vault:sync' });
+  assert.equal(noSourceSync.configured, false);
+  fake.store.set('settings', { webdavUrl: url, authType: 'none', createDirs: true });
+  const remoteVault = V.upsert(V.empty(), {
+    url: 'https://remote.example', username: 'remote-user', password: 'remote-secret',
+  }).vault;
+  const empty = await remoteClient.read();
+  await remoteClient.write(empty.etag, V.serialize(remoteVault), { encrypted: false }, null);
+
+  const synced = await fake.send({ type: 'vault:sync' });
+  assert.equal(synced.ok, true, synced.error);
+  const latest = await remoteClient.read();
+  assert.deepEqual(latest.vault.entries.map(entry => entry.username).sort(), ['local-user', 'remote-user']);
+});
+
+test('手动强制推送以本地为准并保留远端历史快照', async t => {
+  const { loadBackground } = require('./helpers/background-harness');
+  const { startWebDavServer } = require('./helpers/webdav-server');
+  const dav = await startWebDavServer(); t.after(() => dav.close());
+  const url = dav.baseUrl + '/vault.json';
+  const source = { name: 'main', type: 'webdav', mainSync: true, url };
+  const remoteClient = M.create(source, P, C, V);
+  const fake = loadBackground();
+
+  // First create a local-only entry while no sync source is configured.
+  const localSave = await fake.send({ type: 'vault:saveEntry', entry: {
+    url: 'https://local.example', username: 'local-user', password: 'local-secret',
+  } });
+  assert.equal(localSave.ok, true, localSave.error);
+  const noSourceSync = await fake.send({ type: 'vault:sync' });
+  assert.equal(noSourceSync.configured, false);
+  fake.store.set('settings', { webdavUrl: url, authType: 'none', createDirs: true });
+
+  // Seed a valid remote version with an entry that exists only remotely.
+  const remoteVault = V.upsert(V.empty(), {
+    url: 'https://remote.example', username: 'remote-user', password: 'remote-secret',
+  }).vault;
+  const empty = await remoteClient.read();
+  await remoteClient.write(empty.etag, V.serialize(remoteVault), { encrypted: false }, null);
+  const paths = P.rotationUrls(source);
+  const firstSlotPath = new URL(paths.slots[0]).pathname;
+  const secondSlotPath = new URL(paths.slots[1]).pathname;
+  const oldSlotText = dav.files.get(firstSlotPath).content;
+
+  const pushed = await fake.send({ type: 'vault:push' });
+  assert.equal(pushed.ok, true, pushed.error);
+  const latest = await remoteClient.read();
+  assert.deepEqual(latest.vault.entries.map(entry => entry.username), ['local-user'], '远端结果以本地为准，不合并远端独有账号');
+  assert.equal(dav.files.get(firstSlotPath).content, oldSlotText, '覆盖前的远端历史文件保持不变');
+  assert.ok(dav.files.get(secondSlotPath), '替换结果追加到新历史槽');
+
+  const history = fake.store.get('vaultHistory') || [];
+  const remoteSnapshot = history.find(item => item.kind === 'remote');
+  assert.ok(remoteSnapshot, '本地快照留存覆盖前的远端版本');
+  assert.deepEqual(V.parse(remoteSnapshot.text).entries.map(entry => entry.username), ['remote-user']);
+});
+
+test('后台 WebDAV 同步保留原始 vault.json，并把新版本写入独立历史文件', async t => {
   const { loadBackground } = require('./helpers/background-harness');
   const { startWebDavServer } = require('./helpers/webdav-server');
   const dav = await startWebDavServer(); t.after(() => dav.close());
@@ -215,13 +436,12 @@ test('后台 WebDAV 同步不要求旧设备确认，使用多槽并按大小与
   const result = await fake.send({ type: 'vault:sync' });
   assert.equal(result.ok, true, result.error);
   const legacyFile = dav.files.get('/vault.json');
-  assert.ok(legacyFile); assert.notEqual(legacyFile.content, legacy);
-  assert.equal(V.parse(legacyFile.content).entries[0].username, 'alice');
+  assert.ok(legacyFile); assert.equal(legacyFile.content, legacy, '原始 vault.json 只读保留');
   const slot = dav.files.get('/vault-sync-history-1.json'); assert.ok(slot);
   assert.equal(V.parse((await C.decodeSyncSlot(slot.content)).vault).entries[0].username, 'alice');
 });
 
-test('旧 WebDAV 文件按大小优先、同大小按数据时间更新，历史槽同时保留', async t => {
+test('WebDAV 同步写入新历史文件，不按大小或数据时间回写原文件', async t => {
   const { loadBackground } = require('./helpers/background-harness');
   const { startWebDavServer } = require('./helpers/webdav-server');
   const dav = await startWebDavServer(); t.after(() => dav.close());
@@ -235,8 +455,8 @@ test('旧 WebDAV 文件按大小优先、同大小按数据时间更新，历史
   let fake = loadBackground(); fake.store.set('settings', { webdavUrl: url, authType: 'none', createDirs: true });
   const kept = await fake.send({ type: 'vault:push' });
   assert.equal(kept.ok, true, kept.error);
-  assert.equal(dav.files.get('/vault.json').content, largeText, '小文件不能覆盖较大的旧文件');
-  assert.ok(dav.files.get('/vault-sync-history-1.json'), '即使保留较大的旧副本，多槽历史仍会写入');
+  assert.equal(dav.files.get('/vault.json').content, largeText, '不论新库大小，原始文件都不回写');
+  assert.ok(dav.files.get('/vault-sync-history-1.json'), '新版本写入独立同步历史文件');
 
   const second = await startWebDavServer(); t.after(() => second.close());
   const sameUrl = second.baseUrl + '/vault.json';
@@ -246,13 +466,13 @@ test('旧 WebDAV 文件按大小优先、同大小按数据时间更新，历史
   fake = loadBackground(); fake.store.set('settings', { webdavUrl: sameUrl, authType: 'none', createDirs: true });
   const updated = await fake.send({ type: 'vault:push' });
   assert.equal(updated.ok, true, updated.error);
-  const newerText = second.files.get('/vault.json').content;
-  assert.equal(Buffer.byteLength(newerText), Buffer.byteLength(olderText), '时间比较只在文件大小相同后进行');
-  assert.ok(Date.parse(V.parse(newerText).updatedAt) > Date.parse(older.updatedAt), '同大小时较新的密码库版本覆盖旧文件');
-  assert.ok(second.files.get('/vault-sync-history-1.json'));
+  assert.equal(second.files.get('/vault.json').content, olderText, '原文件始终保持只读');
+  const newSlot = second.files.get('/vault-sync-history-1.json'); assert.ok(newSlot);
+  const newestVault = V.parse((await C.decodeSyncSlot(newSlot.content)).vault);
+  assert.ok(Date.parse(newestVault.updatedAt) > Date.parse(older.updatedAt), '新库内容写入独立历史文件');
 });
 
-test('旧 WebDAV 文件写入遇到 ETag 冲突后重评优先级，不阻止多槽同步', async t => {
+test('并发写入期间主同步不回写旧 WebDAV 文件', async t => {
   const { loadBackground } = require('./helpers/background-harness');
   const { startWebDavServer } = require('./helpers/webdav-server');
   const dav = await startWebDavServer();
@@ -271,13 +491,13 @@ test('旧 WebDAV 文件写入遇到 ETag 冲突后重评优先级，不阻止多
   fake.store.set('settings', { webdavUrl: dav.baseUrl + '/vault.json', authType: 'none', createDirs: true });
   const pushed = await fake.send({ type: 'vault:push' });
   assert.equal(pushed.ok, true, pushed.error);
-  assert.equal(raced, true);
-  assert.equal(legacyPuts, 1, '冲突后发现新文件更大，不应再覆盖');
-  assert.equal(dav.files.get('/vault.json').content, 'L'.repeat(4096));
+  assert.equal(raced, false, '同步不向原文件发 PUT');
+  assert.equal(legacyPuts, 0);
+  assert.equal(dav.files.get('/vault.json').content, '{}', '远端原文件没有被覆盖');
   assert.ok(dav.files.get('/vault-sync-history-1.json'));
 });
 
-test('旧 WebDAV 副本回读不一致时只显示提示，不让已写入历史槽的同步失败', async t => {
+test('历史版本已验证后，主同步不尝试回写或回读原始文件', async t => {
   const { loadBackground } = require('./helpers/background-harness');
   const { startWebDavServer } = require('./helpers/webdav-server');
   const dav = await startWebDavServer();
@@ -297,10 +517,9 @@ test('旧 WebDAV 副本回读不一致时只显示提示，不让已写入历史
   fake.store.set('settings', { webdavUrl: dav.baseUrl + '/vault.json', authType: 'none', createDirs: true });
   const pushed = await fake.send({ type: 'vault:push' });
   assert.equal(pushed.ok, true, pushed.error);
-  assert.equal(changedAfterPut, true);
+  assert.equal(changedAfterPut, false, '原始文件没有被尝试写入');
+  assert.equal(dav.files.get('/vault.json').content, '{}');
   assert.ok(dav.files.get('/vault-sync-history-1.json'));
-  assert.equal(dav.files.get('/vault.json').content, 'concurrent write');
-  assert.match(fake.store.get('vaultCache').notice, /旧 WebDAV 文件未更新.*回读不一致/);
 });
 
 test('后台主同步启用加密、改密码和新设备解锁', async t => {
@@ -386,7 +605,7 @@ test('后台关闭主密码后以明文槽继续同步', async t => {
   assert.equal(latest.encrypted, false); assert.equal(latest.vault.entries[0].username, 'alice');
 });
 
-test('强制上传绕开损坏的旧文件并按较大内容更新旧副本', async t => {
+test('强制上传绕开损坏的原始文件并写入新同步版本', async t => {
   const { loadBackground } = require('./helpers/background-harness');
   const { startWebDavServer } = require('./helpers/webdav-server');
   const dav = await startWebDavServer(); t.after(() => dav.close());
@@ -395,9 +614,7 @@ test('强制上传绕开损坏的旧文件并按较大内容更新旧副本', as
   const fake = loadBackground(); fake.store.set('settings', { webdavUrl: url, webdavRotationConsent: url, authType: 'none', createDirs: true });
   await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://example.org', username: 'alice', password: 'p123' } });
   const pushed = await fake.send({ type: 'vault:push' }); assert.equal(pushed.ok, true, pushed.error);
-  const legacy = dav.files.get('/vault.json').content;
-  assert.notEqual(legacy, damaged);
-  assert.equal(V.parse(legacy).entries[0].username, 'alice');
+  assert.equal(dav.files.get('/vault.json').content, damaged, '原始损坏文件也保持不变，便于取证');
   const source = { name: 'main', type: 'webdav', mainSync: true, url };
   assert.equal((await M.create(source, P, C, V).read()).vault.entries[0].username, 'alice');
 });
@@ -444,7 +661,7 @@ for (const stage of ['put', 'readback']) {
     try {
       const result = await fake.send({ type: 'vault:sync' });
       assert.equal(result.ok, false);
-      assert.match(result.error, stage === 'put' ? /写入历史槽超时/ : /写入后回读历史槽超时/);
+      assert.match(result.error, stage === 'put' ? /写入新同步文件超时/ : /写入后回读新同步文件超时/);
       assert.match(result.error, /远端可能已收到写入/);
       assert.equal(fake.store.get('vaultCache').dirty, true);
       const written = dav.files.get(paths.slots[0]); assert.ok(written);
@@ -459,7 +676,7 @@ for (const stage of ['put', 'readback']) {
   });
 }
 
-test('读取历史槽超时明确是读取未确认，不误称远端收到写入', async () => {
+test('读取同步历史超时明确是读取未确认，不误称远端收到写入', async () => {
   const old = global.fetch;
   const source = { name: 'archive', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' };
   global.fetch = async (target, options) => {
@@ -500,7 +717,7 @@ test('回读响应体超时也标明阶段，未确认同步', async () => {
   };
   try {
     const result = await fake.send({ type: 'vault:sync' });
-    assert.equal(result.ok, false); assert.match(result.error, /写入后回读历史槽超时/);
+    assert.equal(result.ok, false); assert.match(result.error, /写入后回读新同步文件超时/);
     assert.equal(fake.store.get('vaultCache').dirty, true);
     assert.ok(dav.files.get(paths.slots[0]));
   } finally { global.fetch = old; }
@@ -626,7 +843,7 @@ test('远端使用同一主密码重新派生密钥时，可在本地保持解�
   const seq = Math.max(...slots.map(([, v]) => JSON.parse(v.content).sequence));
   const available = [1,2,3].map(i => '/vault-sync-history-' + i + '.json').find(p => !dav.files.has(p));
   assert.ok(available);
-  const remoteText = await C.encodeSyncSlot(plain, seq + 1, { encrypted: true, key, kdf }, []);
+  const remoteText = await C.encodeSyncSlot(plain, seq + 1, { encrypted: true, key, kdf }, [], new Date(Date.now() + 5000).toISOString());
   dav.seed(available, remoteText);
   const before = [...dav.files.entries()].map(([p,v]) => [p,v.content]);
   const failure = await fake.send({ type: 'vault:sync' });
@@ -757,7 +974,7 @@ test('远端不同密码时在位验证不锁本地、不覆盖文件也不假�
   const seq = Math.max(...slots.map(([, v]) => JSON.parse(v.content).sequence));
   const available = [1,2,3].map(i => '/vault-sync-history-' + i + '.json').find(p => !dav.files.has(p));
   assert.ok(available);
-  const remoteText = await C.encodeSyncSlot(plain, seq + 1, { encrypted: true, key, kdf }, []); dav.seed(available, remoteText);
+  const remoteText = await C.encodeSyncSlot(plain, seq + 1, { encrypted: true, key, kdf }, [], new Date(Date.now() + 5000).toISOString()); dav.seed(available, remoteText);
   const conflict = await fake.send({ type: 'vault:sync' }); assert.equal(conflict.code, 'bad-key');
   const rejected = await fake.send({ type: 'vault:verifyRemote', password: 'old-password' });
   assert.equal(rejected.ok, false);
@@ -782,7 +999,7 @@ test('远端改密且本地有未同步内容时保留本地密文，仍可用�
   const slots = [...dav.files.entries()].filter(([p]) => /-sync-history-\d+\.json$/.test(p));
   const seq = Math.max(...slots.map(([, v]) => JSON.parse(v.content).sequence));
   const path = [1,2,3].map(i => '/vault-sync-history-' + i + '.json').find(p => !dav.files.has(p));
-  dav.seed(path, await C.encodeSyncSlot(plain, seq + 1, { encrypted: true, key, kdf }, []));
+  dav.seed(path, await C.encodeSyncSlot(plain, seq + 1, { encrypted: true, key, kdf }, [], new Date(Date.now() + 5000).toISOString()));
   await original.send({ type: 'vault:lock' });
   const record = original.store.get('vaultCache'); record.dirty = true; record.remoteKeyConflict = true;
   original.store.set('vaultCache', record);
@@ -796,7 +1013,7 @@ test('远端改密且本地有未同步内容时保留本地密文，仍可用�
   assert.equal(fresh.store.get('vaultCache').dirty, true);
 });
 
-test('主同步优先轮换具有强 ETag 的较旧槽位，不覆盖最新有效版本', async () => {
+test('主同步追加创建新历史文件，不覆盖原有有效版本', async () => {
   const old = global.fetch, dav = server();
   const source = { name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' };
   const paths = P.rotationUrls(source), sync = M.create(source, P, C, V);
@@ -814,12 +1031,13 @@ test('主同步优先轮换具有强 ETag 的较旧槽位，不覆盖最新有�
     const before = await sync.read();
     await sync.write(before.text, plain, { encrypted: false }, null);
     assert.equal((await C.decodeSyncSlot(dav.files.get(paths.slots[0]).text)).sequence, 1);
-    assert.equal((await C.decodeSyncSlot(dav.files.get(paths.slots[1]).text)).sequence, 4);
+    assert.equal((await C.decodeSyncSlot(dav.files.get(paths.slots[1]).text)).sequence, 2);
     assert.equal((await C.decodeSyncSlot(dav.files.get(paths.slots[2]).text)).sequence, 3);
+    assert.equal((await C.decodeSyncSlot(dav.files.get(paths.slots[3]).text)).sequence, 4);
   } finally { global.fetch = old; }
 });
 
-test('认证成功但密码库正文为空的历史槽不作为有效版本', async () => {
+test('空密码库正文不作为有效版本，后续同步追加新文件并保留原槽', async () => {
   const old = global.fetch, dav = server(); global.fetch = dav.fetch;
   const source = { name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' };
   const paths = P.rotationUrls(source), sync = M.create(source, P, C, V);
@@ -830,7 +1048,11 @@ test('认证成功但密码库正文为空的历史槽不作为有效版本', as
     const result = await sync.read();
     assert.equal(result.vault.entries[0].password, 'safe');
     assert.equal(result.fallback, true);
-    await assert.rejects(sync.write(result.text, valid, { encrypted: false }, null), /无法验证/);
+    const emptySlotBefore = dav.files.get(paths.slots[1]).text;
+    await sync.write(result.text, valid, { encrypted: false }, null);
+    assert.equal(dav.files.get(paths.slots[1]).text, emptySlotBefore, '无效历史内容不被覆盖');
+    assert.equal((await C.decodeSyncSlot(dav.files.get(paths.slots[2]).text)).sequence, 3);
+    assert.equal((await sync.read()).vault.entries[0].password, 'safe');
   } finally { global.fetch = old; }
 });
 
@@ -881,7 +1103,7 @@ function advancingLockMonitorTimers() {
   return { now: () => clock, restore() { global.setTimeout = originalSetTimeout; Date.now = originalNow; } };
 }
 
-test('对象同步三槽：保留旧文件、轮换、损坏回退、写入不明后重读', async () => {
+test('S3/R2 同步追加历史、保留旧对象、损坏回退与写入不明后重读', async () => {
   for (const type of ['s3', 'r2']) {
     const original = global.fetch, object = objectServer(); global.fetch = object.fetch;
     try {
@@ -908,14 +1130,13 @@ test('对象同步三槽：保留旧文件、轮换、损坏回退、写入不�
   }
 });
 
-test('对象同步条件操作不可靠时保护锁并警告降级', async () => {
+test('对象同步条件操作不可靠时拒绝写入且保留所有历史', async () => {
   const original = global.fetch, object = objectServer(); global.fetch = object.fetch; object.ignoreConditions(true);
   try {
     const sync = M.create(objectSource('s3'), P, C, V);
-    const result = await sync.write(null, V.serialize(V.empty()), {encrypted: false}, null);
-    assert.match(result.warning, /并发可能丢失/);
-    assert.equal([...object.files.keys()].filter(url => /pwdmg-history-\d/.test(url)).length, 1);
-    assert.ok(![...object.files.keys()].some(url => /\.lock/.test(url)));
+    await assert.rejects(sync.write(null, V.serialize(V.empty()), {encrypted: false}, null), error => error.code === 'unsupported-condition');
+    assert.equal([...object.files.keys()].filter(url => /pwdmg-history-\d+\.json/.test(url)).length, 0);
+    assert.ok(![...object.files.keys()].some(url => /\.lock$|\.probe-/.test(url)));
   } finally { global.fetch = original; }
 });
 
@@ -1147,22 +1368,18 @@ test('WebDAV新设备连续 5 次未见心跳变化后无条件回收未知锁',
   } finally { restoreFast(); }
 });
 
-test('对象同步降级前发现不变锁时连续观察 5 次后强制回收', async () => {
-  const original = global.fetch, object = objectServer(), restoreFast = fastLockMonitorTimers();
+test('对象同步条件探测失败时不接管现有锁，也不写历史', async () => {
+  const original = global.fetch, object = objectServer();
   global.fetch = object.fetch; object.ignoreConditions(true);
-  const lock = 'https://test-bucket.s3.us-east-1.amazonaws.com/test/pwdmg-sync-history.lock'; object.seed(lock, 'other');
+  const lock = 'https://test-bucket.s3.us-east-1.amazonaws.com/test/pwdmg-sync-history.lock';
+  object.seed(lock, 'other');
   try {
     const sync = M.create(objectSource('s3'), P, C, V);
-    const result = await sync.write(null, V.serialize(V.empty()), {encrypted: false}, null);
-    assert.equal(result.unsafe, true);
-    assert.equal(object.files.has(lock), false, '不支持条件操作时仍按相同策略移除未知锁');
-    const deleteIndex = object.calls.findIndex(call => call.url === lock && call.method === 'DELETE');
-    assert.notEqual(deleteIndex, -1);
-    const checksBeforeDelete = object.calls.slice(0, deleteIndex).filter(call => call.url === lock && call.method === 'GET').length;
-    assert.equal(checksBeforeDelete, 6);
-    assert.equal(object.calls[deleteIndex].headers['if-match'], undefined);
-    assert.ok([...object.files.keys()].some(url => /pwdmg-history-\d/.test(url)));
-  } finally { restoreFast(); global.fetch = original; }
+    await assert.rejects(sync.write(null, V.serialize(V.empty()), {encrypted: false}, null), error => error.code === 'unsupported-condition');
+    assert.equal(object.files.get(lock).text, 'other', '无法安全写入时不删除锁或抢占同步');
+    assert.equal(object.calls.some(call => call.url === lock && call.method === 'DELETE'), false);
+    assert.equal([...object.files.keys()].some(url => /pwdmg-history-\d+\.json/.test(url)), false);
+  } finally { global.fetch = original; }
 });
 
 test('对象同步锁写入响应丢失时只清理自己的锁，不写历史', async () => {
@@ -1196,7 +1413,7 @@ test('对象同步探测遇到权限、限流或网络错误不降级覆盖', as
   } finally { global.fetch = original; }
 });
 
-test('对象同步探测缺少 ETag 时回读降级并清理自己的临时探测', async () => {
+test('对象同步探测缺少强 ETag 时拒绝写入并清理临时探测', async () => {
   const original = global.fetch, object = objectServer();
   global.fetch = async (url, options) => {
     const response = await object.fetch(url, options);
@@ -1205,41 +1422,49 @@ test('对象同步探测缺少 ETag 时回读降级并清理自己的临时探�
   };
   try {
     const sync = M.create(objectSource('s3'), P, C, V);
-    const result = await sync.write(null, V.serialize(V.empty()), {encrypted: false}, null);
-    assert.match(result.warning, /并发可能丢失/);
+    await assert.rejects(sync.write(null, V.serialize(V.empty()), {encrypted: false}, null), error => error.code === 'unsupported-condition');
+    assert.equal([...object.files.keys()].some(url => /pwdmg-history-\d+\.json/.test(url)), false);
     assert.ok(![...object.files.keys()].some(url => url.includes('.probe-')));
   } finally { global.fetch = original; }
 });
 
-test('对象同步旧槽缺少强 ETag 时回读后降级覆盖最新有效版本', async () => {
+test('对象同步旧历史缺少强 ETag 时仅追加新文件并保留旧版本', async () => {
   const original = global.fetch, object = objectServer(); let stripOldEtags = false;
   global.fetch = async (url, options) => {
     const response = await object.fetch(url, options);
-    if (stripOldEtags && options.method === 'GET' && /pwdmg-history-[12]\.json$/.test(url) && response.ok) return new Response(await response.text(), {status: 200});
+    if (stripOldEtags && options.method === 'GET' && /pwdmg-history-\d+\.json$/.test(url) && response.ok) {
+      const headers = new Headers(response.headers); headers.delete('etag');
+      return new Response(await response.text(), {status: response.status, headers});
+    }
     return response;
   };
   try {
     const sync = M.create(objectSource('s3'), P, C, V), text = V.serialize(V.empty());
     let remote = await sync.read(null);
-    for (let i = 0; i < 3; i++) { await sync.write(remote.etag, text, {encrypted: false}, null); remote = await sync.read(null); }
+    for (let i = 0; i < 12; i++) {
+      await sync.write(remote.etag, text, {encrypted: false}, null);
+      remote = await sync.read(null);
+    }
     const before = new Map([...object.files].map(([url, value]) => [url, value.text]));
     stripOldEtags = true;
     const result = await sync.write(remote.etag, text, {encrypted: false}, null);
-    assert.match(result.warning, /并发可能丢失/);
-    assert.equal(object.files.get('https://test-bucket.s3.us-east-1.amazonaws.com/test/pwdmg-history-1.json').text, before.get('https://test-bucket.s3.us-east-1.amazonaws.com/test/pwdmg-history-1.json'));
-    assert.equal((await C.decodeSyncSlot((await sync.read(null)).text, null)).sequence, 4);
+    assert.match(result.warning, /缺少强 ETag/);
+    for (const [url, textBefore] of before) {
+      if (/pwdmg-history-\d+\.json$/.test(url)) assert.equal(object.files.get(url).text, textBefore, '历史文件只读保留');
+    }
+    assert.equal((await C.decodeSyncSlot((await sync.read(null)).text, null)).sequence, 13);
   } finally { global.fetch = original; }
 });
 
-test('对象同步降级重新读取时若其他设备改变槽位则拒绝覆盖', async () => {
-  const original = global.fetch, object = objectServer(); object.ignoreConditions(true);
+test('对象同步读取到并发变化的最新版本时拒绝追加', async () => {
+  const original = global.fetch, object = objectServer();
   let slotReads = 0;
   const slot = 'https://test-bucket.s3.us-east-1.amazonaws.com/test/pwdmg-history-1.json';
   const first = await C.encodeSyncSlot(V.serialize(V.empty()), 1, {encrypted: false});
   const second = await C.encodeSyncSlot(V.serialize(V.empty()), 2, {encrypted: false});
   object.seed(slot, first);
   global.fetch = async (url, options) => {
-    if (options.method === 'GET' && url === slot && ++slotReads === 2) object.seed(slot, second);
+    if (options.method === 'GET' && url === slot && ++slotReads === 1) object.seed(slot, second);
     return object.fetch(url, options);
   };
   try {
@@ -1254,10 +1479,17 @@ test('对象同步历史遇到非 UTF-8 或超大槽时回退并保留该槽', a
     const original = global.fetch, object = objectServer(); let corrupt = false;
     const bad = 'https://test-bucket.s3.us-east-1.amazonaws.com/test/pwdmg-history-3.json';
     global.fetch = async (url, options) => {
-      if (corrupt && url === bad && options.method === 'GET') return kind === 'utf8'
-        ? new Response(Uint8Array.of(0xff, 0xfe))
-        : new Response('', {headers: {'content-length': String(11 * 1024 * 1024)}});
-      return object.fetch(url, options);
+      const response = await object.fetch(url, options);
+      if (corrupt && url === bad && options.method === 'GET' && response.ok) {
+        const headers = new Headers(response.headers);
+        if (kind === 'utf8') {
+          headers.set('content-length', '2');
+          return new Response(Uint8Array.of(0xff, 0xfe), {headers});
+        }
+        headers.set('content-length', String(11 * 1024 * 1024));
+        return new Response('', {headers});
+      }
+      return response;
     };
     try {
       const sync = M.create(objectSource('s3'), P, C, V), text = V.serialize(V.empty());
