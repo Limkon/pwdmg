@@ -17,6 +17,7 @@
     entries: [],
     filter: '',
     configured: true,
+    syncGroupEnabled: false,
     encrypted: false,
     locked: false,
     editingId: null,
@@ -116,6 +117,7 @@
     }
 
     state.configured = !!res.configured;
+    state.syncGroupEnabled = !!(res.settings && res.settings.syncGroupEnabled);
     state.encrypted = !!res.encrypted;
     state.locked = !!res.locked;
     state.entries = !state.locked && isWeb && res.vault ? Vault.find(res.vault, state.url, res.settings) : [];
@@ -560,27 +562,30 @@
       setStatus('请先在设置里配置同步源', { error: true, transient: true });
       return;
     }
+    const confirmation = state.syncGroupEnabled
+      ? '将当前本地密码库作为替换恢复传播到整个同步组？远端独有账号和改动可能被删除；离线来源恢复后仍会继续处理，无法验证的来源不会被覆盖。覆盖前会留存可验证快照，并继续执行条件写入和回读验证；不满足安全条件会停止。请确认本地数据正确并先另存备份。继续？'
+      : '将用本地密码库替换主同步源内容？远端独有账号和改动可能被丢弃。有远端内容时会先留存本地快照，并追加、验证同步历史；若无法安全留存、条件写入或回读验证会停止，不会无条件覆盖。请确认本地数据正确并先导出独立备份。继续？';
+    if (!window.confirm(confirmation)) return;
     const btn = el('sync-btn');
     if (btn.disabled) return;
     btn.disabled = true;
-    setStatus('正在同步…');
+    setStatus('正在以本地为准替换远端…');
     try {
-      const res = await sendMessage({ type: 'vault:sync' });
+      const res = await sendMessage({ type: 'vault:push' });
       if (!res) {
         setStatus('后台未响应', { error: true });
         return;
       }
       if (res.ok) {
-        setStatus(res.pending && res.error ? res.error + '；失败来源将自动重试。' : '同步完成 · ' + (res.entries || 0) + ' 个账号' + (res.pending ? '；本地变更待同步' : ''), { transient: true });
+        setStatus(res.pending && res.error ? res.error + '；失败来源将自动重试。' : '已用本地覆盖远端 · ' + (res.entries || 0) + ' 个账号' + (res.pending ? '；替换尚有来源待完成' : ''), { transient: true });
         await load();
-      } else if (res.code === 'bad-key' || res.code === 'remote-kdf-mismatch') {
-        setStatus('本地仍保持解锁。请打开设置输入主密码验证远端；无需手动锁定。', { error: true });
-        await load();
+      } else if (res.pending) {
+        setStatus('本地替换尚未完成，请保留数据并检查：' + (res.error || '部分来源仍待处理'), { error: true });
       } else {
-        setStatus(syncFailureText(res.error), { error: true });
+        setStatus('覆盖失败：' + (res.error || '未知错误'), { error: true });
       }
     } catch (error) {
-      setStatus('同步失败：' + (error && error.message ? error.message : error), { error: true });
+      setStatus('覆盖失败：' + (error && error.message ? error.message : error), { error: true });
     } finally { btn.disabled = false; }
   }
 

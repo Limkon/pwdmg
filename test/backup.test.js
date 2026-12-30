@@ -136,7 +136,8 @@ test('WebDAV 配置备份与密码库同步使用不同文件、历史槽和锁'
   assert.deepEqual(configPaths.slots, [1, 2, 3].map(n => `https://dav.example/dir/vault-config-history-${n}.json`));
   assert.equal(configPaths.lock, 'https://dav.example/dir/vault-config-history.lock');
   assert.equal(syncPaths.base, source.url);
-  assert.deepEqual(syncPaths.slots, [1, 2, 3].map(n => `https://dav.example/dir/vault-sync-history-${n}.json`));
+  assert.deepEqual(syncPaths.slots, Array.from({ length: 12 }, (_, index) => index + 1)
+    .map(n => `https://dav.example/dir/vault-sync-history-${n}.json`));
   assert.notEqual(configPaths.lock, syncPaths.lock);
   assert.throws(() => P.configUrl('http://192.168.1.2/vault.json'), /HTTPS/);
   assert.equal(P.configUrl('http://127.0.0.1:8080/vault.json'), 'http://127.0.0.1:8080/vault-config.json');

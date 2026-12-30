@@ -183,19 +183,19 @@ test('默认不向子域或公共后缀的其他租户暴露账号，可明确�
   assert.equal(require('../src/shared/util.js').hostMatches('co.uk', 'attacker.co.uk'), false);
 });
 
-test('远端缺少 ETag 时降级同步并保留旧文件', async t => {
+test('远端缺少强 ETag 时安全历史同步停止且不改写任何文件', async t => {
   const server = await startWebDavServer({ omitEtag: true }); t.after(() => server.close());
   const fake = loadBackground();
   await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://a.example', username: 'a', password: 'secret' } });
-  server.seed('/vault.json', JSON.stringify({ entries: [] }));
+  const original = JSON.stringify({ entries: [] });
+  server.seed('/vault.json', original);
   fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', webdavRotationConsent: server.baseUrl + '/vault.json', authType: 'none' });
   const result = await fake.send({ type: 'vault:sync' });
-  assert.equal(result.ok, true, result.error);
-  const notice = (await fake.send({ type: 'vault:list' })).notice;
-  assert.match(notice, /服务器条件操作不可用.*直接覆盖最新版本/, '旧文件提示不能遮住多槽降级的并发风险');
-  assert.match(notice, /旧 WebDAV 文件未更新.*没有返回 ETag/);
-  assert.ok(server.calls.some(c => /-sync-history-\d+\.json$/.test(c.path) && c.method === 'PUT' && !c.ifMatch && !c.ifNoneMatch));
-  assert.equal(server.files.get('/vault.json').content, JSON.stringify({ entries: [] }));
+  assert.equal(result.ok, false);
+  assert.match(result.error, /强 ETag/);
+  assert.equal(server.files.get('/vault.json').content, original);
+  assert.equal(server.calls.some(c => /-sync-history-\d+\.json$/.test(c.path) && c.method === 'PUT'), false);
+  assert.equal(server.calls.some(c => c.path === '/vault.json' && c.method === 'PUT'), false);
 });
 
 test('WebDAV 响应体停滞时超时并取消读取', async () => {

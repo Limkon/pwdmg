@@ -13,6 +13,10 @@
   const SYNC_LOCK_TTL_MS = 5 * 60 * 1000;
   const SYNC_LOCK_HEARTBEAT_MS = 10 * 1000;
   const SYNC_LOCK_STALE_CHECKS = 5;
+  const SYNC_HISTORY_LIMIT = 10;
+  // Two extra named files let each write create and verify a new copy before
+  // pruning the oldest, even when the normal ten-version retention is full.
+  const SYNC_HISTORY_SLOT_COUNT = SYNC_HISTORY_LIMIT + 2;
   const LEGACY_SYNC_LOCK_TTL_MS = 30 * 60 * 1000;
   const syncLockObservations = new Map();
   const hex = bytes => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
@@ -288,7 +292,8 @@
     const path = new URL(url).pathname;
     if (path.includes('.probe-') || path.includes('-probe-')) return '条件请求探测';
     if (/(?:-sync)?-history\.lock$/.test(path)) return method === 'DELETE' ? '释放安全锁' : '访问安全锁';
-    if (/(?:-sync)?-history-\d+\.[^/]+$/.test(path)) return method === 'PUT' ? '写入历史槽' : '读取历史槽';
+    if (/-sync-history-\d+\.[^/]+$/.test(path)) return method === 'PUT' ? '写入新同步文件' : '读取历史槽';
+    if (/-history-\d+\.[^/]+$/.test(path)) return method === 'PUT' ? '写入历史槽' : '读取历史槽';
     return '读取旧文件';
   }
   async function davFetch(url, options, stage) {
@@ -411,7 +416,14 @@
     const etag = response.headers.get('etag');
     const lastModified = response.headers.get('last-modified');
     if (method === 'HEAD') return { exists: response.status !== 404, etag, lastModified };
-    if (options && (options.sync || options.backupObject)) return method === 'GET' ? { exists: true, text: await readLimited(response), etag, etagWeak: /^W\//i.test(etag || ''), lastModified } : { etag };
+    if (options && (options.sync || options.backupObject)) {
+      if (method !== 'GET') return { etag };
+      try { return { exists: true, text: await readLimited(response), etag, etagWeak: /^W\//i.test(etag || ''), lastModified }; }
+      catch (error) {
+        if (error && (error.code === 'invalid-utf8' || error.code === 'too-large')) Object.assign(error, { etag, lastModified });
+        throw error;
+      }
+    }
     return method === 'GET' ? { text: await readLimited(response) } : {};
   }
   // Object history uses new fixed keys, never overwriting the old single
@@ -521,8 +533,70 @@
     if (old && old.messageId && old.chatId) result.warning = '旧 Telegram 备份消息已保留；新备份可能产生额外消息';
     return result;
   }
+  function historyTimestamp(value) {
+    if (Number.isSafeInteger(value)) return value;
+    if (typeof value === 'string' && value.trim()) {
+      const parsed = Date.parse(value);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return null;
+  }
+  function rowHistoryTimestamp(row) {
+    // Only authenticated metadata may determine retention or ordering. An
+    // unreadable slot stays in the pool until a later scan can verify it.
+    if (!row || !row.verified || row.valid === false) return null;
+    const embedded = historyTimestamp(row.verified.createdAt);
+    return embedded !== null ? embedded : historyTimestamp(row.lastModified);
+  }
+  function rowHasEmbeddedTimestamp(row) {
+    return !!(row && row.verified && historyTimestamp(row.verified.createdAt) !== null);
+  }
+  function timestampDifferenceIsRoundingNoise(a, b) {
+    const at = rowHistoryTimestamp(a), bt = rowHistoryTimestamp(b);
+    const usesServerTime = (row, time) => time !== null && row && row.verified &&
+      historyTimestamp(row.verified.createdAt) === null && historyTimestamp(row.lastModified) !== null;
+    return at !== null && bt !== null && Math.abs(at - bt) < 1000 &&
+      (usesServerTime(a, at) || usesServerTime(b, bt));
+  }
+  function newestHistoryFirst(a, b) {
+    const at = rowHistoryTimestamp(a), bt = rowHistoryTimestamp(b);
+    const aSequence = Number(a && a.sequence), bSequence = Number(b && b.sequence);
+    const sequenceKnown = Number.isSafeInteger(aSequence) && Number.isSafeInteger(bSequence);
+    if (at !== null && bt !== null && at !== bt) {
+      if (sequenceKnown && timestampDifferenceIsRoundingNoise(a, b) &&
+          (!rowHasEmbeddedTimestamp(a) || !rowHasEmbeddedTimestamp(b))) return bSequence - aSequence;
+      return bt - at;
+    }
+    if ((at === null || bt === null) && sequenceKnown && aSequence !== bSequence) return bSequence - aSequence;
+    if (at !== null && bt === null) return -1;
+    if (at === null && bt !== null) return 1;
+    return (bSequence || 0) - (aSequence || 0) ||
+      (Number(a && a.slot) || 0) - (Number(b && b.slot) || 0);
+  }
+  function nextHistoryTimestamp(rows) {
+    let latest = 0;
+    for (const row of rows || []) latest = Math.max(latest, rowHistoryTimestamp(row) || 0);
+    return new Date(Math.max(Date.now(), latest + 1)).toISOString();
+  }
+  function historyRowsToPrune(rows, keep) {
+    const limitCount = Number.isSafeInteger(keep) && keep >= 0 ? keep : SYNC_HISTORY_LIMIT;
+    if (rows.length <= limitCount) return [];
+    // Retain every unknown/unverified file, then keep the latest N verified
+    // snapshots. Never trade away a known-good version just to make the raw
+    // object count appear to be exactly N.
+    const known = rows.filter(row => rowHistoryTimestamp(row) !== null).sort(newestHistoryFirst);
+    return known.slice(limitCount);
+  }
+  function extractCreatedAtHint(text) {
+    try {
+      const value = JSON.parse(String(text || ''));
+      return value && typeof value.createdAt === 'string' ? value.createdAt : null;
+    } catch (_) { return null; }
+  }
+
   // Fixed names make history discoverable without directory listing or MOVE.
-  // Main-sync callers may also refresh the single-file legacy copy separately.
+  // Main-sync uses an append-only pool: an existing file is deleted before its
+  // name can be reused, and each new snapshot is verified before old files prune.
   function rotationUrls(source) {
     const base = source.mainSync
       ? webdavTransport(source.url).href
@@ -533,9 +607,12 @@
     // Password-library sync and connection-config backups have disjoint files,
     // slots, and locks, even when they use the same WebDAV account.
     const suffix = source.mainSync ? '-sync-history' : '-history';
-    const urls = [1, 2, 3].map(n => { const v = new URL(u); v.pathname = stem + suffix + '-' + n + ext; return v.href; });
+    const slotCount = source.mainSync ? SYNC_HISTORY_SLOT_COUNT : 3;
+    const urls = Array.from({ length: slotCount }, (_, index) => {
+      const v = new URL(u); v.pathname = stem + suffix + '-' + (index + 1) + ext; return v.href;
+    });
     const lock = new URL(u); lock.pathname = stem + suffix + '.lock';
-    return { base, slots: urls, lock: lock.href };
+    return { base, slots: urls, lock: lock.href, historyLimit: source.mainSync ? SYNC_HISTORY_LIMIT : 3 };
   }
   function rotationProbeUrl(paths, token) {
     const probe = new URL(paths.slots[0]);
@@ -558,35 +635,87 @@
     if (res.status === 404) return { exists: false };
     if (res.status === 401 || res.status === 403) throw new Error('WebDAV 认证失败（HTTP ' + res.status + '），请检查账号和权限');
     if (!res.ok) throw new Error(davHttp(operation, res.status) + '，未更改远端文件');
-    try { return { exists: true, text: await readLimited(res, maxBytes), etag: res.headers.get('etag'), lastModified: res.headers.get('last-modified') }; }
-    catch (error) { return davTimeout(error, operation); }
+    const metadata = { etag: res.headers.get('etag'), lastModified: res.headers.get('last-modified') };
+    try { return { exists: true, text: await readLimited(res, maxBytes), ...metadata }; }
+    catch (error) {
+      if (error && (error.code === 'invalid-utf8' || error.code === 'too-large')) Object.assign(error, metadata);
+      return davTimeout(error, operation);
+    }
   }
   async function scanRotation(source, verify) {
-    const auth = davAuth(source), paths = rotationUrls(source), rows = [];
-    for (const url of paths.slots) {
+    const auth = davAuth(source), paths = rotationUrls(source);
+    const rows = await Promise.all(paths.slots.map(async (url, index) => {
       let file;
       try { file = await davGet(url, auth, source.mainSync ? 32 * 1024 * 1024 : undefined); }
       catch (err) {
-        if (err && (err.code === 'invalid-utf8' || err.code === 'too-large')) { rows.push({ url, exists: true, valid: false }); continue; }
+        if (err && (err.code === 'invalid-utf8' || err.code === 'too-large')) {
+          return { url, slot: index + 1, exists: true, valid: false, etag: err.etag, lastModified: err.lastModified };
+        }
         throw err;
       }
-      if (!file.exists) { rows.push({ url, exists: false }); continue; }
+      if (!file.exists) return { url, slot: index + 1, exists: false };
+      const base = { url, slot: index + 1, exists: true, text: file.text, etag: file.etag, lastModified: file.lastModified, createdAt: extractCreatedAtHint(file.text) };
       try {
         const verified = await verify(file.text);
         if (!verified || !Number.isSafeInteger(verified.sequence) || verified.sequence < 0) throw new Error('无效备份');
-        rows.push({ url, exists: true, valid: true, text: file.text, etag: file.etag, sequence: verified.sequence, verified });
-      } catch (_) { rows.push({ url, exists: true, valid: false, text: file.text, etag: file.etag }); }
-    }
+        return { ...base, valid: true, sequence: verified.sequence, verified, createdAt: verified.createdAt || base.createdAt };
+      } catch (_) { return { ...base, valid: false }; }
+    }));
     return { auth, paths, rows };
   }
-  function orderedVersions(rows) {
-    const valid = rows.filter(x => x.valid).sort((a, b) => b.sequence - a.sequence);
-    for (let i = 1; i < valid.length; i++) {
-      if (valid[i].sequence === valid[i - 1].sequence && valid[i].text !== valid[i - 1].text) {
+  function orderedVersions(rows, useTimestamp) {
+    const valid = rows.filter(x => x.valid).sort(useTimestamp
+      ? newestHistoryFirst
+      : (a, b) => b.sequence - a.sequence || (Number(a.slot) || 0) - (Number(b.slot) || 0));
+    const bySequence = new Map();
+    for (const row of valid) {
+      const previous = bySequence.get(row.sequence);
+      if (previous && previous.text !== row.text) {
         throw new Error('备份版本序号冲突，已停止自动选择，请保留所有文件并检查');
       }
+      if (!previous) bySequence.set(row.sequence, row);
     }
     return valid;
+  }
+  const isStrongEtag = value => typeof value === 'string' && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(value);
+  function retentionShortfall(rows, selected) {
+    return Math.max(0, rows.filter(row => row.exists).length - selected.length - SYNC_HISTORY_LIMIT);
+  }
+  async function pruneWebDavHistory(auth, rows) {
+    const existing = rows.filter(row => row.exists);
+    if (existing.length <= SYNC_HISTORY_LIMIT) return { warning: '', deleted: 0 };
+    const selected = historyRowsToPrune(existing, SYNC_HISTORY_LIMIT);
+    const warnings = [];
+    if (retentionShortfall(existing, selected) > 0) warnings.push('部分历史缺少可比较的时间戳，未删除以免误删可恢复版本');
+    let deleted = 0;
+    for (const row of selected) {
+      if (!isStrongEtag(row.etag)) { warnings.push('旧历史缺少强 ETag，未安全删除'); continue; }
+      try {
+        const response = await davFetch(row.url, { method: 'DELETE', headers: { Authorization: auth, 'If-Match': row.etag } }, '清理旧同步历史');
+        if (response.status === 404 || response.ok) deleted++;
+        else if (response.status === 412) warnings.push('旧历史已被其他客户端更改，未删除');
+        else warnings.push(davHttp('清理旧同步历史', response.status));
+      } catch (error) { warnings.push((error && error.message) || '删除旧历史失败'); }
+    }
+    return { warning: warnings.length ? '新同步文件已验证，但历史清理未完全完成：' + [...new Set(warnings)].join('；') : '', deleted };
+  }
+  async function pruneObjectHistory(source, rows) {
+    const existing = rows.filter(row => row.exists);
+    if (existing.length <= SYNC_HISTORY_LIMIT) return { warning: '', deleted: 0 };
+    const selected = historyRowsToPrune(existing, SYNC_HISTORY_LIMIT);
+    const warnings = [];
+    if (retentionShortfall(existing, selected) > 0) warnings.push('部分历史缺少可比较的时间戳，未删除以免误删可恢复版本');
+    let deleted = 0;
+    for (const row of selected) {
+      if (!isStrongEtag(row.etag)) { warnings.push('旧历史缺少强 ETag，未安全删除'); continue; }
+      try {
+        await s3(source, 'DELETE', null, { sync: true, historySlot: row.slot, etag: row.etag });
+        deleted++;
+      } catch (error) {
+        warnings.push(error && error.code === 'conflict' ? '旧历史已被其他客户端更改，未删除' : (error && error.message) || '删除旧历史失败');
+      }
+    }
+    return { warning: warnings.length ? '新同步文件已验证，但历史清理未完全完成：' + [...new Set(warnings)].join('；') : '', deleted };
   }
   async function readRotated(source, verify) {
     validate(source);
@@ -601,9 +730,15 @@
     validate(source);
     if (!source.mainSync) throw new Error('不是主同步存储源');
     if (source.type === 's3' || source.type === 'r2') {
-      const rows = await Promise.all([1, 2, 3].map(async slot => {
-        try { return Object.assign({ slot, url: String(slot) }, await s3(source, 'GET', null, { sync: true, historySlot: slot })); }
-        catch (error) { if (error && (error.code === 'invalid-utf8' || error.code === 'too-large')) return { slot, url: String(slot), exists: true, valid: false }; throw error; }
+      const slots = Array.from({ length: SYNC_HISTORY_SLOT_COUNT }, (_, index) => index + 1);
+      const rows = await Promise.all(slots.map(async slot => {
+        try {
+          const file = await s3(source, 'GET', null, { sync: true, historySlot: slot });
+          return { slot, url: String(slot), ...file, createdAt: extractCreatedAtHint(file.text) };
+        } catch (error) {
+          if (error && (error.code === 'invalid-utf8' || error.code === 'too-large')) return { slot, url: String(slot), exists: true, valid: false, etag: error.etag, lastModified: error.lastModified };
+          throw error;
+        }
       }));
       const legacy = rows.some(row => row.exists) ? { exists: false } : await s3(source, 'GET', null, { sync: true });
       return { rows, legacy };
@@ -639,6 +774,7 @@
     return '服务器条件操作不可用，本次已直接覆盖最新版本；多设备并发可能丢失数据，网络中断可能损坏该版本';
   }
   async function writeRotatedUnconditionally(source, verify, makeText, options) {
+    if (source && source.mainSync) throw unsupportedCondition('主同步必须追加创建新文件并进行条件校验；条件操作不可用时不会覆盖任何历史版本');
     const opts = options || {}, auth = davAuth(source), paths = rotationUrls(source);
     const requireNoLiveLock = async () => {
       let current = await davGet(paths.lock, auth);
@@ -661,7 +797,7 @@
     // unconditionally after the shared lease policy says they are stale.
     await requireNoLiveLock();
     const { rows } = await scanRotation(source, verify);
-    const valid = orderedVersions(rows);
+    const valid = orderedVersions(rows, !!source.mainSync);
     if (!valid.length && rows.some(row => row.exists)) throw new Error('所有历史文件均无法验证，已停止覆盖并保留所有文件');
     if (source.mainSync) {
       if (!Object.prototype.hasOwnProperty.call(opts, 'expectedText')) throw new Error('缺少同步版本比较条件，已停止写入');
@@ -704,7 +840,7 @@
     const deleteLock = (suffix, etag) => s3(source, 'DELETE', null, { sync: true, syncLock: suffix, ...(etag ? { etag } : {}) });
     let body = createSyncLockBody('pwdmg-object-lock-v1', token);
     const lockIdentity = JSON.stringify(['object-sync', source.type, endpoint(source).href, source.bucket, source.prefix || '']);
-    let probeCreated = false, mayOwn = false, warning = '', failure, lockHeartbeat = null;
+    let probeCreated = false, mayOwn = false, warning = '', retentionWarning = '', failure, lockHeartbeat = null;
     // Probe conditional creation and deletion on an isolated, unique object;
     // never test a server's behaviour by overwriting the shared lock.
     try {
@@ -773,34 +909,27 @@
       const rows = scan.rows;
       for (const row of rows) {
         if (!row.exists) continue;
-        try { row.verified = await verify(row.text); row.sequence = row.verified.sequence; row.valid = true; }
+        try { row.verified = await verify(row.text); row.sequence = row.verified.sequence; row.createdAt = row.verified.createdAt || row.createdAt; row.valid = true; }
         catch (_) { row.valid = false; }
       }
-      const valid = orderedVersions(rows);
+      const valid = orderedVersions(rows, true);
       if (!valid.length && rows.some(row => row.exists)) throw new Error('对象同步历史均无法验证，已保留全部文件');
       if (opts.checkRows) await opts.checkRows(rows, valid);
       const current = valid.length ? valid[0].text : scan.legacy.exists ? scan.legacy.text : null;
       if (current !== opts.expectedText) { const error = new Error('对象同步版本已变化，请重新读取并合并'); error.code = 'conflict'; throw error; }
-      let candidate = rows.find(row => !row.exists);
-      if (!candidate) candidate = valid.slice(1).reverse().find(row => strong(row.etag));
-      if (!candidate && valid.length && opts.canReplace) {
-        for (const row of rows) if (row.exists && !row.valid && row.text && strong(row.etag) && await opts.canReplace(row, valid)) { candidate = row; break; }
-      }
-      if (!candidate && valid.length > 1 && valid.slice(1).some(row => !strong(row.etag))) {
-        throw unsupportedCondition('可轮换的对象同步旧版本缺少强 ETag');
-      }
-      if (!candidate) throw new Error('没有可安全覆盖的对象同步历史槽；无法验证的文件已保留');
-      const sequence = (valid[0] ? valid[0].sequence : 0) + 1;
+      const candidate = rows.find(row => !row.exists);
+      if (!candidate) throw new Error('对象同步历史文件池已满；为避免在新版本验证前删除历史，未更改任何文件');
+      const sequence = rows.reduce((max, row) => Math.max(max, Number.isSafeInteger(row.sequence) ? row.sequence : 0), 0) + 1;
       if (!Number.isSafeInteger(sequence)) throw new Error('同步序号已用尽');
-      const text = await makeText(sequence, { rows, valid, candidate });
+      const createdAt = nextHistoryTimestamp(rows);
+      const text = await makeText(sequence, { rows, valid, candidate, createdAt });
       const verified = await (opts.verifyNew || verify)(text);
-      if (!verified || verified.sequence !== sequence) throw new Error('新同步版本校验失败，未更改历史文件');
+      if (!verified || verified.sequence !== sequence || verified.createdAt !== createdAt) throw new Error('新同步版本校验失败，未更改历史文件');
       await lockHeartbeat.assertOwned();
       await s3(source, 'PUT', text, {
         sync: true,
         historySlot: candidate.slot,
-        etag: candidate.exists ? candidate.etag : null,
-        createOnly: !candidate.exists,
+        createOnly: true,
         beforeWrite: async () => {
           await beforeRemoteWrite(opts);
           await lockHeartbeat.assertOwned();
@@ -809,7 +938,10 @@
       const readback = await s3(source, 'GET', null, { sync: true, historySlot: candidate.slot });
       if (!readback.exists || readback.text !== text) throw new Error('对象同步写入后回读不一致，结果未确认');
       const checked = await (opts.verifyNew || verify)(readback.text);
-      if (!checked || checked.sequence !== sequence) throw new Error('对象同步写入后校验失败');
+      if (!checked || checked.sequence !== sequence || checked.createdAt !== createdAt) throw new Error('对象同步写入后校验失败');
+      const appended = { ...candidate, exists: true, valid: true, text: readback.text, etag: readback.etag, lastModified: readback.lastModified, sequence, createdAt, verified: checked };
+      const cleanup = await pruneObjectHistory(source, rows.filter(row => row.exists).concat(appended));
+      if (cleanup.warning) retentionWarning = cleanup.warning;
     } catch (error) { failure = error; }
     finally {
       if (lockHeartbeat) await lockHeartbeat.stop();
@@ -822,9 +954,10 @@
       }
     }
     if (failure) { if (warning) failure.message += '；' + warning; throw failure; }
-    return { warning };
+    return { warning: [retentionWarning, warning].filter(Boolean).join('；') };
   }
   async function writeObjectSyncUnconditionally(source, verify, makeText, options) {
+    if (source && source.mainSync) throw unsupportedCondition('对象主同步必须追加创建新文件并进行条件校验；条件操作不可用时不会覆盖任何历史版本');
     const opts = options || {};
     if (!Object.prototype.hasOwnProperty.call(opts, 'expectedText')) throw new Error('缺少同步版本比较条件');
     const lock = () => s3(source, 'GET', null, { sync: true, syncLock: '.lock' });
@@ -850,7 +983,7 @@
       try { row.verified = await verify(row.text); row.sequence = row.verified.sequence; row.valid = true; }
       catch (_) { row.valid = false; }
     }
-    const valid = orderedVersions(rows);
+    const valid = orderedVersions(rows, true);
     if (!valid.length && rows.some(row => row.exists)) throw new Error('对象同步历史均无法验证，已保留全部文件');
     if (opts.checkRows) await opts.checkRows(rows, valid);
     const current = valid.length ? valid[0].text : scan.legacy.exists ? scan.legacy.text : null;
@@ -949,7 +1082,7 @@
       if (probeOwned) { try { await davFetch(probeUrl, { method: 'DELETE', headers: common }); } catch (_) { /* best effort */ } }
     }
     lockBody = createSyncLockBody('pwdmg-lock-v1', token);
-    let mayOwnLock = false, completed = false, releaseWarning = '', failure = null, lockHeartbeat = null;
+    let mayOwnLock = false, completed = false, releaseWarning = '', retentionWarning = '', failure = null, lockHeartbeat = null;
     try {
       let putLock;
       for (let attempt = 0; attempt < 4; attempt++) {
@@ -998,7 +1131,7 @@
       });
       lockHeartbeat.start();
       const { rows } = await scanRotation(source, verify);
-      const valid = orderedVersions(rows);
+      const valid = orderedVersions(rows, !!source.mainSync);
       if (source.mainSync) {
         // A main-sync writer must compare the version it merged with the one
         // observed under the lock. Otherwise a concurrent device's changes
@@ -1025,31 +1158,29 @@
         if (!legacy.exists) throw new Error('同步历史均无法验证，已停止写入并保留所有文件');
         try { await verify(legacy.text); } catch (_) { throw new Error('同步历史和主密码库文件均无法验证，已停止写入'); }
       }
-      // Never replace the newest verified version. A server may omit or
-      // weaken ETags for individual slots, so try another verified older slot
-      // instead of failing on the oldest one. Every replacement still uses
-      // If-Match; unknown/corrupt versions remain untouched.
-      const hasStrongEtag = row => typeof row.etag === 'string' && /^"[\x21\x23-\x7e\x80-\xff]*"$/.test(row.etag);
-      let candidate = rows.find(x => !x.exists);
-      let blockedByEtag = false;
-      if (!candidate && valid.length >= 2) {
-        const older = valid.slice(1).reverse();
-        candidate = older.find(hasStrongEtag);
-        blockedByEtag = !candidate && older.length > 0;
-      }
-      if (!candidate && source.mainSync && valid.length && opts.canReplace) {
-        for (const row of rows) {
-          if (row.exists && !row.valid && row.text && await opts.canReplace(row, valid)) {
-            if (hasStrongEtag(row)) { candidate = row; break; }
-            blockedByEtag = true;
-          }
+      let candidate;
+      if (source.mainSync) {
+        candidate = rows.find(row => !row.exists);
+        if (!candidate) throw new Error('同步历史文件池已满；为避免在新版本验证前删除历史，未更改任何文件');
+      } else {
+        // Connection-config backups retain their existing three-file rotation.
+        candidate = rows.find(row => !row.exists);
+        let blockedByEtag = false;
+        if (!candidate && valid.length >= 2) {
+          const older = valid.slice(1).reverse();
+          candidate = older.find(row => isStrongEtag(row.etag));
+          blockedByEtag = !candidate && older.length > 0;
         }
+        if (!candidate && blockedByEtag) throw unsupportedCondition('可安全轮换的历史文件未返回有效的强 ETag，已保留全部文件并停止写入；请检查服务器 ETag 和 If-Match 支持');
+        if (!candidate) throw new Error('没有可安全覆盖的历史槽位；损坏或无法解密的文件已保留');
       }
-      if (!candidate && blockedByEtag) throw unsupportedCondition('可安全轮换的历史文件未返回有效的强 ETag，已保留全部文件并停止写入；请检查服务器 ETag 和 If-Match 支持');
-      if (!candidate) throw new Error('没有可安全覆盖的历史槽位；损坏或无法解密的文件已保留');
-      const sequence = (valid[0] ? valid[0].sequence : 0) + 1;
+      const highestSequence = source.mainSync
+        ? rows.reduce((max, row) => Math.max(max, Number.isSafeInteger(row.sequence) ? row.sequence : 0), 0)
+        : valid.reduce((max, row) => Math.max(max, row.sequence), 0);
+      const sequence = highestSequence + 1;
       if (!Number.isSafeInteger(sequence)) throw new Error('备份序号已用尽');
-      const body = await makeText(sequence, { rows, valid, candidate });
+      const createdAt = source.mainSync ? nextHistoryTimestamp(rows) : null;
+      const body = await makeText(sequence, { rows, valid, candidate, createdAt });
       if (typeof body !== 'string' || encoder.encode(body).length > (source.mainSync ? 32 * 1024 * 1024 : limit)) throw new Error('备份文件无效或超过 10 MB');
       const prepared = await (opts.verifyNew || verify)(body);
       if (!prepared || prepared.sequence !== sequence) throw new Error('新版本写入前校验失败，未更改历史文件');
@@ -1060,11 +1191,16 @@
       await beforeRemoteWrite(opts);
       await lockHeartbeat.assertOwned();
       const put = await davFetch(candidate.url, { method: 'PUT', headers, body });
-      if (!put.ok) throw new Error(davHttp('写入历史槽', put.status) + '，其他版本未更改');
-      const readback = await davGet(candidate.url, auth, source.mainSync ? 32 * 1024 * 1024 : undefined, '写入后回读历史槽');
+      if (!put.ok) throw new Error(davHttp(source.mainSync ? '写入新同步文件' : '写入历史槽', put.status) + '，其他版本未更改');
+      const readback = await davGet(candidate.url, auth, source.mainSync ? 32 * 1024 * 1024 : undefined, source.mainSync ? '写入后回读新同步文件' : '写入后回读历史槽');
       if (!readback.exists || readback.text !== body) throw new Error('新备份回读不一致，其他版本已保留');
       const checked = await (opts.verifyNew || verify)(readback.text);
-      if (!checked || checked.sequence !== sequence) throw new Error('新备份验证失败，其他版本已保留');
+      if (!checked || checked.sequence !== sequence || (createdAt && checked.createdAt !== createdAt)) throw new Error('新备份验证失败，其他版本已保留');
+      if (source.mainSync) {
+        const appended = { ...candidate, exists: true, valid: true, text: readback.text, etag: readback.etag, lastModified: readback.lastModified, sequence, createdAt, verified: checked };
+        const cleanup = await pruneWebDavHistory(auth, rows.filter(row => row.exists).concat(appended));
+        if (cleanup.warning) retentionWarning = cleanup.warning;
+      }
       completed = true;
     } catch (error) { failure = error; } finally {
       if (lockHeartbeat) await lockHeartbeat.stop();
@@ -1084,7 +1220,7 @@
       if (releaseWarning) failure.message += '；' + releaseWarning;
       throw failure;
     }
-    return { warning: completed ? releaseWarning : '' };
+    return { warning: completed ? [retentionWarning, releaseWarning].filter(Boolean).join('；') : '' };
   }
   function webdavTransferHttpFailure(method, status) {
     const label = method === 'HEAD' ? '检查配置备份路径' : method === 'GET' ? '读取配置备份' : '访问配置备份';

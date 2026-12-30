@@ -963,56 +963,6 @@
     };
   }
 
-  async function legacyVaultTimestamp(text, key, lastModified) {
-    let timestamp = Date.parse(lastModified || '') || 0;
-    try {
-      const envelope = Crypto.parseEnvelope(text);
-      if (envelope && !key) return timestamp;
-      const payload = envelope ? await Crypto.decryptText(envelope, key) : text;
-      const vault = V.parseStrict(payload);
-      const dataTimestamp = U.toMs(vault.updatedAt);
-      if (dataTimestamp) timestamp = dataTimestamp;
-    } catch (_) { /* use the WebDAV file timestamp when its body is not readable */ }
-    return timestamp;
-  }
-
-  async function overwriteLegacyWebdav(client, settings, body, vaultObject, mode, beforeWrite) {
-    if (!client || !client.rotation || settings.syncSource) return '';
-    const candidateBytes = new TextEncoder().encode(body).byteLength;
-    const candidateTimestamp = U.toMs(V.normalize(vaultObject).updatedAt) || Date.now();
-    for (let attempt = 0; attempt < 3; attempt++) {
-      let current;
-      try { current = await client.read(); }
-      catch (error) { return '旧 WebDAV 文件未更新：' + errText(error); }
-      if (!current.exists || current.text === body) return '';
-      if (!current.etag) return '旧 WebDAV 文件未更新：服务器没有返回 ETag，已保留旧文件并继续多槽同步';
-      const currentBytes = new TextEncoder().encode(current.text).byteLength;
-      const currentTimestamp = await legacyVaultTimestamp(current.text, mode && (mode.readKey || mode.key), current.lastModified);
-      const candidateWins = candidateBytes > currentBytes ||
-        (candidateBytes === currentBytes && candidateTimestamp > currentTimestamp);
-      if (!candidateWins) return '';
-
-      if (beforeWrite) beforeWrite();
-      try {
-        await client.write(body, {
-          etag: current.etag || null,
-          conditional: true,
-          createDirs: settings.createDirs,
-          beforeWrite,
-        });
-      } catch (error) {
-        if (error && error.code === 'conflict' && attempt < 2) continue;
-        throw error;
-      }
-      const checked = await client.read();
-      if (!checked.exists || checked.text !== body) throw new Error('旧 WebDAV 文件覆盖后回读不一致；多槽同步文件已保留，请检查远端文件');
-      return '';
-    }
-    const error = new Error('旧 WebDAV 文件在覆盖时持续变化，请重试');
-    error.code = 'conflict';
-    throw error;
-  }
-
   async function writeVault(client, settings, vaultObject, etag, mode) {
     const text = V.serialize(vaultObject);
     let body = text;
@@ -1032,14 +982,6 @@
       const result = await client.rotation.write(etag, text, rotationMode, mode && (mode.readKey || mode.key));
       const notices = [];
       if (result.warning) notices.push(result.warning.replace(/备份/g, '同步'));
-      try {
-        const legacyNotice = await overwriteLegacyWebdav(client, settings, body, vaultObject, mode, assertRemoteWriteAllowed);
-        if (legacyNotice) notices.push(legacyNotice);
-      } catch (error) {
-        // The legacy copy is a best-effort compatibility sidecar. A failed
-        // refresh must not undo or report failure for the verified slot write.
-        notices.push('旧 WebDAV 文件未更新：' + errText(error));
-      }
       if (notices.length) {
         const c = await getCache();
         c.notice = notices.join('；');
@@ -3633,6 +3575,7 @@
           encryptVault: settings.encryptVault,
           lastExportAt: settings.lastExportAt,
           sharedMode: !!settings.sharedMode,
+          syncGroupEnabled: !!settings.syncGroupEnabled,
           autoLockMinutes: settings.autoLockMinutes,
         },
         sharedMode: !!settings.sharedMode,

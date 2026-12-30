@@ -205,13 +205,13 @@
 
       <section class="card">
         <h2>密码库同步与数据</h2>
-        <p class="hint">在此同步密码库、导入导出账号或恢复本地快照。连接来源与配置备份在上方单独管理。</p>
+        <p class="hint">手动点“立即同步”会先确认，再以本地密码库替换远端内容；远端独有账号可能被删除，同步组启用时会传播至全组。定时和自动同步仍会合并本地与远端。连接来源与配置备份在上方单独管理。</p>
         <div class="sync-source-row">
           <button id="go-storage-section" class="btn ghost" type="button">管理存储源</button>
           <span id="current-sync-source" class="hint" role="status">当前主同步源：检查中…</span>
         </div>
         <div class="row wrap">
-          <button id="btn-sync" class="btn" type="button">立即同步</button>
+          <button id="btn-sync" class="btn" type="button">立即同步（以本地为准）</button>
           <button id="btn-pull" class="btn ghost" type="button">以远端覆盖本地</button>
           <button id="btn-export" class="btn ghost" type="button">导出 JSON</button>
           <label class="btn ghost file">
@@ -225,13 +225,13 @@
         </label>
         <details class="adv">
           <summary>同步历史与兼容性</summary>
-          <p class="hint">WebDAV 使用多槽同步历史；已有 vault.json 会尽力按文件大小优先、同大小按密码库更新时间较新的版本刷新。条件写入不可用时会保留旧副本并提示。旧版客户端对 vault.json 的新修改不会合并回多槽历史，建议所有设备使用新版。既有历史槽不会自动加密或删除。</p>
+          <p class="hint">WebDAV 旧版 vault.json 只用于首次读取，后续同步不会回写。每次创建独立历史文件，按已验证的 createdAt 从新到旧读取；最新文件损坏时回退到较旧的有效版本。新文件回读验证成功后，目标保留最近 10 份（含当前版本），无法验证的旧历史会为安全起见保留，必要时可能超过 10 份。条件创建/删除能力探测或回读校验失败时同步会停止，不会无条件覆盖历史。S3/R2 主同步采用相同的追加、验证和保留规则。旧版客户端对 vault.json 的后续修改不会合并到历史，请让所有设备升级。已有历史不会批量加密。</p>
         </details>
         <label class="check">
           <input id="opt-noifmatch" type="checkbox" />
           <span
             ><b>兼容模式：不使用 If-Match</b>：服务器 ETag 不可靠（弱校验符 / 每次都变）时勾选，
-            仅适用于 S3 / R2；WebDAV 多槽会自行探测条件操作，无法安全轮换时可能按提示降级写入，不受此选项控制。</span
+            仅影响未启用历史轮换的 S3 / R2 兼容写入；不绕过主同步历史的安全条件检查。WebDAV 主同步条件创建/删除或回读校验失败时会停止，不会降级覆盖历史。</span
           >
         </label>
         <p id="sync-status" class="result" role="status"></p>
@@ -242,7 +242,6 @@
         <p id="vault-meta" class="hint"></p>
         <h3>本地密码库快照</h3>
         <div class="row wrap">
-          <button id="btn-push" class="btn ghost" type="button">以本地覆盖远端</button>
           <button id="btn-history" class="btn ghost" type="button">刷新快照</button>
           <button id="btn-clear-history" class="btn ghost" type="button">清空快照</button>
         </div>

@@ -386,29 +386,6 @@
 
   /* ------------------------------ 同步 / 导入导出 ------------------------------ */
 
-  async function syncNow() {
-    const button = el('btn-sync');
-    button.disabled = true;
-    setResult(el('sync-status'), '正在同步…');
-    const res = await sendMessage({ type: 'vault:sync' });
-    button.disabled = false;
-    if (!res) {
-      setResult(el('sync-status'), '后台未响应，请重新加载扩展', 'error');
-      return;
-    }
-    if (res.ok) {
-      setResult(el('sync-status'), res.pending && res.error ? res.error + '；失败来源将自动重试。' : '同步完成 · 共 ' + (res.entries || 0) + ' 个账号' + (res.pending ? '；本地变更待同步' : ''), res.pending && res.error ? 'error' : 'ok');
-    } else {
-      const message = res.configured === false ? '尚未配置主同步源，请在「连接来源与配置备份」中选择共享存储源并设为主同步源。' : (res.error || '未知错误');
-      const detail = syncFailureText(message);
-      const recoveryHint = res.code === 'bad-key' || res.code === 'remote-kdf-mismatch'
-        ? '本地仍保持解锁。请在上方输入主密码验证远端；无需手动锁定。'
-        : '';
-      setResult(el('sync-status'), recoveryHint + (recoveryHint ? ' ' : '') + detail, 'error');
-    }
-    await refreshVault({ keepStatus: true });
-  }
-
   async function pullRemote() {
     const ok = window.confirm('将用主同步源上的文件替换本地缓存；若已启用同步组，还会将替换结果同步到其他来源。未上传的本地改动会丢失。继续？');
     if (!ok) return;
@@ -644,12 +621,12 @@
 
   async function pushLocal() {
     const ok = window.confirm(state.settings && state.settings.syncGroupEnabled
-      ? '把本地密码库作为替换恢复传播到整个同步组？远端独有账号会被删除，离线来源恢复后仍会继续处理。无法验证的来源不会被覆盖，不能用此操作修复无法验证的文件。请先保留独立备份。'
-      : '把本地的密码库整体覆盖到已配置的同步源？\n\n远端当前的改动会被丢弃（覆盖前会自动留一份快照）。远端文件损坏时用这个按钮修复。'
+      ? '将当前本地密码库作为替换恢复传播到整个同步组？远端独有账号和改动可能被删除；离线来源恢复后仍会继续处理，无法验证的来源不会被覆盖。覆盖前会留存可验证快照，并继续执行条件写入和回读验证；不满足安全条件会停止。请确认本地数据正确并先另存备份。继续？'
+      : '将用本地密码库替换主同步源内容？远端独有账号和改动可能被丢弃。有远端内容时会先留存本地快照，并追加、验证同步历史；若无法安全留存、条件写入或回读验证会停止，不会无条件覆盖。请确认本地数据正确并先导出独立备份。继续？'
     );
     if (!ok) return;
     ++historyEpoch;
-    setResult(el('sync-status'), '正在上传本地密码库…');
+    setResult(el('sync-status'), '正在以本地为准替换远端…');
     const res = await sendMessage({ type: 'vault:push' });
     if (res && res.ok) {
       setResult(el('sync-status'), '已用本地覆盖远端（' + res.entries + ' 个账号）' + (res.pending ? '；部分来源待更新，将自动重试' : ''), res.pending ? 'warn' : 'ok');
@@ -987,7 +964,6 @@
     el('storage-section').scrollIntoView({ behavior: 'smooth', block: 'start' });
   });
   bindAction(el('notice-dismiss'), 'click', 'clear-notice', dismissNotice);
-  bindAction(el('btn-push'), 'click', 'vault-remote-operation', pushLocal);
   bindAction(el('btn-history'), 'click', 'history-refresh', refreshHistory);
   bindAction(el('btn-clear-history'), 'click', 'history-clear', clearHistory);
   bindAction(el('enc-enable-btn'), 'click', 'vault-security', enableEncryption);
@@ -1044,7 +1020,7 @@
       runAction('vault-security', el('enc-unlock-btn'), unlockEncryption, ev);
     }
   });
-  bindAction(el('btn-sync'), 'click', 'vault-remote-operation', syncNow);
+  bindAction(el('btn-sync'), 'click', 'vault-remote-operation', pushLocal);
   bindAction(el('btn-pull'), 'click', 'vault-remote-operation', pullRemote);
   bindAction(el('btn-export'), 'click', 'vault-export', exportVault);
   bindAction(el('file-import'), 'change', 'vault-remote-operation', async ev => {
