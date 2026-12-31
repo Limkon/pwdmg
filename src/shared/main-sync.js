@@ -271,10 +271,15 @@
       }, {
         expectedText: expectedText || null,
         forceReplace: !!(mode && mode.forceReplace),
-        // Only an explicitly confirmed local replacement may use the WebDAV
-        // append-only compatibility path when conditional creation is unsupported.
-        // It writes to an empty slot, never overwrites or prunes history, and warns about races.
+        createOnly: !!(mode && mode.createOnly === true),
+        remoteExists: mode && typeof mode.remoteExists === 'boolean' ? mode.remoteExists : undefined,
+        // Only an explicitly confirmed local replacement may append alongside
+        // existing history when conditional creation is unsupported.
         allowUnsafeAppend: !!(mode && mode.forceReplace),
+        // An encrypted first snapshot may use an append-only first-create
+        // fallback only after the caller observed no remote file; the provider
+        // rechecks every slot and the legacy path before writing.
+        allowUnsafeInitialCreate: !!(mode && mode.encrypted === true && mode.createOnly === true && mode.remoteExists === false),
         // Ordinary sync never falls back to overwriting existing history.
         allowUnsafeFallback: false,
         verifyNew: verify(mode.encrypted ? mode.key : null),

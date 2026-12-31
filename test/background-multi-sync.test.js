@@ -134,6 +134,79 @@ test('单源同步超时明确指出仅尝试的主同步源', async t => {
   assert.doesNotMatch(result.error, /远端可能已收到写入/);
 });
 
+test('Koofr 式忽略 If-None-Match 时，空远端启用加密仅创建首个密文版本', async t => {
+  const dav = await startWebDavServer({ignoreIfNoneMatch: true, return201OnOverwrite: true});
+  t.after(() => dav.close());
+  const original = global.fetch, putBodies = [];
+  global.fetch = (url, init = {}) => {
+    const parsed = new URL(String(url));
+    if (init.method === 'PUT' && /-sync-history-\d+\.json$/.test(parsed.pathname)) putBodies.push(String(init.body));
+    return original(url, init);
+  };
+  t.after(() => { global.fetch = original; });
+
+  const fake = loadBackground();
+  const saved = await fake.send({type: 'vault:saveEntry', entry: {
+    url: 'https://local.example', username: 'local-user', password: 'secret-password',
+  }});
+  assert.equal(saved.ok, true, saved.error);
+  fake.store.set('settings', {webdavUrl: dav.baseUrl + '/vault.json', authType: 'none', createDirs: true});
+
+  const enabled = await fake.send({type: 'vault:enableEncryption', password: 'master-password'});
+  assert.equal(enabled.ok, true, enabled.error);
+  assert.equal(enabled.encrypted, true);
+  assert.equal(fake.store.get('vaultCache').encrypted, true);
+
+  const slotPaths = P.rotationUrls({name: 'main', type: 'webdav', mainSync: true, url: dav.baseUrl + '/vault.json'})
+    .slots.map(value => new URL(value).pathname).filter(path => dav.files.has(path));
+  assert.equal(slotPaths.length, 1, '加密前的只读预同步不会先上传明文快照');
+  assert.equal(putBodies.length, 1, '空远端只收到一次实际历史槽 PUT');
+  assert.equal(JSON.parse(putBodies[0]).encrypted, true, '首个同步版本从一开始就是密文');
+  assert.doesNotMatch(putBodies[0], /secret-password|local-user/);
+  assert.equal(dav.files.has('/vault.json'), false, '没有向旧版根路径写入明文');
+  assert.equal([...dav.files.keys()].some(path => path.includes('-probe-')), false, '临时条件探测文件已清理');
+  assert.ok(dav.calls.filter(call => call.method === 'PUT' && call.path.includes('-probe-') && call.ifNoneMatch === '*').length >= 2,
+    '兼容路径之前仍完成条件能力探测，探测临时文件随后清理');
+
+  const key = await C.importKey(fake.session.get('vaultKey'));
+  const remote = await M.create({name: 'main', type: 'webdav', mainSync: true, url: dav.baseUrl + '/vault.json'}, P, C, V).read(key);
+  assert.equal(remote.encrypted, true);
+  assert.equal(remote.vault.entries[0].password, 'secret-password');
+  const status = await fake.send({type: 'vault:list'});
+  assert.match(status.notice, /远端主同步文件与历史槽均为空/);
+  assert.match(status.notice, /没有跨设备写入锁/);
+});
+
+test('同步组启用加密时也先合并而不上传明文中间版本', async t => {
+  const dav = await startWebDavServer({ignoreIfNoneMatch: true, return201OnOverwrite: true});
+  t.after(() => dav.close());
+  const fake = loadBackground();
+  assert.equal((await fake.send({type: 'vault:enableEncryption', password: 'master-password'})).ok, true);
+  const backupSession = await fake.send({type: 'configBackup:session'});
+  assert.equal(backupSession.ok, true, backupSession.error);
+  assert.equal((await fake.send({type: 'vault:disableEncryption'})).ok, true);
+
+  const url = dav.baseUrl + '/vault.json';
+  const source = {id: 'koofr', name: 'Koofr', type: 'webdav', sharedSync: true, syncMember: true, syncConsent: true, url};
+  fake.store.set('encryptedBackupSources', await C.encryptText(JSON.stringify([source]), await C.importKey(backupSession.key), backupSession.kdf));
+  fake.store.set('syncGroupPlainSources', [source]);
+  fake.store.set('settings', {syncSourceId: source.id, syncSourceName: source.name, webdavUrl: url, syncGroupEnabled: true, createDirs: false});
+  const saved = await fake.send({type: 'vault:saveEntry', entry: {
+    url: 'https://group-local.example', username: 'group-user', password: 'group-secret',
+  }});
+  assert.equal(saved.ok, true, saved.error);
+
+  const enabled = await fake.send({type: 'vault:enableEncryption', password: 'master-password'});
+  assert.equal(enabled.ok, true, enabled.error);
+  assert.equal(enabled.encrypted, true);
+  const slots = [...dav.files.keys()].filter(path => /-sync-history-\d+\.json$/.test(path));
+  assert.equal(slots.length, 1, '同步组预同步没有先落盘明文槽');
+  assert.equal(JSON.parse(dav.latestSlot('/vault.json').content).encrypted, true);
+  const key = await C.importKey(fake.session.get('vaultKey'));
+  const remote = await M.create({name: source.name, type: 'webdav', mainSync: true, authType: 'none', url}, P, C, V).read(key);
+  assert.equal(remote.vault.entries[0].password, 'group-secret');
+});
+
 test('多源逐来源写入：单个槽 PUT 失败时其他来源可提交，本地合并保留并在重试补齐', async t => {
   const servers = await Promise.all([startWebDavServer(), startWebDavServer()]);
   t.after(async () => { await Promise.all(servers.map(server => server.close())); });

@@ -257,6 +257,56 @@ test('WebDAV 条件探测或网络失败时不尝试无条件写入', async () =
   } finally { global.fetch = originalFetch; }
 });
 
+test('忽略条件创建的 WebDAV 仅能在旧文件和历史槽都为空时兼容首写', async t => {
+  const { startWebDavServer } = require('./helpers/webdav-server');
+  const plainDav = await startWebDavServer({ignoreIfNoneMatch: true, return201OnOverwrite: true});
+  t.after(() => plainDav.close());
+  const plainSource = {name: 'main', type: 'webdav', mainSync: true, authType: 'none', url: plainDav.baseUrl + '/vault.json'};
+  const plainSync = M.create(plainSource, P, C, V), text = V.serialize(V.empty());
+  await assert.rejects(
+    plainSync.write(null, text, {encrypted: false, createOnly: true, remoteExists: false}, null),
+    error => error.code === 'unsupported-condition'
+  );
+  assert.equal(plainDav.files.size, 0, 'Koofr 式兼容路径不能先上传明文');
+
+  const emptyDav = await startWebDavServer({ignoreIfNoneMatch: true, return201OnOverwrite: true});
+  t.after(() => emptyDav.close());
+  const source = {name: 'main', type: 'webdav', mainSync: true, authType: 'none', url: emptyDav.baseUrl + '/vault.json'};
+  const sync = M.create(source, P, C, V);
+  const kdf = C.createKdf(10000), key = await C.deriveKey('initial-create-password', kdf);
+  const mode = {encrypted: true, key, kdf, createOnly: true, remoteExists: false};
+  const result = await sync.write(null, text, mode, null);
+  assert.equal(result.unsafe, true);
+  assert.match(result.warning, /远端主同步文件与历史槽均为空/);
+  const paths = P.rotationUrls(source);
+  const written = paths.slots.map(value => new URL(value).pathname).filter(path => emptyDav.files.has(path));
+  assert.equal(written.length, 1, '只向一个已确认为空的历史槽追加');
+  assert.equal(emptyDav.files.has('/vault.json'), false, '不创建或覆盖旧版根文件');
+  assert.equal([...emptyDav.files.keys()].some(path => path.includes('-probe-')), false, '临时探测文件已清理');
+  assert.equal((await sync.read(key)).vault.entries.length, 0);
+  assert.equal((await sync.read(key)).encrypted, true);
+
+  for (const occupiedPath of ['/vault.json', '/vault-sync-history-1.json']) {
+    const dav = await startWebDavServer({ignoreIfNoneMatch: true, return201OnOverwrite: true});
+    t.after(() => dav.close());
+    const occupiedSource = {name: 'main', type: 'webdav', mainSync: true, authType: 'none', url: dav.baseUrl + '/vault.json'};
+    const existing = occupiedPath.includes('history-')
+      ? await C.encodeSyncSlot(text, 1, {encrypted: false}, [], '2026-01-01T00:00:00.000Z')
+      : text;
+    dav.seed(occupiedPath, existing);
+    const before = dav.files.get(occupiedPath).content;
+    const occupiedSync = M.create(occupiedSource, P, C, V);
+    await assert.rejects(
+      occupiedSync.write(null, text, mode, null),
+      /远端已有同步文件.*未写入/
+    );
+    assert.equal(dav.files.get(occupiedPath).content, before, '已有旧文件和历史槽保持不变');
+    assert.equal(P.rotationUrls(occupiedSource).slots.map(value => new URL(value).pathname).filter(path => dav.files.has(path)).length,
+      occupiedPath.includes('history-') ? 1 : 0, '不额外追加同步历史');
+    assert.equal([...dav.files.keys()].some(path => path.includes('-probe-')), false);
+  }
+});
+
 test('改密后旧密钥不能回退覆盖新版本，新密码能读取并继续写入', async () => {
   const old = global.fetch, dav = server(); global.fetch = dav.fetch;
   const source = { name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' };
