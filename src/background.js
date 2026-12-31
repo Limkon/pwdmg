@@ -1213,7 +1213,9 @@
   }
 
   // Member configuration remains encrypted with the existing backup key.
-  async function performGroupSync(settings, c) {
+  async function performGroupSync(settings, c, options) {
+    const deferRemoteWrite = !!(options && options.deferRemoteWrite);
+    let remoteWriteDeferred = false;
     const sourceSetRevisionAtStart = syncSourceSetRevision;
     if (await ensureBackupSourceSettingsReady(c)) settings = await S.getSettings();
     if (localCacheWriteUnconfirmed) throw new Error(CACHE_WRITE_UNCONFIRMED_NOTICE);
@@ -1326,6 +1328,7 @@
           const targetEncrypted = encrypted && !disabling;
           const alreadyCurrent = remote.exists && !!remote.encrypted === targetEncrypted && V.serialize(remote.vault) === V.serialize(vault);
           if (alreadyCurrent && (!targetEncrypted || (!rekey && remote.groupReadKey === key) || (rekey && remote.groupReadKey === rekey.newKey && Crypto.sameKdf(remote.envelope && remote.envelope.kdf, rekey.newKdf)))) return;
+          if (deferRemoteWrite) { remoteWriteDeferred = true; return; }
           if (remote.exists && remote.text) await snapshotRemoteBeforeWrite(pair.client.rotation ? V.serialize(remote.vault) : remote.text);
           assertSession();
           await writeVault(pair.client, pair.settings, vault, remote.etag, {
@@ -1400,15 +1403,15 @@
       const unresolved = report.failed > 0 || report.unknown > 0;
       const localChanged = (c.rev || 0) !== checkpointRev;
       const sourceSetChanged = syncSourceSetRevision !== sourceSetRevisionAtStart;
-      c.dirty = result.pending || unresolved || localChanged || sourceSetChanged;
-      c.lastSyncAt = result.ok ? U.nowIso() : c.lastSyncAt;
+      c.dirty = result.pending || unresolved || localChanged || sourceSetChanged || remoteWriteDeferred;
+      if (result.ok && !remoteWriteDeferred) c.lastSyncAt = U.nowIso();
       c.lastError = unresolved ? report.message : null;
       if (unresolved) { consecutiveFailures += 1; scheduleRetry(); }
       else consecutiveFailures = 0;
       await persist();
       if (restoring && result.ok && !result.pending) await removeLocalStorageConfirmed('syncGroupRestore', '多源恢复日志', () => { groupRestoreUnconfirmed = true; });
       await refreshBadge();
-      if (localChanged || sourceSetChanged) scheduleFollowUpSync();
+      if (!deferRemoteWrite && (localChanged || sourceSetChanged)) scheduleFollowUpSync();
       return { ok: result.ok, configured: true, pending: !!c.dirty, entries: c.vault.entries.length,
         lastSyncAt: c.lastSyncAt, rekeyCompleted, disableCompleted, error: c.lastError,
         syncReport: { total: report.total, succeeded: report.succeeded, failed: report.failed, unknown: report.unknown },
@@ -1427,7 +1430,8 @@
   }
 
   /** 拉取 + （如有本地改动）上传 */
-  async function performSync() {
+  async function performSync(options) {
+    const deferRemoteWrite = !!(options && options.deferRemoteWrite);
     const sourceSetRevisionAtStart = syncSourceSetRevision;
     const c = await getCache();
     try { await ensureBackupSourceSettingsReady(c); }
@@ -1445,7 +1449,7 @@
       return { ok: false, configured: true, locked: true, error: '密码库已加密，请先解锁' };
     }
 
-    if (settings.syncGroupEnabled) return performGroupSync(settings, c);
+    if (settings.syncGroupEnabled) return performGroupSync(settings, c, options);
 
     lastAttemptAt = Date.now();
     await setBadge('↻', BADGE_COLOR.ok);
@@ -1532,7 +1536,12 @@
       const localHasData =
         c.vault.entries.length > 0 || Object.keys(c.vault.tombstones || {}).length > 0;
       const remoteMissing = !first.exists && localHasData;
-      if (c.dirty || remoteMissing) {
+      const needsRemoteWrite = c.dirty || remoteMissing;
+      if (needsRemoteWrite && deferRemoteWrite) {
+        // Enabling encryption first merges remote data locally, but must not
+        // upload a plaintext intermediate snapshot before the encrypted commit.
+        resultVault = V.merge(first.vault || V.empty(), c.vault);
+      } else if (needsRemoteWrite) {
         syncPhase = '写入远端';
         const pushed = await pushMerged(client, settings, c.vault, first, {
           encrypted: c.encrypted,
@@ -1545,6 +1554,7 @@
         resultVault = V.merge(first.vault || V.empty(), c.vault);
       }
 
+      const remoteWriteDeferred = needsRemoteWrite && deferRemoteWrite;
       if (vaultCommitInProgress) throw vaultCommitError();
       const sourceSetChanged = syncSourceSetRevision !== sourceSetRevisionAtStart;
       if (changedMeanwhile() || sourceSetChanged) {
@@ -1552,10 +1562,10 @@
         c.dirty = true;
       } else {
         c.vault = resultVault;
-        c.dirty = false;
+        c.dirty = remoteWriteDeferred;
       }
       c.etag = client.rotation ? null : etag || c.etag || null;
-      c.lastSyncAt = U.nowIso();
+      if (!remoteWriteDeferred) c.lastSyncAt = U.nowIso();
       c.lastError = null;
       if (c.remoteKeyConflict) {
         c.remoteKeyConflict = false;
@@ -1565,7 +1575,7 @@
       syncPhase = '确认本地状态';
       await persist();
       await refreshBadge();
-      if (c.dirty) scheduleFollowUpSync();
+      if (c.dirty && !deferRemoteWrite) scheduleFollowUpSync();
 
       return {
         ok: true,
@@ -2336,8 +2346,9 @@
     const c = await getCache();
     if (c.encrypted) return { ok: false, error: '密码库已处于加密状态' };
 
-    // 先把远端内容合并进来，避免启用加密时漏掉别的设备的记录
-    const pre = await performSync();
+    // 先只读合并远端内容，避免启用加密前把本地明文暂时上传到远端。
+    // 加密提交完成后，再由后续 performSync 写入合并后的密文。
+    const pre = await performSync({ deferRemoteWrite: true });
     if (pre.configured && !pre.ok) {
       return { ok: false, error: '同步失败，暂时无法启用加密：' + (pre.error || '未知错误') };
     }

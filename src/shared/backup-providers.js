@@ -1098,7 +1098,10 @@
     }
     const auth = davAuth(source);
     const forceReplace = opts.forceReplace === true;
-    if (!forceReplace) throw new Error('无条件追加仅允许在明确确认以本地为准后使用');
+    const allowEmptyInitialCreate = opts.allowEmptyInitialCreate === true;
+    if (!forceReplace && !allowEmptyInitialCreate) throw new Error('无条件追加仅允许在明确确认以本地为准后使用');
+    if (forceReplace && allowEmptyInitialCreate) throw new Error('初次创建兼容模式不能与强制替换同时使用');
+    if (allowEmptyInitialCreate && opts.expectedText != null) throw new Error('远端版本已变化，不能按空远端初次创建');
     const scan = await readSyncRows(source, { forceReplace });
     const rows = scan.rows;
     for (const row of rows) {
@@ -1111,6 +1114,9 @@
         row.createdAt = row.verified.createdAt || row.createdAt;
         row.valid = true;
       } catch (_) { row.valid = false; }
+    }
+    if (allowEmptyInitialCreate && (rows.some(row => row.exists) || scan.legacy.exists)) {
+      throw new Error('服务器不支持条件创建，但远端已有同步文件；为保留已有数据，本次未写入');
     }
     const valid = forceReplace
       ? rows.filter(row => row.valid).sort(newestHistoryFirst)
@@ -1157,7 +1163,9 @@
     const checked = await verifyNew(readback.text);
     if (!checked || checked.sequence !== sequence || checked.createdAt !== createdAt) throw new Error('新同步文件回读校验失败；已有历史文件未修改');
     return {
-      warning: '服务器未可靠执行条件创建；本次已追加到空历史槽并回读校验，未覆盖或清理已有历史。此模式没有跨设备写入锁，请避免多设备同时写入；空槽用尽后会停止。',
+      warning: allowEmptyInitialCreate
+        ? '服务器未可靠执行条件创建；仅因远端主同步文件与历史槽均为空，本次在空槽创建了首个同步版本并回读校验，未覆盖已有文件。此模式没有跨设备写入锁，请避免其他设备同时初始化。'
+        : '服务器未可靠执行条件创建；本次已追加到空历史槽并回读校验，未覆盖或清理已有历史。此模式没有跨设备写入锁，请避免多设备同时写入；空槽用尽后会停止。',
       unsafe: true,
     };
   }
@@ -1173,6 +1181,10 @@
     catch (error) {
       if (options && options.allowUnsafeAppend && options.forceReplace === true && source && source.mainSync && error && error.code === 'unsupported-condition') {
         return appendMainSyncVersionWithoutConditionalCreate(source, verify, makeText, options);
+      }
+      if (options && options.allowUnsafeInitialCreate === true && options.createOnly === true && options.remoteExists === false &&
+          !options.forceReplace && source && source.mainSync && error && error.code === 'unsupported-condition') {
+        return appendMainSyncVersionWithoutConditionalCreate(source, verify, makeText, Object.assign({}, options, { allowEmptyInitialCreate: true }));
       }
       if (!options || !options.allowUnsafeFallback || !error || error.code !== 'unsupported-condition') throw error;
       return writeRotatedUnconditionally(source, verify, makeText, options);
