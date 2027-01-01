@@ -2,10 +2,12 @@
 (function (root, factory) {
   const sharedWebdav = root && root.PwdmgWebdav ||
     (typeof module === 'object' && module && module.exports ? require('./webdav.js') : null);
-  const value = factory(sharedWebdav);
+  const sharedCrypto = root && root.PwdmgCrypto ||
+    (typeof module === 'object' && module && module.exports ? require('./crypto.js') : null);
+  const value = factory(sharedWebdav, sharedCrypto);
   if (typeof module === 'object' && module.exports) module.exports = value;
   if (root) root.PwdmgBackupProviders = value;
-})(typeof globalThis !== 'undefined' ? globalThis : self, function (webdav) {
+})(typeof globalThis !== 'undefined' ? globalThis : self, function (webdav, syncCrypto) {
   'use strict';
   const encoder = new TextEncoder();
   const limit = 10 * 1024 * 1024;
@@ -17,6 +19,10 @@
   // Two extra named files let each write create and verify a new copy before
   // pruning the oldest, even when the normal ten-version retention is full.
   const SYNC_HISTORY_SLOT_COUNT = SYNC_HISTORY_LIMIT + 2;
+  const SYNC_VERSION_FILE_LIMIT = 256;
+  const SYNC_VERSION_TOTAL_BYTES_LIMIT = 128 * 1024 * 1024;
+  const SYNC_PROTOCOL_MARKER = '{"format":"pwdmg-sync-protocol","version":2}';
+  const SYNC_VERSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
   const LEGACY_SYNC_LOCK_TTL_MS = 30 * 60 * 1000;
   const syncLockObservations = new Map();
   const hex = bytes => Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
@@ -261,7 +267,7 @@
     return fetch(url, { ...options, cache: 'no-store', redirect: 'error', signal });
   }
   const DAV_TIMEOUT_MS = 60000;
-  function davTimeout(error, stage) {
+  function davTimeout(error, stage, method) {
     if (!error) throw error;
     if (error.name !== 'TimeoutError' && error.name !== 'AbortError') {
       if (error.name !== 'TypeError') throw error;
@@ -269,9 +275,20 @@
       network.code = 'network';
       throw network;
     }
-    const message = stage === '读取历史槽' || stage === '读取旧文件'
-      ? 'WebDAV' + stage + '超时（60 秒）；此请求是读取操作，远端文件内容未能读取确认。请检查网络或服务端后重试'
-      : 'WebDAV' + stage + '超时（60 秒）；远端可能已收到写入，本地未确认同步。请保留所有远端文件，检查网络或服务端后重试';
+    const verb = String(method || 'GET').toUpperCase();
+    const readOnly = ['GET', 'HEAD', 'PROPFIND', 'OPTIONS'].includes(verb);
+    let message;
+    if (readOnly && /回读/.test(stage)) {
+      message = 'WebDAV' + stage + '超时（60 秒）；远端可能已收到写入，本地未确认同步。请保留所有远端文件，检查网络或服务端后重试';
+    } else if (stage === '确认空同步槽') {
+      message = 'WebDAV' + stage + '超时（60 秒）；这是写入前的确认读取，本次同步槽 PUT 尚未发送。请检查网络或服务端后重试';
+    } else if (readOnly && (stage === '读取历史槽' || stage === '读取旧文件')) {
+      message = 'WebDAV' + stage + '超时（60 秒）；此请求是读取操作，远端文件内容未能读取确认。请检查网络或服务端后重试';
+    } else if (readOnly) {
+      message = 'WebDAV' + stage + '超时（60 秒）；读取结果未能确认，请检查网络或服务端后重试';
+    } else {
+      message = 'WebDAV' + stage + '超时（60 秒）；远端可能已收到写入，本地未确认同步。请保留所有远端文件，检查网络或服务端后重试';
+    }
     const result = new Error(message);
     result.code = 'network';
     throw result;
@@ -298,7 +315,7 @@
   }
   async function davFetch(url, options, stage) {
     try { return await fetchSafe(url, options, DAV_TIMEOUT_MS, true); }
-    catch (error) { return davTimeout(error, stage || davStage(url, options.method)); }
+    catch (error) { return davTimeout(error, stage || davStage(url, options.method), options.method); }
   }
   async function readLimited(response, maxBytes, label) {
     const readLimit = Number.isSafeInteger(maxBytes) && maxBytes > 0 ? maxBytes : limit;
@@ -316,7 +333,9 @@
     const invalidLength = !!lengthText && (declaredLength === null || !Number.isSafeInteger(declaredLength));
     if (invalidLength || (declaredLength !== null && declaredLength > readLimit)) {
       await cancelBody();
-      throw tooLarge();
+      const error = tooLarge();
+      if (declaredLength !== null) error.bytes = declaredLength;
+      throw error;
     }
     if (!response.body || typeof response.body.getReader !== 'function') {
       // arrayBuffer() allocates the complete body before a size check. A
@@ -332,13 +351,16 @@
     while (true) {
       const { done, value } = await reader.read(); if (done) break;
       size += value.byteLength;
-      if (size > readLimit) { try { await reader.cancel(); } catch (_) { /* closed stream */ } throw tooLarge(); }
+      if (size > readLimit) {
+        try { await reader.cancel(); } catch (_) { /* closed stream */ }
+        const error = tooLarge(); error.bytes = size; throw error;
+      }
       chunks.push(value);
     }
     const bytes = new Uint8Array(size); let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
     try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
-    catch (_) { const err = new Error(description + '不是有效 UTF-8'); err.code = 'invalid-utf8'; throw err; }
+    catch (_) { const err = new Error(description + '不是有效 UTF-8'); err.code = 'invalid-utf8'; err.bytes = size; throw err; }
   }
   // Password-library sync and connection-config backup have disjoint remote
   // paths. The config payload is encrypted by the caller before transport.
@@ -632,7 +654,26 @@
       const v = new URL(u); v.pathname = stem + suffix + '-' + (index + 1) + ext; return v.href;
     });
     const lock = new URL(u); lock.pathname = stem + suffix + '.lock';
-    return { base, slots: urls, lock: lock.href, historyLimit: source.mainSync ? SYNC_HISTORY_LIMIT : 3 };
+    const versionPrefix = source.mainSync ? stem + '-sync-v2-' : null;
+    const versionMarker = source.mainSync ? stem + '-sync-protocol.json' : null;
+    const versionMarkerUrl = versionMarker ? new URL(base) : null;
+    if (versionMarkerUrl) versionMarkerUrl.pathname = versionMarker;
+    return {
+      base,
+      slots: urls,
+      lock: lock.href,
+      historyLimit: source.mainSync ? SYNC_HISTORY_LIMIT : 3,
+      versionPrefix,
+      versionSuffix: source.mainSync ? ext : null,
+      versionMarker: versionMarkerUrl ? versionMarkerUrl.href : null,
+    };
+  }
+  function syncVersionUrl(source, versionId) {
+    if (!SYNC_VERSION_UUID.test(String(versionId || ''))) throw new Error('同步版本 ID 无效');
+    const paths = rotationUrls(Object.assign({}, source, { mainSync: true }));
+    const u = new URL(paths.base);
+    u.pathname = paths.versionPrefix + versionId + paths.versionSuffix;
+    return u.href;
   }
   function rotationProbeUrl(paths, token) {
     const probe = new URL(paths.slots[0]);
@@ -643,6 +684,142 @@
     if (!numberedStem.endsWith('-1')) throw new Error('无法生成同步条件探测路径');
     probe.pathname = numberedStem.slice(0, -2) + '-probe-' + token + (extension || '.json');
     return probe.href;
+  }
+  function decodeXmlText(value) {
+    return String(value).replace(/&(#x[0-9a-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (entity, token) => {
+      if (token[0] !== '#') return ({ amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" })[token.toLowerCase()] || entity;
+      const hexValue = token[1] && token[1].toLowerCase() === 'x';
+      const point = Number.parseInt(token.slice(hexValue ? 2 : 1), hexValue ? 16 : 10);
+      if (!Number.isSafeInteger(point) || point < 0 || point > 0x10ffff || (point >= 0xd800 && point <= 0xdfff)) return entity;
+      return String.fromCodePoint(point);
+    });
+  }
+  function davHrefTexts(xml) {
+    const text = String(xml);
+    const rootOpen = /<(?:[A-Za-z_][\w.-]*:)?multistatus\b[^>]*>/i.test(text);
+    const rootClose = /<\/(?:[A-Za-z_][\w.-]*:)?multistatus\s*>/i.test(text);
+    const responseOpens = (text.match(/<(?:[A-Za-z_][\w.-]*:)?response\b[^>]*>/gi) || []).length;
+    const responseCloses = (text.match(/<\/(?:[A-Za-z_][\w.-]*:)?response\s*>/gi) || []).length;
+    if (!rootOpen || !rootClose || responseOpens !== responseCloses) throw new Error('WebDAV 同步目录列表响应格式无效或不完整；为避免漏掉并发版本，本次停止同步');
+    const values = [];
+    const responsePattern = /<(?:[A-Za-z_][\w.-]*:)?response\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?response\s*>/gi;
+    const hrefPattern = /<(?:[A-Za-z_][\w.-]*:)?href\b[^>]*>([\s\S]*?)<\/(?:[A-Za-z_][\w.-]*:)?href\s*>/i;
+    let response;
+    while ((response = responsePattern.exec(text))) {
+      const href = hrefPattern.exec(response[1]);
+      if (!href) throw new Error('WebDAV 同步目录列表缺少资源路径；为避免漏掉并发版本，本次停止同步');
+      values.push(decodeXmlText(href[1].trim()));
+    }
+    return values;
+  }
+  function syncVersionIdFromHref(source, href) {
+    const paths = rotationUrls(Object.assign({}, source, { mainSync: true }));
+    const base = new URL(paths.base);
+    const basePath = decodeURIComponent(base.pathname);
+    const dot = basePath.lastIndexOf('.'), slash = basePath.lastIndexOf('/');
+    const stem = dot > slash ? basePath.slice(0, dot) : basePath;
+    const extension = dot > slash ? basePath.slice(dot) : '.json';
+    let target;
+    try { target = new URL(href, base); } catch (_) { return null; }
+    if (target.origin !== base.origin || target.username || target.password || target.search || target.hash) return null;
+    let path;
+    try { path = decodeURIComponent(target.pathname); } catch (_) { return null; }
+    const prefix = stem + '-sync-v2-';
+    if (!path.startsWith(prefix) || !path.endsWith(extension)) return null;
+    const id = path.slice(prefix.length, -extension.length);
+    return SYNC_VERSION_UUID.test(id) ? id.toLowerCase() : null;
+  }
+  async function listWebDavSyncVersionUrls(source, auth, maxFiles) {
+    const fileLimit = Number.isSafeInteger(maxFiles) && maxFiles > 0 ? maxFiles : SYNC_VERSION_FILE_LIMIT;
+    const paths = rotationUrls(Object.assign({}, source, { mainSync: true }));
+    const base = new URL(paths.base), directory = new URL(paths.base);
+    const slash = directory.pathname.lastIndexOf('/');
+    directory.pathname = directory.pathname.slice(0, slash + 1);
+    const request = await davFetch(directory.href, {
+      method: 'PROPFIND',
+      headers: { Authorization: auth, Depth: '1', 'Content-Type': 'application/xml; charset=utf-8' },
+      body: '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>',
+    }, '列举同步版本');
+    // A missing/hidden collection is not evidence of an empty directory: only
+    // a valid 207 multistatus proves that this client can discover every branch.
+    if (request.status === 404 || request.status === 405 || request.status === 501) return { supported: false, urls: [] };
+    if (!request.ok) throw new Error(davHttp('列举同步版本', request.status));
+    const xml = await readLimited(request, 4 * 1024 * 1024, 'WebDAV 同步目录列表');
+    const hrefs = davHrefTexts(xml);
+    const normalizedPath = value => {
+      try { return decodeURIComponent(value).replace(/\/+$/g, '') || '/'; }
+      catch (_) { return null; }
+    };
+    const expectedDirectory = normalizedPath(directory.pathname);
+    const hasCollectionResponse = hrefs.some(href => {
+      try {
+        const target = new URL(href, directory);
+        return target.origin === directory.origin && !target.username && !target.password && !target.search && !target.hash &&
+          normalizedPath(target.pathname) === expectedDirectory;
+      } catch (_) { return false; }
+    });
+    if (!hasCollectionResponse) throw new Error('WebDAV PROPFIND 未返回目标目录本身；无法确认版本列表完整，为保留并发数据已停止同步');
+    const urls = new Map();
+    for (const href of hrefs) {
+      const id = syncVersionIdFromHref(source, href);
+      if (!id) continue;
+      const url = syncVersionUrl(source, id);
+      const parsed = new URL(url);
+      if (parsed.origin !== base.origin) continue;
+      urls.set(id, url);
+    }
+    if (urls.size > fileLimit) throw new Error('WebDAV 同步版本文件过多（超过 ' + fileLimit + '），为保护内存和数据，本次停止读取；请先整理同步历史');
+    return { supported: true, urls: Array.from(urls, ([versionId, url]) => ({ versionId, url })) };
+  }
+  async function readWebDavSyncVersionRows(source, auth, listing, forceReplace) {
+    if (!listing.supported) return { supported: false, rows: [] };
+    let totalBytes = 0;
+    const rows = [], missing = [];
+    const items = listing.urls || [];
+    for (let offset = 0; offset < items.length; offset += 4) {
+      const batch = await Promise.all(items.slice(offset, offset + 4).map(async item => {
+        let file;
+        try { file = await davGet(item.url, auth, 32 * 1024 * 1024, '读取同步版本'); }
+        catch (error) {
+          if (error && ['invalid-utf8', 'too-large'].includes(error.code)) {
+            return { url: item.url, slot: item.versionId, versionId: item.versionId, uniqueVersion: true,
+              exists: true, text: '', unreadable: true, etag: error.etag, lastModified: error.lastModified,
+              bytes: Number.isSafeInteger(error.bytes) && error.bytes > 0 ? error.bytes : 0 };
+          }
+          throw error;
+        }
+        if (!file.exists) { missing.push(item.versionId); return null; }
+        const bytes = encoder.encode(file.text).length;
+        return { url: item.url, slot: item.versionId, versionId: item.versionId, uniqueVersion: true,
+          exists: true, text: file.text, etag: file.etag, lastModified: file.lastModified, bytes };
+      }));
+      for (const row of batch) {
+        if (!row) continue;
+        totalBytes += row.bytes;
+        if (totalBytes > SYNC_VERSION_TOTAL_BYTES_LIMIT) throw new Error('WebDAV 同步版本总量超过安全读取上限（128 MiB），本次未写入或删除任何文件');
+        delete row.bytes;
+        rows.push(row);
+      }
+    }
+    return { supported: true, rows, missing };
+  }
+  async function discoverWebDavSyncVersions(source, auth, forceReplace) {
+    let listing = await listWebDavSyncVersionUrls(source, auth);
+    if (!listing.supported) return { supported: false, listing, rows: [] };
+    let loaded = await readWebDavSyncVersionRows(source, auth, listing, forceReplace);
+    if (loaded.missing.length) {
+      // A completed snapshot can make an ancestor eligible for cleanup just
+      // after this listing. Refresh once; a second stale entry is not a
+      // complete view and must not be silently treated as an absent branch.
+      listing = await listWebDavSyncVersionUrls(source, auth);
+      if (!listing.supported) return { supported: false, listing, rows: [] };
+      loaded = await readWebDavSyncVersionRows(source, auth, listing, forceReplace);
+      if (loaded.missing.length) {
+        const error = new Error('WebDAV 同步版本列表在读取期间发生变化；为避免漏合并并发分支，本次停止同步并请重试');
+        error.code = 'conflict'; throw error;
+      }
+    }
+    return { supported: true, listing, rows: loaded.rows };
   }
   function davAuth(source) {
     if (source.mainSync && source.authType === 'none') return '';
@@ -659,7 +836,7 @@
     try { return { exists: true, text: await readLimited(res, maxBytes), ...metadata }; }
     catch (error) {
       if (error && (error.code === 'invalid-utf8' || error.code === 'too-large')) Object.assign(error, metadata);
-      return davTimeout(error, operation);
+      return davTimeout(error, operation, 'GET');
     }
   }
   async function scanRotation(source, verify, options) {
@@ -779,28 +956,37 @@
       }));
       const legacy = rows.some(row => row.exists) || forceReplace
         ? { exists: false } : await s3(source, 'GET', null, { sync: true });
-      return { rows, legacy };
+      return { rows, legacy, versionProtocol: 0 };
     }
     const scan = await scanRotation(source, async () => { throw new Error('not verified'); }, { forceReplace });
-    // Once any rotation slot exists, the old file is not a candidate: it may
-    // be stale, and even an unreadable slot must not silently fall back to it.
-    // Avoid an unnecessary GET of that potentially large or slow file on
-    // every later sync. Normal reads still stop on slot errors; only an
-    // explicitly confirmed local replacement may treat them as overwriteable.
-    const legacy = forceReplace || scan.rows.some(row => row.exists)
+    const marker = await davGet(scan.paths.versionMarker, scan.auth, 4096, '读取同步协议标记');
+    let versionRows = [], versionProtocol = 1, versionListing = null;
+    if (marker.exists) {
+      if (marker.text.trim() !== SYNC_PROTOCOL_MARKER) throw new Error('WebDAV 同步协议标记无效；为保留远端文件，已停止读取和写入');
+      const discovered = await discoverWebDavSyncVersions(source, scan.auth, forceReplace);
+      if (!discovered.supported) throw new Error('远端已启用不可变版本同步，但 WebDAV 不支持可靠的 PROPFIND 目录列举；请保留所有版本文件');
+      versionListing = discovered.listing;
+      versionRows = discovered.rows;
+      versionProtocol = 2;
+    }
+    // Once any rotation slot or immutable version exists, the old root file is
+    // no longer a candidate: it may be stale. V2 snapshots are discoverable by
+    // PROPFIND and are never silently replaced with a partial directory view.
+    const hasVersionRows = versionRows.some(row => row.exists);
+    const legacy = forceReplace || scan.rows.some(row => row.exists) || hasVersionRows
       ? { exists: false }
       : await davGet(scan.paths.base, scan.auth, 32 * 1024 * 1024);
-    return { rows: scan.rows, legacy };
+    return { rows: scan.rows.concat(versionRows), legacy, versionProtocol, versionListing };
   }
   function unsupportedCondition(message) {
     const error = new Error(message); error.code = 'unsupported-condition'; return error;
   }
-  const conditionProbeCompatibilityStatuses = new Set([400, 401, 403, 404, 405, 409, 412, 501]);
+  const conditionProbeCompatibilityStatuses = new Set([400, 404, 405, 409, 412, 501]);
   function conditionProbeFailure(message, status) {
     // These responses can mean the endpoint rejects the temporary probe path,
     // a conditional header, or the method combination, rather than the actual
-    // vault-slot write. Main sync may retry through its version-checked
-    // compatibility path; real write/auth/network errors still fail closed.
+    // vault-slot write. Authentication and network failures are not compatibility
+    // signals; main sync only promotes genuine method/condition failures.
     if ((status >= 200 && status < 300) || conditionProbeCompatibilityStatuses.has(status)) {
       return unsupportedCondition(message);
     }
@@ -1148,8 +1334,10 @@
     const prepared = await verifyNew(text);
     if (!prepared || prepared.sequence !== sequence || prepared.createdAt !== createdAt) throw new Error('新同步版本写入前校验失败，未更改历史文件');
 
-    const currentSlot = await davGet(candidate.url, auth, 32 * 1024 * 1024, '确认空同步槽');
-    if (currentSlot.exists) { const error = new Error('所选同步槽在写入前已被占用；没有覆盖该文件，请重试'); error.code = 'conflict'; throw error; }
+    // readSyncRows just checked every fixed slot, including this candidate.
+    // A second GET adds latency (and can hang on some WebDAV providers) but
+    // cannot make the following unconditional PUT atomic. Keep the append-only
+    // policy: select only a slot observed empty, then verify the written bytes.
     await beforeRemoteWrite(opts);
     const put = await davFetch(candidate.url, {
       method: 'PUT',
@@ -1169,6 +1357,270 @@
       unsafe: true,
     };
   }
+  function compareHeadIds(a, b) {
+    return String(a && a.versionId || '').localeCompare(String(b && b.versionId || ''));
+  }
+  function hasSyncVersionCycle(rows) {
+    const byId = new Map((rows || []).filter(row => row.exists && row.valid && row.uniqueVersion && row.versionId)
+      .map(row => [row.versionId, row]));
+    const visiting = new Set(), visited = new Set();
+    function visit(id) {
+      if (visiting.has(id)) return true;
+      if (visited.has(id)) return false;
+      visiting.add(id);
+      const row = byId.get(id);
+      for (const parent of row && row.verified && row.verified.parents || []) {
+        if (byId.has(parent) && visit(parent)) return true;
+      }
+      visiting.delete(id); visited.add(id); return false;
+    }
+    for (const id of byId.keys()) if (visit(id)) return true;
+    return false;
+  }
+  function currentUniqueHeads(rows, legacyRow) {
+    const unique = (rows || []).filter(row => row.exists && row.valid && row.uniqueVersion && row.versionId);
+    const referenced = new Set();
+    for (const row of unique) for (const parent of row.verified && row.verified.parents || []) referenced.add(parent);
+    const heads = unique.filter(row => !referenced.has(row.versionId));
+    const fixed = (rows || []).filter(row => row.exists && row.valid && !row.uniqueVersion).sort(newestHistoryFirst);
+    if (fixed[0] && !referenced.has(fixed[0].versionId)) heads.push(fixed[0]);
+    if (legacyRow && legacyRow.exists && !referenced.has(legacyRow.versionId)) heads.push(legacyRow);
+    return heads.sort(compareHeadIds);
+  }
+  async function ensureSyncProtocolMarker(source, auth) {
+    const markerUrl = rotationUrls(Object.assign({}, source, { mainSync: true })).versionMarker;
+    const current = await davGet(markerUrl, auth, 4096, '读取同步协议标记');
+    if (current.exists) {
+      if (current.text.trim() !== SYNC_PROTOCOL_MARKER) throw new Error('WebDAV 同步协议标记无效；为保留远端文件，已停止写入');
+      return;
+    }
+    const put = await davFetch(markerUrl, {
+      method: 'PUT', headers: { Authorization: auth, 'Content-Type': 'application/json' }, body: SYNC_PROTOCOL_MARKER,
+    }, '启用不可变同步协议');
+    if (!put.ok) throw new Error(davHttp('启用不可变同步协议', put.status));
+    const check = await davGet(markerUrl, auth, 4096, '确认同步协议标记');
+    if (!check.exists || check.text.trim() !== SYNC_PROTOCOL_MARKER) throw new Error('同步协议标记回读不一致；密码库历史未写入');
+  }
+  async function probeWebDavConditionalDelete(source, auth) {
+    const paths = rotationUrls(Object.assign({}, source, { mainSync: true }));
+    const token = crypto.randomUUID();
+    const url = rotationProbeUrl(paths, 'delete-' + token);
+    const body = JSON.stringify({format: 'pwdmg-sync-delete-probe-v1', token});
+    let mayOwn = false;
+    try {
+      if ((await davGet(url, auth, 4096, '检查安全清理探测路径')).exists) return false;
+      mayOwn = true;
+      const put = await davFetch(url, {
+        method: 'PUT', headers: {Authorization: auth, 'Content-Type': 'application/json'}, body,
+      }, '创建安全清理探测文件');
+      if (!put.ok) return false;
+      const created = await davGet(url, auth, 4096, '验证安全清理探测文件');
+      if (!created.exists || created.text !== body || !isStrongEtag(created.etag)) return false;
+
+      const wrongTag = '"pwdmg-invalid-delete-' + token + '"';
+      const rejected = await davFetch(url, {
+        method: 'DELETE', headers: {Authorization: auth, 'If-Match': wrongTag},
+      }, '验证条件删除');
+      if (rejected.status !== 412) return false;
+      const unchanged = await davGet(url, auth, 4096, '确认错误条件未删除探测文件');
+      if (!unchanged.exists || unchanged.text !== body || unchanged.etag !== created.etag) return false;
+
+      const removed = await davFetch(url, {
+        method: 'DELETE', headers: {Authorization: auth, 'If-Match': unchanged.etag},
+      }, '验证有效条件删除');
+      if (!removed.ok) return false;
+      return !(await davGet(url, auth, 4096, '确认安全清理探测文件已删除')).exists;
+    } catch (_) { return false; }
+    finally {
+      if (mayOwn) {
+        try {
+          const current = await davGet(url, auth, 4096, '清理安全删除探测文件');
+          if (current.exists && current.text === body) {
+            let removed = false;
+            if (isStrongEtag(current.etag)) {
+              try {
+                const response = await davFetch(url, {method: 'DELETE', headers: {Authorization: auth, 'If-Match': current.etag}}, '清理安全删除探测文件');
+                removed = response.ok || response.status === 404;
+              } catch (_) { /* try the isolated probe path without a condition below */ }
+            }
+            if (!removed) await davFetch(url, {method: 'DELETE', headers: {Authorization: auth}}, '清理安全删除探测文件');
+          }
+        } catch (_) { /* a uniquely named probe may remain if the server is unreachable */ }
+      }
+    }
+  }
+  async function pruneUniqueSyncHistory(source, auth, rows) {
+    const versions = (rows || []).filter(row => row.exists && row.uniqueVersion && row.versionId);
+    const referenced = new Set();
+    for (const row of versions) for (const parent of row.verified && row.verified.parents || []) referenced.add(parent);
+    const heads = versions.filter(row => !referenced.has(row.versionId));
+    const keep = new Set(heads);
+    // Do not prune rows whose age cannot be established. Every active branch
+    // head is retained regardless of age; older verified ancestors may be
+    // removed because a descendant is a complete, merged vault snapshot.
+    for (const row of versions) if (rowHistoryTimestamp(row) === null) keep.add(row);
+    const keepCount = Math.max(SYNC_HISTORY_LIMIT, heads.length, keep.size);
+    const newest = versions.filter(row => row.valid).sort(newestHistoryFirst);
+    for (const row of newest) {
+      if (keep.size >= keepCount) break;
+      keep.add(row);
+    }
+    const warnings = [];
+    const deletable = versions.filter(row => !keep.has(row) && row.valid);
+    const hasStrongCandidates = deletable.some(row => isStrongEtag(row.etag));
+    const conditionalDeleteVerified = hasStrongCandidates && await probeWebDavConditionalDelete(source, auth);
+    if (hasStrongCandidates && !conditionalDeleteVerified) warnings.push('未能确认服务器可靠执行 If-Match 条件删除，未回收旧版本');
+    let deleted = 0;
+    for (const row of deletable) {
+      if (!isStrongEtag(row.etag)) { warnings.push('旧不可变版本缺少强 ETag，未安全回收'); continue; }
+      if (!conditionalDeleteVerified) continue;
+      try {
+        const response = await davFetch(row.url, {
+          method: 'DELETE', headers: { Authorization: auth, 'If-Match': row.etag },
+        }, '清理旧同步版本');
+        if (response.status === 404 || response.ok) deleted++;
+        else warnings.push(davHttp('清理旧同步版本', response.status));
+      } catch (error) { warnings.push((error && error.message) || '删除旧同步版本失败'); }
+    }
+    return { deleted, warning: warnings.length ? '新同步版本已验证，但旧版本清理未完全完成：' + [...new Set(warnings)].join('；') : '' };
+  }
+  async function writeUniqueWebDavSyncVersion(source, verify, makeText, options) {
+    const opts = options || {};
+    validate(source);
+    if (!source.mainSync || (source.type && source.type !== 'webdav')) throw new Error('不可变版本协议仅适用于 WebDAV 主同步');
+    const auth = davAuth(source);
+    const forceReplace = opts.forceReplace === true;
+    const scan = await readSyncRows(source, { forceReplace });
+    if (!scan.versionListing) {
+      const discovered = await discoverWebDavSyncVersions(source, auth, forceReplace);
+      if (!discovered.supported) throw new Error('启用不可变同步协议需要 WebDAV 支持完整的 PROPFIND 目录列举；本次未写入任何同步版本');
+      scan.versionListing = discovered.listing;
+      const alreadyLoaded = new Set(scan.rows.filter(row => row.uniqueVersion).map(row => row.versionId));
+      for (const row of discovered.rows) if (!alreadyLoaded.has(row.versionId)) scan.rows.push(row);
+      if (discovered.rows.length) scan.versionProtocol = 2;
+    }
+    const rows = scan.rows;
+    for (const row of rows) {
+      if (!row.exists) continue;
+      row.versionId = row.uniqueVersion ? row.versionId : await cryptoVersionId(row.url, row.text);
+      try {
+        row.verified = await verify(row.text);
+        if (!row.verified || !Number.isSafeInteger(row.verified.sequence) || row.verified.sequence < 0) throw new Error('无效同步版本');
+        if (row.uniqueVersion && row.verified.versionId !== row.versionId) throw new Error('版本 ID 与文件名不一致');
+        row.sequence = row.verified.sequence;
+        row.sequenceHint = row.verified.sequence;
+        row.createdAt = row.verified.createdAt || row.createdAt;
+        row.valid = true;
+      } catch (error) {
+        row.valid = false;
+        row.verifyError = error;
+      }
+    }
+    const legacyRow = scan.legacy && scan.legacy.exists
+      ? { url: scan.paths ? scan.paths.base : rotationUrls(source).base, slot: 'legacy', exists: true,
+        text: scan.legacy.text, valid: true, legacy: true, uniqueVersion: false,
+        versionId: await cryptoVersionId(scan.paths ? scan.paths.base : rotationUrls(source).base, scan.legacy.text),
+        sequence: 0, sequenceHint: 0, createdAt: extractCreatedAtHint(scan.legacy.text) }
+      : null;
+    const valid = rows.filter(row => row.exists && row.valid);
+    const validFixed = valid.filter(row => !row.uniqueVersion);
+    orderedVersions(validFixed, true); // retain the v1 protocol's duplicate-sequence safety check
+    const validUnique = valid.filter(row => row.uniqueVersion);
+    if (!forceReplace && hasSyncVersionCycle(validUnique)) throw new Error('不可变同步版本继承关系出现循环；已停止写入并保留所有文件');
+    const referenced = new Set(validUnique.flatMap(row => row.verified.parents || []));
+    const invalidUniqueHead = rows.find(row => row.exists && row.uniqueVersion && !row.valid && !referenced.has(row.versionId));
+    if (invalidUniqueHead && !forceReplace) {
+      throw new Error('存在无法验证的不可变同步分支；为避免丢失并发设备数据，已停止写入并保留所有文件');
+    }
+    if (!forceReplace && !valid.length && rows.some(row => row.exists)) {
+      throw new Error('远端同步历史均无法验证，已停止写入并保留所有文件');
+    }
+    if (!forceReplace && opts.checkRows) {
+      const supersededInvalid = rows.filter(row => !(row.uniqueVersion && !row.valid && referenced.has(row.versionId)));
+      await opts.checkRows(supersededInvalid, valid.slice().sort(newestHistoryFirst));
+    }
+    const heads = currentUniqueHeads(rows, legacyRow);
+    if (!forceReplace) {
+      if (!Object.prototype.hasOwnProperty.call(opts, 'expectedText')) throw new Error('缺少同步版本比较条件，已停止写入');
+      if (Array.isArray(opts.expectedHeads)) {
+        const expected = [...new Set(opts.expectedHeads)].sort();
+        const actual = heads.map(row => row.versionId).sort();
+        if (JSON.stringify(expected) !== JSON.stringify(actual)) {
+          const error = new Error('远端同步分支在读取后发生变化，请重新合并后重试'); error.code = 'conflict'; throw error;
+        }
+      } else {
+        // A v1 read exposes one concrete text snapshot. It may be promoted to
+        // v2 only if the same single root is still current; an unknown branch
+        // set is never claimed as a parent without being read and merged.
+        const currentText = heads.length === 1 ? heads[0].text : heads.length === 0 ? null : undefined;
+        if (currentText === undefined || currentText !== (opts.expectedText || null)) {
+          const error = new Error('远端同步分支在读取后发生变化，请重新读取并合并'); error.code = 'conflict'; throw error;
+        }
+      }
+    }
+    const allIds = [...new Set(rows.filter(row => row.exists && row.versionId).map(row => row.versionId)
+      .concat(legacyRow ? [legacyRow.versionId] : []))];
+    const parents = forceReplace ? allIds.sort() : heads.map(row => row.versionId).sort();
+    if (parents.length > 256) throw new Error('远端并发同步分支过多；为保护所有文件，本次未写入');
+    const highestSequence = rows.reduce((max, row) => Math.max(max,
+      Number.isSafeInteger(row.sequence) ? row.sequence : 0,
+      forceReplace && Number.isSafeInteger(row.sequenceHint) ? row.sequenceHint : 0), 0);
+    const sequence = Number.isSafeInteger(highestSequence + 1) ? highestSequence + 1 : 1;
+    const createdAt = forceReplace ? nextForceHistoryTimestamp(rows) : nextHistoryTimestamp(rows);
+    const versionId = crypto.randomUUID();
+    const scanForWrite = { rows, valid, heads, candidate: null, createdAt, versionId, parents, versionProtocol: 2, versionListing: scan.versionListing };
+    const body = await makeText(sequence, scanForWrite);
+    if (typeof body !== 'string' || encoder.encode(body).length > 32 * 1024 * 1024) throw new Error('新同步版本无效或超过大小限制');
+    const verifyNew = opts.verifyNew || verify;
+    const prepared = await verifyNew(body);
+    if (!prepared || prepared.sequence !== sequence || prepared.createdAt !== createdAt ||
+        prepared.versionId !== versionId || JSON.stringify(prepared.parents) !== JSON.stringify(parents)) {
+      throw new Error('新同步版本写入前校验失败，未更改远端历史文件');
+    }
+    await beforeRemoteWrite(opts);
+    await ensureSyncProtocolMarker(source, auth);
+    const url = syncVersionUrl(source, versionId);
+    if ((await davGet(url, auth, 32 * 1024 * 1024, '检查同步版本 ID')).exists) {
+      const error = new Error('随机同步版本 ID 已存在；未覆盖任何远端文件，请重试'); error.code = 'conflict'; throw error;
+    }
+    await beforeRemoteWrite(opts);
+    // The path was randomly generated and just confirmed absent. Do not attach
+    // If-None-Match here: promotion is specifically for servers which reject or
+    // mis-handle conditional creation. UUID names keep ordinary writers from
+    // sharing a target; the writer never reuses a discovered version path.
+    const put = await davFetch(url, {
+      method: 'PUT',
+      headers: { Authorization: auth, 'Content-Type': 'application/json' },
+      body,
+    }, '追加不可变同步版本');
+    if (put.status === 412) { const error = new Error(davHttp('追加不可变同步版本', put.status)); error.code = 'conflict'; throw error; }
+    if (!put.ok) throw new Error(davHttp('追加不可变同步版本', put.status) + '；已有版本未修改');
+    const readback = await davGet(url, auth, 32 * 1024 * 1024, '追加后回读新同步版本');
+    if (!readback.exists || readback.text !== body) throw new Error('新不可变同步版本回读不一致；其他历史文件已保留，写入结果未确认');
+    const checked = await verifyNew(readback.text);
+    if (!checked || checked.sequence !== sequence || checked.createdAt !== createdAt || checked.versionId !== versionId ||
+        JSON.stringify(checked.parents) !== JSON.stringify(parents)) throw new Error('新不可变同步版本回读校验失败；其他历史文件已保留');
+    // Permit a small post-write window above the read cap: at 256 existing
+    // versions, the just-written file must still be visible before old rows can
+    // be safely pruned; concurrent writers may add a few more in this window.
+    const visibleListing = await listWebDavSyncVersionUrls(source, auth, SYNC_VERSION_FILE_LIMIT + 16);
+    if (!visibleListing.supported || !visibleListing.urls.some(item => item.versionId === versionId)) {
+      throw new Error('新同步版本已回读验证，但 WebDAV 目录列表尚未发现该文件；未清理任何历史，请稍后重试');
+    }
+    const createdRow = { url, slot: versionId, versionId, uniqueVersion: true, exists: true,
+      text: readback.text, valid: true, verified: checked, sequence, sequenceHint: sequence,
+      createdAt: checked.createdAt, etag: readback.etag || put.headers.get('etag'), lastModified: readback.lastModified };
+    const cleanup = await pruneUniqueSyncHistory(source, auth, rows.concat(createdRow));
+    return {
+      versionProtocol: 2,
+      versionHeads: [versionId],
+      warning: cleanup.warning,
+    };
+  }
+  async function cryptoVersionId(url, text) {
+    if (!syncCrypto || typeof syncCrypto.syncVersionId !== 'function') throw new Error('当前扩展缺少同步版本指纹支持，请重新加载');
+    return syncCrypto.syncVersionId(String(url || '') + '\n' + String(text || ''));
+  }
   async function writeRotated(source, verify, makeText, options) {
     if (source.mainSync && (source.type === 's3' || source.type === 'r2')) {
       try { return await writeObjectSyncRotated(source, verify, makeText, options); }
@@ -1177,17 +1629,27 @@
         return writeObjectSyncUnconditionally(source, verify, makeText, options);
       }
     }
-    try { return await writeRotatedSafely(source, verify, makeText, options); }
+    const opts = options || {};
+    if (source && source.mainSync) {
+      const forceVersionProtocol = opts.versionProtocol === 2 || Array.isArray(opts.expectedHeads);
+      if (forceVersionProtocol) return writeUniqueWebDavSyncVersion(source, verify, makeText, opts);
+      const paths = rotationUrls(source), auth = davAuth(source);
+      const marker = await davGet(paths.versionMarker, auth, 4096, '读取同步协议标记');
+      if (marker.exists) {
+        if (marker.text.trim() !== SYNC_PROTOCOL_MARKER) throw new Error('WebDAV 同步协议标记无效；为保留远端文件，已停止写入');
+        return writeUniqueWebDavSyncVersion(source, verify, makeText, opts);
+      }
+    }
+    try { return await writeRotatedSafely(source, verify, makeText, opts); }
     catch (error) {
-      if (options && options.allowUnsafeAppend && options.forceReplace === true && source && source.mainSync && error && error.code === 'unsupported-condition') {
-        return appendMainSyncVersionWithoutConditionalCreate(source, verify, makeText, options);
+      if (source && source.mainSync && error && error.code === 'unsupported-condition') {
+        // Do not fall back to overwriting or a finite pool of shared names.
+        // Promote this WebDAV source to uniquely named, discoverable snapshots;
+        // if PROPFIND is unavailable the writer fails closed.
+        return writeUniqueWebDavSyncVersion(source, verify, makeText, opts);
       }
-      if (options && options.allowUnsafeInitialCreate === true && options.createOnly === true && options.remoteExists === false &&
-          !options.forceReplace && source && source.mainSync && error && error.code === 'unsupported-condition') {
-        return appendMainSyncVersionWithoutConditionalCreate(source, verify, makeText, Object.assign({}, options, { allowEmptyInitialCreate: true }));
-      }
-      if (!options || !options.allowUnsafeFallback || !error || error.code !== 'unsupported-condition') throw error;
-      return writeRotatedUnconditionally(source, verify, makeText, options);
+      if (!opts.allowUnsafeFallback || !error || error.code !== 'unsupported-condition') throw error;
+      return writeRotatedUnconditionally(source, verify, makeText, opts);
     }
   }
   async function writeRotatedSafely(source, verify, makeText, options) {

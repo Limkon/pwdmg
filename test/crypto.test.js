@@ -150,6 +150,39 @@ test('认证成功但明文含无效 UTF-8 时不静默替换密码字符', asyn
   await assert.rejects(C.decryptText(envelope, key), /文件已损坏/);
 });
 
+test('同步槽认证不可变版本 ID 与 parents 血缘，并兼容旧槽格式', async () => {
+  const versionId = 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11';
+  const parent = 'c0a80124-1234-4abc-8def-0123456789ab';
+  const createdAt = '2026-12-13T00:00:00.000Z';
+  const plain = await C.encodeSyncSlot(PAYLOAD, 2, {encrypted: false}, [], createdAt, {versionId, parents: [parent]});
+  const inspected = C.inspectSyncSlot(plain);
+  assert.equal(inspected.versionId, versionId);
+  assert.deepEqual(inspected.parents, [parent]);
+  const decoded = await C.decodeSyncSlot(plain);
+  assert.equal(decoded.versionId, versionId);
+  assert.deepEqual(decoded.parents, [parent]);
+
+  const kdf = C.createKdf(10000), key = await C.deriveKey('lineage-password', kdf);
+  const encrypted = await C.encodeSyncSlot(PAYLOAD, 3, {encrypted: true, key, kdf}, [], createdAt, {versionId, parents: [parent]});
+  const encryptedDecoded = await C.decodeSyncSlot(encrypted, key);
+  assert.equal(encryptedDecoded.versionId, versionId);
+  assert.deepEqual(encryptedDecoded.parents, [parent]);
+  const outerTamper = JSON.parse(encrypted); outerTamper.parents = [];
+  await assert.rejects(C.decodeSyncSlot(JSON.stringify(outerTamper), key), /继承关系校验失败/);
+
+  const old = await C.encodeSyncSlot(PAYLOAD, 4, {encrypted: false});
+  assert.equal((await C.decodeSyncSlot(old)).versionId, null, '旧版同步槽仍可读取');
+  await assert.rejects(C.encodeSyncSlot(PAYLOAD, 5, {}, [], createdAt, {versionId, parents: [versionId]}), /继承关系无效/);
+  await assert.rejects(C.encodeSyncSlot(PAYLOAD, 5, {}, [], createdAt, {versionId, parents: [parent, parent]}), /继承关系无效/);
+});
+
+test('syncVersionId 为版本路径提供确定的 SHA-256 指纹', async () => {
+  const first = await C.syncVersionId('path\nbody');
+  assert.match(first, /^v1-[A-Za-z0-9_-]{43}$/);
+  assert.equal(await C.syncVersionId('path\nbody'), first);
+  assert.notEqual(await C.syncVersionId('other\nbody'), first);
+});
+
 test('不明确或畸形的 KDF 参数不会被静默当作 SHA-256 或截断处理', async () => {
   const kdf = C.createKdf(10000);
   for (const change of [

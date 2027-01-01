@@ -183,7 +183,7 @@ test('默认不向子域或公共后缀的其他租户暴露账号，可明确�
   assert.equal(require('../src/shared/util.js').hostMatches('co.uk', 'attacker.co.uk'), false);
 });
 
-test('远端缺少强 ETag 时安全历史同步停止且不改写任何文件', async t => {
+test('远端缺少强 ETag 时主同步追加不可变版本且保留旧文件', async t => {
   const server = await startWebDavServer({ omitEtag: true }); t.after(() => server.close());
   const fake = loadBackground();
   await fake.send({ type: 'vault:saveEntry', entry: { url: 'https://a.example', username: 'a', password: 'secret' } });
@@ -191,11 +191,13 @@ test('远端缺少强 ETag 时安全历史同步停止且不改写任何文件',
   server.seed('/vault.json', original);
   fake.store.set('settings', { webdavUrl: server.baseUrl + '/vault.json', webdavRotationConsent: server.baseUrl + '/vault.json', authType: 'none' });
   const result = await fake.send({ type: 'vault:sync' });
-  assert.equal(result.ok, false);
-  assert.match(result.error, /强 ETag/);
-  assert.equal(server.files.get('/vault.json').content, original);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(server.files.get('/vault.json').content, original, '旧根文件仍只读');
+  assert.equal(server.immutableVersions('/vault.json').length, 1, '弱/缺失 ETag 不妨碍追加唯一版本');
   assert.equal(server.calls.some(c => /-sync-history-\d+\.json$/.test(c.path) && c.method === 'PUT'), false);
   assert.equal(server.calls.some(c => c.path === '/vault.json' && c.method === 'PUT'), false);
+  const decoded = await Crypto.decodeSyncSlot(server.latestImmutableVersion('/vault.json').content);
+  assert.equal(Vault.parseStrict(decoded.vault).entries[0].password, 'secret');
 });
 
 test('WebDAV 响应体停滞时超时并取消读取', async () => {

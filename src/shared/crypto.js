@@ -232,9 +232,22 @@
   // trusted merely because it appears beside an AES-GCM envelope. A checksum
   // detects accidental damage in plaintext mode; it is not authentication.
   const SYNC_FORMAT = 'pwdmg-sync-slot';
+  const SYNC_VERSION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  const SYNC_PARENT_ID = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|v1-[A-Za-z0-9_-]{43})$/i;
+  const SYNC_PARENT_LIMIT = 256;
   async function syncChecksum(text) {
     const bytes = await webcrypto().subtle.digest('SHA-256', encodeText(text));
     return bytesToBase64(new Uint8Array(bytes));
+  }
+
+  async function syncVersionId(text) {
+    return 'v1-' + (await syncChecksum(String(text))).replace(/=/g, '').split('+').join('-').split('/').join('_');
+  }
+
+  function validSyncLineage(versionId, parents) {
+    if (!SYNC_VERSION_UUID.test(String(versionId || '')) || !Array.isArray(parents) || parents.length > SYNC_PARENT_LIMIT) return false;
+    if (parents.some(id => typeof id !== 'string' || !SYNC_PARENT_ID.test(id) || id === versionId)) return false;
+    return new Set(parents).size === parents.length;
   }
 
   function canonicalSyncTimestamp(value) {
@@ -243,7 +256,7 @@
     return Number.isFinite(parsed) && new Date(parsed).toISOString() === value;
   }
 
-  async function encodeSyncSlot(vaultText, sequence, mode, retire, createdAt) {
+  async function encodeSyncSlot(vaultText, sequence, mode, retire, createdAt, lineage) {
     if (!Number.isSafeInteger(sequence) || sequence < 1 || typeof vaultText !== 'string') {
       throw new CryptoError('同步版本数据无效', 'invalid-sync-slot');
     }
@@ -252,18 +265,22 @@
     }
     const retired = retire || [];
     if (!Array.isArray(retired) || retired.length > 3 || retired.some(x => typeof x !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(x))) throw new CryptoError('同步历史认证数据无效', 'invalid-sync-slot');
+    if (lineage && !validSyncLineage(lineage.versionId, lineage.parents)) throw new CryptoError('同步版本继承关系无效', 'invalid-sync-slot');
     const payloadValue = { format: SYNC_FORMAT, version: 1, sequence, vault: vaultText, retired };
     if (createdAt) payloadValue.createdAt = createdAt;
+    if (lineage) Object.assign(payloadValue, { versionId: lineage.versionId, parents: lineage.parents.slice() });
     const payload = JSON.stringify(payloadValue);
     if (mode && mode.encrypted) {
       if (!mode.key || !mode.kdf) throw new CryptoError('缺少同步加密密钥', 'invalid-key');
       const envelope = await encryptText(payload, mode.key, mode.kdf);
       const slot = { format: SYNC_FORMAT, version: 1, sequence, encrypted: true, envelope };
       if (createdAt) slot.createdAt = createdAt;
+      if (lineage) Object.assign(slot, { versionId: lineage.versionId, parents: lineage.parents.slice() });
       return JSON.stringify(slot);
     }
     const slot = { format: SYNC_FORMAT, version: 1, sequence, encrypted: false, payload, checksum: await syncChecksum(payload) };
     if (createdAt) slot.createdAt = createdAt;
+    if (lineage) Object.assign(slot, { versionId: lineage.versionId, parents: lineage.parents.slice() });
     return JSON.stringify(slot);
   }
 
@@ -274,6 +291,11 @@
       throw new CryptoError('同步版本格式无效', 'invalid-sync-slot');
     }
     if (slot.createdAt !== undefined && !canonicalSyncTimestamp(slot.createdAt)) throw new CryptoError('同步版本时间戳无效', 'invalid-sync-slot');
+    const hasVersionId = Object.prototype.hasOwnProperty.call(slot, 'versionId');
+    const hasParents = Object.prototype.hasOwnProperty.call(slot, 'parents');
+    if (hasVersionId !== hasParents || (hasVersionId && !validSyncLineage(slot.versionId, slot.parents))) {
+      throw new CryptoError('同步版本继承关系无效', 'invalid-sync-slot');
+    }
     if (slot.encrypted && (!slot.envelope || !parseEnvelope(JSON.stringify(slot.envelope)))) {
       throw new CryptoError('同步版本加密信封无效', 'invalid-sync-slot');
     }
@@ -303,9 +325,25 @@
         (slot.createdAt !== undefined && slot.createdAt !== payload.createdAt)) {
       throw new CryptoError('同步版本时间戳校验失败', 'invalid-sync-slot');
     }
+    const slotHasLineage = Object.prototype.hasOwnProperty.call(slot, 'versionId');
+    const payloadHasLineage = Object.prototype.hasOwnProperty.call(payload, 'versionId') || Object.prototype.hasOwnProperty.call(payload, 'parents');
+    if (slotHasLineage !== payloadHasLineage ||
+        (payloadHasLineage && (!validSyncLineage(payload.versionId, payload.parents) ||
+          slot.versionId !== payload.versionId || JSON.stringify(slot.parents) !== JSON.stringify(payload.parents)))) {
+      throw new CryptoError('同步版本继承关系校验失败', 'invalid-sync-slot');
+    }
     const retired = payload.retired === undefined ? [] : payload.retired;
     if (!Array.isArray(retired) || retired.length > 3 || retired.some(x => typeof x !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(x))) throw new CryptoError('同步历史认证数据无效', 'invalid-sync-slot');
-    return { sequence: slot.sequence, createdAt: payload.createdAt || null, vault: payload.vault, encrypted: slot.encrypted, envelope: slot.envelope || null, retired };
+    return {
+      sequence: slot.sequence,
+      createdAt: payload.createdAt || null,
+      vault: payload.vault,
+      encrypted: slot.encrypted,
+      envelope: slot.envelope || null,
+      retired,
+      versionId: payload.versionId || null,
+      parents: payload.parents || [],
+    };
   }
 
   /** 导出 / 导入原始密钥（base64），用于 storage.session 缓存 */
@@ -348,6 +386,7 @@
     serializeEnvelope,
     encodeSyncSlot,
     syncChecksum,
+    syncVersionId,
     inspectSyncSlot,
     decodeSyncSlot,
     exportKey,

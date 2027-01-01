@@ -84,6 +84,7 @@
   let localCacheWriteUnconfirmed = false;
   let vaultCommitInProgress = false;
   let vaultSecurityTransitionInProgress = false;
+  let encryptionTransitionPending = false;
   let persistedCacheRecord;
   let persistedCacheRecordKnown = false;
   let localStorageRestricted = false;
@@ -869,6 +870,7 @@
         let remoteSnapshot = '';
         let remoteMissing = false;
         let remoteExists = false;
+        let versionProtocol, expectedHeads;
         if (directRotationReplace) {
           // This button is an explicit user-authorized replacement. A readable
           // remote snapshot is still useful for recovery, but probing/decoding
@@ -878,6 +880,8 @@
             try {
               const remote = await client.rotation.readForForce(key);
               remoteExists = remote.exists;
+              versionProtocol = remote.versionProtocol;
+              expectedHeads = remote.versionHeads;
               if (remote.exists) remoteSnapshot = remote.vault ? V.serialize(remote.vault) : (remote.text || '');
             } catch (_) { /* unreadable, mismatched-key, or full history is replaceable */ }
           }
@@ -911,6 +915,8 @@
             createOnly: remoteMissing,
             remoteExists,
             forceReplace: directRotationReplace,
+            versionProtocol,
+            expectedHeads,
           });
         } catch (err) {
           // 后台自动同步可能正在上传，etag 过期就拿最新的再覆盖一次
@@ -988,6 +994,11 @@
       body = Crypto.serializeEnvelope(await Crypto.encryptText(text, mode.key, mode.kdf));
     }
     const assertRemoteWriteAllowed = () => {
+      if (encryptionTransitionPending && !(mode && mode.allowEncryptionTransition)) {
+        const error = new Error('正在启用主密码加密；其他同步写入已暂停，请稍后重试');
+        error.code = 'encryption-transition-in-progress';
+        throw error;
+      }
       if (localCacheWriteUnconfirmed) throw new Error(CACHE_WRITE_UNCONFIRMED_NOTICE);
       if (vaultCommitInProgress) throw vaultCommitError();
     };
@@ -1056,7 +1067,13 @@
           settings,
           merged,
           client.rotation ? remote && remote.etag : conditional ? remote && remote.etag : null,
-          Object.assign({}, mode, { conditional, createOnly: !!(remote && !remote.exists), remoteExists: !!(remote && remote.exists) })
+          Object.assign({}, mode, {
+            conditional,
+            createOnly: !!(remote && !remote.exists),
+            remoteExists: !!(remote && remote.exists),
+            versionProtocol: remote && remote.versionProtocol,
+            expectedHeads: remote && remote.versionProtocol === 2 ? remote.versionHeads : undefined,
+          })
         );
         return { vault: merged, etag: res.etag };
       } catch (err) {
@@ -1259,6 +1276,11 @@
       const rekey = encrypted ? await readGroupRekey(key, kdf) : null;
       if ((restoring && rekey) || (disabling && (rekey || restoring))) throw new Error('多源恢复、改密和关闭加密不能同时进行，已保留所有数据');
       const assertSession = () => {
+        if (encryptionTransitionPending && !(options && options.allowEncryptionTransition)) {
+          const error = new Error('正在启用主密码加密；其他多源同步任务已暂缓');
+          error.code = 'encryption-transition-in-progress';
+          throw error;
+        }
         if (isLocked(c) || !!c.encrypted !== encrypted || (encrypted && (c.key !== key || c.kdf !== kdf))) throw lockedError('同步期间密码库已锁定或密钥已变化');
       };
       const clients = new Map(), locations = new Set();
@@ -1334,6 +1356,7 @@
           await writeVault(pair.client, pair.settings, vault, remote.etag, {
             encrypted: targetEncrypted, key: rekey ? rekey.newKey : key, kdf: rekey ? rekey.newKdf : kdf,
             readKey: remote.groupReadKey || key, conditional: true, createOnly: !remote.exists, remoteExists: !!remote.exists,
+            allowEncryptionTransition: !!(options && options.allowEncryptionTransition),
           });
         },
       });
@@ -1438,6 +1461,10 @@
     catch (error) { return { ok: false, configured: true, pending: true, locked: isLocked(c), error: errText(error) }; }
     const settings = await S.getSettings();
 
+    if (encryptionTransitionPending && !(options && options.allowEncryptionTransition)) {
+      return { ok: false, configured: hasSyncSource(settings), pending: true,
+        error: '正在启用主密码加密；其他同步任务已暂缓', code: 'encryption-transition-in-progress' };
+    }
     if (localCacheWriteUnconfirmed) return { ok: false, configured: hasSyncSource(settings), pending: true, error: CACHE_WRITE_UNCONFIRMED_NOTICE };
     if (vaultCommitInProgress) return { ok: false, configured: hasSyncSource(settings), pending: true, error: vaultCommitError().message, code: 'vault-commit-in-progress' };
     if (!hasSyncSource(settings)) {
@@ -1547,6 +1574,7 @@
           encrypted: c.encrypted,
           key: c.key,
           kdf: c.kdf,
+          allowEncryptionTransition: !!(options && options.allowEncryptionTransition),
         });
         resultVault = pushed.vault;
         etag = pushed.etag;
@@ -2336,7 +2364,15 @@
     }
   }
 
-  function enableEncryption(message) { return serialize(() => enableEncryptionInternal(message)); }
+  function enableEncryption(message) {
+    if (encryptionTransitionPending) return Promise.resolve({ ok: false, error: '主密码加密切换正在进行，请稍后重试' });
+    // Gate queued automatic syncs immediately, before waiting for the sync chain.
+    // This prevents a save-triggered retry from uploading plaintext after the
+    // user has started enabling encryption.
+    encryptionTransitionPending = true;
+    const run = serialize(() => enableEncryptionInternal(message));
+    return run.finally(() => { encryptionTransitionPending = false; });
+  }
 
   async function enableEncryptionInternal(message) {
     const password = String((message && message.password) || '');
@@ -2348,7 +2384,7 @@
 
     // 先只读合并远端内容，避免启用加密前把本地明文暂时上传到远端。
     // 加密提交完成后，再由后续 performSync 写入合并后的密文。
-    const pre = await performSync({ deferRemoteWrite: true });
+    const pre = await performSync({ deferRemoteWrite: true, allowEncryptionTransition: true });
     if (pre.configured && !pre.ok) {
       return { ok: false, error: '同步失败，暂时无法启用加密：' + (pre.error || '未知错误') };
     }
@@ -2383,7 +2419,7 @@
         await S.saveSettings({ encryptVault: true });
 
         c.notice = '';
-        const sync = await performSync();
+        const sync = await performSync({ allowEncryptionTransition: true });
         if (!sync.ok) {
           if (!sync.configured) {
             // 还没配置远端：先本地加密，等配置好再上传
@@ -2537,7 +2573,14 @@
           settings,
           merged,
           conditional ? remote.etag : null,
-          Object.assign({}, newMode, { conditional, createOnly: !remote.exists, remoteExists: remote.exists, readKey: oldKey })
+          Object.assign({}, newMode, {
+            conditional,
+            createOnly: !remote.exists,
+            remoteExists: remote.exists,
+            readKey: oldKey,
+            versionProtocol: remote.versionProtocol,
+            expectedHeads: remote.versionProtocol === 2 ? remote.versionHeads : undefined,
+          })
         );
         return { vault: merged, etag: res.etag };
       } catch (err) {

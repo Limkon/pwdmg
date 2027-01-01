@@ -140,7 +140,7 @@ test('Koofr 式忽略 If-None-Match 时，空远端启用加密仅创建首个�
   const original = global.fetch, putBodies = [];
   global.fetch = (url, init = {}) => {
     const parsed = new URL(String(url));
-    if (init.method === 'PUT' && /-sync-history-\d+\.json$/.test(parsed.pathname)) putBodies.push(String(init.body));
+    if (init.method === 'PUT' && /-(?:sync-history-\d+|sync-v2-[0-9a-f-]+)\.json$/.test(parsed.pathname)) putBodies.push(String(init.body));
     return original(url, init);
   };
   t.after(() => { global.fetch = original; });
@@ -157,10 +157,9 @@ test('Koofr 式忽略 If-None-Match 时，空远端启用加密仅创建首个�
   assert.equal(enabled.encrypted, true);
   assert.equal(fake.store.get('vaultCache').encrypted, true);
 
-  const slotPaths = P.rotationUrls({name: 'main', type: 'webdav', mainSync: true, url: dav.baseUrl + '/vault.json'})
-    .slots.map(value => new URL(value).pathname).filter(path => dav.files.has(path));
-  assert.equal(slotPaths.length, 1, '加密前的只读预同步不会先上传明文快照');
-  assert.equal(putBodies.length, 1, '空远端只收到一次实际历史槽 PUT');
+  const immutableVersions = dav.immutableVersions('/vault.json');
+  assert.equal(immutableVersions.length, 1, '加密前的只读预同步不会先上传明文快照');
+  assert.equal(putBodies.length, 1, '空远端只收到一次实际不可变版本 PUT');
   assert.equal(JSON.parse(putBodies[0]).encrypted, true, '首个同步版本从一开始就是密文');
   assert.doesNotMatch(putBodies[0], /secret-password|local-user/);
   assert.equal(dav.files.has('/vault.json'), false, '没有向旧版根路径写入明文');
@@ -173,8 +172,8 @@ test('Koofr 式忽略 If-None-Match 时，空远端启用加密仅创建首个�
   assert.equal(remote.encrypted, true);
   assert.equal(remote.vault.entries[0].password, 'secret-password');
   const status = await fake.send({type: 'vault:list'});
-  assert.match(status.notice, /远端主同步文件与历史槽均为空/);
-  assert.match(status.notice, /没有跨设备写入锁/);
+  assert.equal(status.dirty, false);
+  assert.equal(dav.files.has('/vault-sync-history.lock'), false, '不可变版本协议不依赖共享写锁');
 });
 
 test('同步组启用加密时也先合并而不上传明文中间版本', async t => {
@@ -199,9 +198,10 @@ test('同步组启用加密时也先合并而不上传明文中间版本', async
   const enabled = await fake.send({type: 'vault:enableEncryption', password: 'master-password'});
   assert.equal(enabled.ok, true, enabled.error);
   assert.equal(enabled.encrypted, true);
-  const slots = [...dav.files.keys()].filter(path => /-sync-history-\d+\.json$/.test(path));
-  assert.equal(slots.length, 1, '同步组预同步没有先落盘明文槽');
-  assert.equal(JSON.parse(dav.latestSlot('/vault.json').content).encrypted, true);
+  const immutableVersions = dav.immutableVersions('/vault.json');
+  assert.equal(immutableVersions.length, 1, '同步组预同步没有先落盘明文槽');
+  assert.equal(JSON.parse(immutableVersions[0].content).encrypted, true);
+  assert.doesNotMatch(JSON.stringify([...dav.files.values()]), /group-secret|group-user/);
   const key = await C.importKey(fake.session.get('vaultKey'));
   const remote = await M.create({name: source.name, type: 'webdav', mainSync: true, authType: 'none', url}, P, C, V).read(key);
   assert.equal(remote.vault.entries[0].password, 'group-secret');
