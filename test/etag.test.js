@@ -11,6 +11,10 @@ const ROOT = require('node:path').resolve(__dirname, '..');
 const { startWebDavServer } = require('./helpers/webdav-server.js');
 const { loadBackground } = require('./helpers/background-harness.js');
 const D = require(ROOT + '/src/shared/webdav.js');
+const C = require(ROOT + '/src/shared/crypto.js');
+const V = require(ROOT + '/src/shared/vault.js');
+const P = require(ROOT + '/src/shared/backup-providers.js');
+const M = require(ROOT + '/src/shared/main-sync.js');
 
 function settingsFor(server, extra) {
   return Object.assign(
@@ -91,14 +95,13 @@ test('write：弱 ETag 用强形式发送，能写入', async (t) => {
  * 同步层
  * ------------------------------------------------------------------ */
 
-test('服务器返回弱 ETag 时拒绝安全历史写入并保留文件', async t => {
+test('服务器返回弱 ETag 时改用不可变版本追加且保留旧槽', async t => {
   const server = await startWebDavServer({ weakEtag: true }); t.after(() => server.close());
   const fake = loadBackground(); fake.store.set('settings', settingsFor(server));
   await capture(fake, 'alice', 'pw-1');
   const sync = await fake.send({ type: 'vault:sync' });
-  assert.equal(sync.ok, false);
-  assert.match(sync.error, /强 ETag/);
-  assert.equal(server.latestSlot(), null);
+  assert.equal(sync.ok, true, sync.error);
+  assert.equal(server.immutableVersions().length, 1, '弱 ETag 不阻止追加唯一版本');
   assert.equal([...server.files.keys()].some(path => /-sync-history-\d+\.json$/.test(path)), false);
 });
 
@@ -111,14 +114,28 @@ test('ETag 不稳定时兼容模式也不能绕过安全保护', async t => {
   assert.equal((await fake.send({ type: 'vault:list' })).dirty, true);
 });
 
-test('独立探测确认服务器拒绝有效 If-Match 时停止且不创建历史', async t => {
+test('服务器拒绝有效 If-Match 时使用唯一版本协议而不覆盖共享槽', async t => {
   const server = await startWebDavServer({ rejectIfMatch: true }); t.after(() => server.close());
   const fake = loadBackground(); fake.store.set('settings', settingsFor(server));
   await capture(fake, 'alice', 'pw-1');
   const result = await fake.send({ type: 'vault:sync' });
-  assert.equal(result.ok, false);
-  assert.match(result.error, /If-Match/);
-  assert.equal(server.latestSlot(), null);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(server.immutableVersions().length, 1);
+  assert.equal(server.latestSlot(), null, '不写入固定共享槽');
+});
+
+test('服务器拒绝 If-None-Match 时唯一版本 PUT 不携带该条件头', async t => {
+  const server = await startWebDavServer({ rejectIfNoneMatch: true }); t.after(() => server.close());
+  const fake = loadBackground(); fake.store.set('settings', settingsFor(server));
+  await capture(fake, 'alice', 'pw-1');
+  const result = await fake.send({ type: 'vault:sync' });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(server.immutableVersions().length, 1);
+  const versionPath = server.immutableVersions()[0].path;
+  const put = server.calls.find(call => call.method === 'PUT' && call.path === versionPath);
+  assert.ok(put, '唯一文件确实写入');
+  assert.equal(put.ifNoneMatch, null, '随机、预检的不可变路径不依赖不支持的条件头');
+  assert.equal(server.calls.some(call => call.method === 'PUT' && /-sync-history-\\d+\\.json$/.test(call.path)), false);
 });
 
 test('勾选兼容模式仍要探测并使用条件请求', async t => {
@@ -132,7 +149,7 @@ test('勾选兼容模式仍要探测并使用条件请求', async t => {
   assert.equal(entriesOf(server).length, 1);
 });
 
-test('条件操作不可用时手动本地推送只追加新槽并保留旧文件', async t => {
+test('条件操作不可用时手动本地推送追加唯一版本并保留旧文件', async t => {
   const server = await startWebDavServer({ rejectIfMatch: true }); t.after(() => server.close());
   const original = JSON.stringify({ version: 1, entries: [], tombstones: {} });
   server.seed('/pwdmg/vault.json', original);
@@ -141,22 +158,25 @@ test('条件操作不可用时手动本地推送只追加新槽并保留旧文�
   const result = await fake.send({ type: 'vault:push' });
   assert.equal(result.ok, true, result.error);
   assert.equal(server.files.get('/pwdmg/vault.json').content, original, '原始文件保持不变');
-  assert.ok(server.latestSlot(), '替换版本追加到新的空历史槽');
+  assert.ok(server.immutableVersions().length >= 1, '替换版本追加为新的不可变文件');
+  assert.equal(server.latestSlot(), null, '不复用共享固定槽');
   const status = await fake.send({ type: 'vault:list' });
   assert.equal(status.dirty, false);
-  assert.match(status.notice, /没有跨设备写入锁/);
+  const source = {name: 'main', type: 'webdav', mainSync: true, authType: 'basic', username: 'me', secret: 'secret', url: server.baseUrl + '/pwdmg/vault.json'};
+  const remote = await M.create(source, P, C, V).read();
+  assert.equal(remote.vault.entries.some(entry => entry.username === 'alice'), true, '唯一版本包含本地替换内容');
 });
 
-test('弱 ETag 的设备可拉取旧文件，但安全历史写入停止并保留原文件', async t => {
+test('弱 ETag 的设备可拉取旧文件并用不可变版本同步，原文件保持只读', async t => {
   const server = await startWebDavServer({ weakEtag: true }); t.after(() => server.close());
   const original = JSON.stringify({ version: 1, entries: [], tombstones: {} }); server.seed('/pwdmg/vault.json', original);
   const fake = loadBackground(); fake.store.set('settings', settingsFor(server, { noIfMatch: true }));
   assert.equal((await fake.send({ type: 'vault:pull' })).ok, true);
   await capture(fake, 'alice', 'pw-1');
   const synced = await fake.send({ type: 'vault:sync' });
-  assert.equal(synced.ok, false);
-  assert.match(synced.error, /强 ETag/);
+  assert.equal(synced.ok, true, synced.error);
   assert.equal(server.files.get('/pwdmg/vault.json').content, original, '旧单文件保持只读');
+  assert.equal(server.immutableVersions().length, 1);
   assert.equal(server.latestSlot(), null);
   assert.equal(server.calls.some(call => call.method === 'PUT' && /-sync-history-\d+\.json$/.test(call.path)), false);
 });

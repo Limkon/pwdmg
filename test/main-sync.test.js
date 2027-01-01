@@ -1,6 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
 const P = require('../src/shared/backup-providers');
 const C = require('../src/shared/crypto');
 const V = require('../src/shared/vault');
@@ -23,6 +24,19 @@ function server() {
       if (options.method === 'DELETE') {
         if (headers['If-Match'] && (!file || file.etag !== headers['If-Match'])) return new Response('', { status: 412 });
         files.delete(url); return new Response('', { status: 200 });
+      }
+      if (options.method === 'PROPFIND') {
+        const requested = new URL(url), directoryPath = requested.pathname.slice(0, requested.pathname.lastIndexOf('/') + 1);
+        const escape = value => String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        const entries = [...files.keys()].filter(target => {
+          try { const parsed = new URL(target); return parsed.origin === requested.origin && parsed.pathname.slice(0, parsed.pathname.lastIndexOf('/') + 1) === directoryPath; }
+          catch (_) { return false; }
+        });
+        const collection = '<d:response><d:href>' + escape(requested.origin + directoryPath) + '</d:href></d:response>';
+        const responses = collection + entries.map(target => '<d:response><d:href>' + escape(target) + '</d:href></d:response>').join('');
+        return new Response('<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">' + responses + '</d:multistatus>', {
+          status: 207, headers: { 'Content-Type': 'application/xml' },
+        });
       }
       throw new Error('unexpected method');
     },
@@ -204,13 +218,13 @@ test('S3/R2 同步各自验证新文件后清理到最近 10 份', async () => {
   }
 });
 
-test('WebDAV 条件写入能力不足时拒绝同步，不回退覆盖任何历史文件', async () => {
+test('WebDAV 条件创建不可用时转入可发现的不可变版本协议，认证失败仍停止', async () => {
   const originalFetch = global.fetch;
-  const statuses = [400, 401, 403, 404, 405, 409, 412, 501];
+  const compatibleStatuses = [400, 404, 405, 409, 412, 501];
   try {
-    for (const probeStatus of statuses) {
+    for (const probeStatus of compatibleStatuses) {
       const dav = server();
-      let probePuts = 0, slotPuts = 0, probePath = '';
+      let probePuts = 0, slotPuts = 0, versionPuts = 0, probePath = '';
       global.fetch = async (url, options) => {
         const pathname = new URL(String(url)).pathname;
         if (options.method === 'PUT' && pathname.includes('-probe-')) {
@@ -218,16 +232,31 @@ test('WebDAV 条件写入能力不足时拒绝同步，不回退覆盖任何历�
           return new Response('', { status: probeStatus });
         }
         if (options.method === 'PUT' && /-sync-history-\d+\.json$/.test(pathname)) slotPuts++;
+        if (options.method === 'PUT' && /-sync-v2-[0-9a-f-]+\.json$/.test(pathname)) versionPuts++;
         return dav.fetch(String(url), options);
       };
       const source = { name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' };
       const sync = M.create(source, P, C, V);
-      await assert.rejects(sync.write(null, V.serialize(V.empty()), { encrypted: false }, null), error => error.code === 'unsupported-condition');
+      const result = await sync.write(null, V.serialize(V.empty()), { encrypted: false }, null);
+      assert.equal(result.versionProtocol, 2);
       assert.equal(probePuts, 1);
       assert.match(probePath, /-sync-history-probe-[a-f0-9-]+\.json$/);
-      assert.equal(slotPuts, 0, '安全能力探测失败时不创建或覆盖同步文件');
+      assert.equal(slotPuts, 0, '不再写入共享固定槽');
+      assert.equal(versionPuts, 1, '以唯一版本名追加一次');
       assert.ok(![...dav.files.keys()].some(url => url.includes('-probe-')));
-      assert.equal([...dav.files.keys()].some(url => /-sync-history-\d+\.json$/.test(new URL(url).pathname)), false);
+      assert.equal((await sync.read()).vault.entries.length, 0);
+    }
+    for (const authStatus of [401, 403]) {
+      const dav = server(); let versionPuts = 0;
+      global.fetch = async (url, options) => {
+        const pathname = new URL(String(url)).pathname;
+        if (options.method === 'PUT' && pathname.includes('-probe-')) return new Response('', { status: authStatus });
+        if (options.method === 'PUT' && /-sync-v2-[0-9a-f-]+\.json$/.test(pathname)) versionPuts++;
+        return dav.fetch(String(url), options);
+      };
+      const sync = M.create({ name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' }, P, C, V);
+      await assert.rejects(sync.write(null, V.serialize(V.empty()), { encrypted: false }, null), new RegExp('HTTP ' + authStatus));
+      assert.equal(versionPuts, 0, '认证或权限错误不能被当作能力探测失败');
     }
   } finally { global.fetch = originalFetch; }
 });
@@ -236,75 +265,294 @@ test('WebDAV 条件探测或网络失败时不尝试无条件写入', async () =
   const originalFetch = global.fetch;
   const source = { name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json' };
   const text = V.serialize(V.empty());
-  let slotPuts = 0;
+  let slotPuts = 0, versionPuts = 0;
   global.fetch = async (url, options) => {
     const pathname = new URL(String(url)).pathname;
     if (options.method === 'PUT' && pathname.includes('-probe-')) return new Response('', { status: 401 });
-    if (options.method === 'PUT' && /-sync-history-\d+\.json$/.test(pathname)) {
-      slotPuts++;
-      return new Response('', { status: 401 });
-    }
+    if (options.method === 'PUT' && /-sync-history-\d+\.json$/.test(pathname)) slotPuts++;
+    if (options.method === 'PUT' && /-sync-v2-[0-9a-f-]+\.json$/.test(pathname)) versionPuts++;
     return new Response('', { status: 404 });
   };
   try {
     const sync = M.create(source, P, C, V);
     await assert.rejects(sync.write(null, text, { encrypted: false }, null), /HTTP 401/);
-    assert.equal(slotPuts, 0, '条件安全能力探测失败后不触碰真实同步文件');
+    assert.equal(slotPuts, 0, '认证失败后不触碰真实同步文件');
+    assert.equal(versionPuts, 0, '认证失败后不降级到唯一版本写入');
 
     global.fetch = async () => { throw new TypeError('Failed to fetch'); };
     await assert.rejects(sync.write(null, text, { encrypted: false }, null), /网络请求失败/);
-    assert.equal(slotPuts, 0, '服务器离线时不尝试无条件写入');
+    assert.equal(slotPuts, 0, '服务器离线时不尝试固定槽写入');
+    assert.equal(versionPuts, 0, '服务器离线时不尝试不可变版本写入');
   } finally { global.fetch = originalFetch; }
 });
 
-test('忽略条件创建的 WebDAV 仅能在旧文件和历史槽都为空时兼容首写', async t => {
-  const { startWebDavServer } = require('./helpers/webdav-server');
-  const plainDav = await startWebDavServer({ignoreIfNoneMatch: true, return201OnOverwrite: true});
-  t.after(() => plainDav.close());
-  const plainSource = {name: 'main', type: 'webdav', mainSync: true, authType: 'none', url: plainDav.baseUrl + '/vault.json'};
-  const plainSync = M.create(plainSource, P, C, V), text = V.serialize(V.empty());
-  await assert.rejects(
-    plainSync.write(null, text, {encrypted: false, createOnly: true, remoteExists: false}, null),
-    error => error.code === 'unsupported-condition'
-  );
-  assert.equal(plainDav.files.size, 0, 'Koofr 式兼容路径不能先上传明文');
+test('WebDAV 不完整或不可见的 PROPFIND 列表不能被误判为空历史', async () => {
+  const originalFetch = global.fetch;
+  try {
+    for (const response of [
+      new Response('', { status: 404 }),
+      new Response('<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"></d:multistatus>', { status: 207 }),
+    ]) {
+      const dav = server();
+      let markerPuts = 0, versionPuts = 0, slotPuts = 0;
+      global.fetch = async (url, options) => {
+        const pathname = new URL(String(url)).pathname;
+        if (options.method === 'PUT' && pathname.includes('-probe-')) return new Response('', { status: 405 });
+        if (options.method === 'PROPFIND') return response;
+        if (options.method === 'PUT' && /-sync-protocol\.json$/.test(pathname)) markerPuts++;
+        if (options.method === 'PUT' && /-sync-v2-[0-9a-f-]+\.json$/.test(pathname)) versionPuts++;
+        if (options.method === 'PUT' && /-sync-history-\d+\.json$/.test(pathname)) slotPuts++;
+        return dav.fetch(String(url), options);
+      };
+      const sync = M.create({name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json'}, P, C, V);
+      await assert.rejects(sync.write(null, V.serialize(V.empty()), {encrypted: false}, null), /PROPFIND/);
+      assert.equal(markerPuts, 0, '目录状态未确认前不写协议标记');
+      assert.equal(versionPuts, 0, '不可枚举时不追加唯一版本');
+      assert.equal(slotPuts, 0, '也不回退到共享固定槽');
+    }
+  } finally { global.fetch = originalFetch; }
+});
 
-  const emptyDav = await startWebDavServer({ignoreIfNoneMatch: true, return201OnOverwrite: true});
-  t.after(() => emptyDav.close());
-  const source = {name: 'main', type: 'webdav', mainSync: true, authType: 'none', url: emptyDav.baseUrl + '/vault.json'};
+test('WebDAV 忽略条件创建时复用一次固定槽扫描并追加可发现的唯一版本', async () => {
+  const originalFetch = global.fetch, dav = server();
+  const source = {name: 'main', type: 'webdav', mainSync: true, url: 'https://example.com/vault.json'};
+  const text = V.serialize(V.empty()), slotGets = new Map(), versionGets = new Map();
+  let slotPuts = 0, versionPuts = 0;
+  global.fetch = async (url, options) => {
+    const pathname = new URL(String(url)).pathname;
+    if (options.method === 'PUT' && pathname.includes('-probe-')) {
+      const headers = {...(options.headers || {})};
+      delete headers['If-None-Match']; // 模拟忽略条件创建的 WebDAV
+      return dav.fetch(String(url), {...options, headers});
+    }
+    if (options.method === 'GET' && /-sync-history-\d+\.json$/.test(pathname)) {
+      const count = (slotGets.get(pathname) || 0) + 1;
+      slotGets.set(pathname, count);
+      if (versionPuts === 0 && count > 1) throw new DOMException('unexpected duplicate fixed-slot GET', 'TimeoutError');
+    }
+    if (options.method === 'GET' && /-sync-v2-[0-9a-f-]+\.json$/.test(pathname)) {
+      const count = (versionGets.get(pathname) || 0) + 1;
+      versionGets.set(pathname, count);
+    }
+    if (options.method === 'PUT' && /-sync-history-\d+\.json$/.test(pathname)) slotPuts++;
+    if (options.method === 'PUT' && /-sync-v2-[0-9a-f-]+\.json$/.test(pathname)) versionPuts++;
+    return dav.fetch(String(url), options);
+  };
+  try {
+    const kdf = C.createKdf(10000), key = await C.deriveKey('initial-create-password', kdf);
+    const sync = M.create(source, P, C, V);
+    const result = await sync.write(null, text, {encrypted: true, key, kdf, createOnly: true, remoteExists: false}, null);
+    assert.equal(result.versionProtocol, 2);
+    assert.equal(slotPuts, 0, '兼容协议不再写共享固定槽');
+    assert.equal(versionPuts, 1);
+    assert.equal(dav.files.size, 2, '只保留协议标记和唯一版本文件，临时探测文件已清理');
+    const writtenPath = [...dav.files.keys()].find(path => /-sync-v2-[0-9a-f-]+\.json$/.test(new URL(path).pathname));
+    assert.ok(writtenPath);
+    assert.equal(versionGets.get(new URL(writtenPath).pathname), 2, '唯一版本仅执行碰撞预检和写后回读，没有重复固定槽 GET');
+    assert.ok([...slotGets.values()].every(count => count === 1), '12 个固定槽各复用一次扫描结果');
+    assert.equal((await sync.read(key)).encrypted, true);
+  } finally { global.fetch = originalFetch; }
+});
+
+test('Koofr 式忽略条件创建后，后续普通同步继续追加并读取合并版本', async t => {
+  const { startWebDavServer } = require('./helpers/webdav-server');
+  const dav = await startWebDavServer({ignoreIfNoneMatch: true, return201OnOverwrite: true});
+  t.after(() => dav.close());
+  const source = {name: 'main', type: 'webdav', mainSync: true, authType: 'none', url: dav.baseUrl + '/vault.json'};
   const sync = M.create(source, P, C, V);
   const kdf = C.createKdf(10000), key = await C.deriveKey('initial-create-password', kdf);
-  const mode = {encrypted: true, key, kdf, createOnly: true, remoteExists: false};
-  const result = await sync.write(null, text, mode, null);
-  assert.equal(result.unsafe, true);
-  assert.match(result.warning, /远端主同步文件与历史槽均为空/);
-  const paths = P.rotationUrls(source);
-  const written = paths.slots.map(value => new URL(value).pathname).filter(path => emptyDav.files.has(path));
-  assert.equal(written.length, 1, '只向一个已确认为空的历史槽追加');
-  assert.equal(emptyDav.files.has('/vault.json'), false, '不创建或覆盖旧版根文件');
-  assert.equal([...emptyDav.files.keys()].some(path => path.includes('-probe-')), false, '临时探测文件已清理');
-  assert.equal((await sync.read(key)).vault.entries.length, 0);
-  assert.equal((await sync.read(key)).encrypted, true);
+  const initialVault = V.upsert(V.empty(), {url: 'https://first.example', username: 'first', password: 'first-secret'}).vault;
+  const initialText = V.serialize(initialVault);
+  const firstWrite = await sync.write(null, initialText, {encrypted: true, key, kdf, createOnly: true, remoteExists: false}, null);
+  assert.equal(firstWrite.versionProtocol, 2);
+  assert.equal(dav.files.has('/vault-sync-protocol.json'), true, '协议标记可由所有设备发现');
+  assert.equal([...dav.files.keys()].filter(path => /-sync-v2-[0-9a-f-]+\.json$/.test(path)).length, 1);
+  assert.equal(dav.files.has('/vault.json'), false, '不创建或覆盖旧版根文件');
+  assert.equal([...dav.files.keys()].some(path => path.includes('-probe-')), false, '临时条件探测文件已清理');
 
-  for (const occupiedPath of ['/vault.json', '/vault-sync-history-1.json']) {
-    const dav = await startWebDavServer({ignoreIfNoneMatch: true, return201OnOverwrite: true});
-    t.after(() => dav.close());
-    const occupiedSource = {name: 'main', type: 'webdav', mainSync: true, authType: 'none', url: dav.baseUrl + '/vault.json'};
-    const existing = occupiedPath.includes('history-')
-      ? await C.encodeSyncSlot(text, 1, {encrypted: false}, [], '2026-01-01T00:00:00.000Z')
-      : text;
-    dav.seed(occupiedPath, existing);
-    const before = dav.files.get(occupiedPath).content;
-    const occupiedSync = M.create(occupiedSource, P, C, V);
-    await assert.rejects(
-      occupiedSync.write(null, text, mode, null),
-      /远端已有同步文件.*未写入/
-    );
-    assert.equal(dav.files.get(occupiedPath).content, before, '已有旧文件和历史槽保持不变');
-    assert.equal(P.rotationUrls(occupiedSource).slots.map(value => new URL(value).pathname).filter(path => dav.files.has(path)).length,
-      occupiedPath.includes('history-') ? 1 : 0, '不额外追加同步历史');
-    assert.equal([...dav.files.keys()].some(path => path.includes('-probe-')), false);
+  const firstRead = await sync.read(key);
+  assert.equal(firstRead.encrypted, true);
+  assert.deepEqual(firstRead.vault.entries.map(entry => entry.username), ['first']);
+  const updatedVault = V.upsert(firstRead.vault, {url: 'https://second.example', username: 'second', password: 'second-secret'}).vault;
+  const secondWrite = await sync.write(firstRead.etag, V.serialize(updatedVault), {
+    encrypted: true, key, kdf, versionProtocol: firstRead.versionProtocol, expectedHeads: firstRead.versionHeads,
+  }, key);
+  assert.equal(secondWrite.versionProtocol, 2);
+  assert.equal([...dav.files.keys()].filter(path => /-sync-v2-[0-9a-f-]+\.json$/.test(path)).length, 2);
+  const final = await sync.read(key);
+  assert.equal(final.locked, false);
+  assert.deepEqual(final.vault.entries.map(entry => entry.username).sort(), ['first', 'second']);
+  assert.equal(final.versionHeads.length, 1, '第二次快照继承并合并了首个版本');
+});
+
+test('唯一版本协议发现并收敛两个设备并发写入的分支', async t => {
+  const { startWebDavServer } = require('./helpers/webdav-server');
+  const dav = await startWebDavServer({ignoreIfNoneMatch: true, return201OnOverwrite: true});
+  t.after(() => dav.close());
+  const source = {name: 'main', type: 'webdav', mainSync: true, authType: 'none', url: dav.baseUrl + '/vault.json'};
+  const deviceA = M.create(source, P, C, V), deviceB = M.create(source, P, C, V);
+  const first = await deviceA.read(), second = await deviceB.read();
+  const branchA = V.upsert(V.empty(), {url: 'https://device-a.example', username: 'a', password: 'a-secret'}).vault;
+  const branchB = V.upsert(V.empty(), {url: 'https://device-b.example', username: 'b', password: 'b-secret'}).vault;
+  const writes = await Promise.allSettled([
+    deviceA.write(first.etag, V.serialize(branchA), {encrypted: false, versionProtocol: first.versionProtocol, expectedHeads: first.versionHeads}, null),
+    deviceB.write(second.etag, V.serialize(branchB), {encrypted: false, versionProtocol: second.versionProtocol, expectedHeads: second.versionHeads}, null),
+  ]);
+  assert.ok(writes.some(item => item.status === 'fulfilled'), '至少一个设备完成追加');
+
+  async function pushMerged(sync, initial, local) {
+    let remote = initial;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const merged = V.merge(remote.vault || V.empty(), local);
+      try {
+        await sync.write(remote.etag, V.serialize(merged), {
+          encrypted: false, versionProtocol: remote.versionProtocol, expectedHeads: remote.versionHeads,
+        }, null);
+        return;
+      } catch (error) {
+        if (error.code !== 'conflict') throw error;
+        remote = await sync.read();
+      }
+    }
+    throw new Error('并发分支合并重试耗尽');
   }
+  for (const [index, result] of writes.entries()) {
+    if (result.status === 'rejected') await pushMerged(index === 0 ? deviceA : deviceB, index === 0 ? first : second, index === 0 ? branchA : branchB);
+  }
+  const merged = await deviceA.read();
+  assert.deepEqual(merged.vault.entries.map(entry => entry.username).sort(), ['a', 'b']);
+  assert.equal(merged.versionHeads.length, 2, '不同随机文件名使并发快照都可发现');
+
+  await deviceA.write(merged.etag, V.serialize(merged.vault), {
+    encrypted: false, versionProtocol: merged.versionProtocol, expectedHeads: merged.versionHeads,
+  }, null);
+  const consolidated = await deviceB.read();
+  assert.deepEqual(consolidated.vault.entries.map(entry => entry.username).sort(), ['a', 'b']);
+  assert.equal(consolidated.versionHeads.length, 1, '后续完整快照收敛并继承两个分支');
+});
+
+test('不可变版本历史达到 256 个时仍能追加验证后回收旧祖先', async t => {
+  const { startWebDavServer } = require('./helpers/webdav-server');
+  const dav = await startWebDavServer(); t.after(() => dav.close());
+  const source = {name: 'main', type: 'webdav', mainSync: true, authType: 'none', url: dav.baseUrl + '/vault.json'};
+  const paths = P.rotationUrls(source);
+  dav.seed(new URL(paths.versionMarker).pathname, '{"format":"pwdmg-sync-protocol","version":2}');
+  let parent = null;
+  for (let sequence = 1; sequence <= 256; sequence++) {
+    const versionId = randomUUID();
+    const parents = parent ? [parent] : [];
+    const createdAt = new Date(Date.UTC(2026, 0, 1, 0, 0, sequence)).toISOString();
+    const text = await C.encodeSyncSlot(V.serialize(V.empty()), sequence, {encrypted: false}, [], createdAt, {versionId, parents});
+    const url = new URL(paths.base);
+    url.pathname = paths.versionPrefix + versionId + paths.versionSuffix;
+    dav.seed(url.pathname, text);
+    parent = versionId;
+  }
+  const sync = M.create(source, P, C, V);
+  const current = await sync.read();
+  assert.equal(current.versionHeads.length, 1);
+  const result = await sync.write(current.etag, V.serialize(current.vault), {
+    encrypted: false, versionProtocol: 2, expectedHeads: current.versionHeads,
+  }, null);
+  assert.equal(result.versionProtocol, 2);
+  assert.equal(dav.immutableVersions('/vault.json').length, 10, '先确认新版本可发现，再回收到保留目标');
+});
+
+test('服务器忽略 If-Match 时不可变版本追加继续，但不会清理旧历史', async t => {
+  const { startWebDavServer } = require('./helpers/webdav-server');
+  const dav = await startWebDavServer({ignoreIfMatch: true}); t.after(() => dav.close());
+  const source = {name: 'main', type: 'webdav', mainSync: true, authType: 'none', url: dav.baseUrl + '/vault.json'};
+  const sync = M.create(source, P, C, V);
+  let current = await sync.read(), lastWrite;
+  for (let index = 0; index < 11; index++) {
+    const next = V.upsert(current.vault, {
+      url: 'https://entry-' + index + '.example', username: 'user-' + index, password: 'password-' + index,
+    }).vault;
+    lastWrite = await sync.write(current.etag, V.serialize(next), {
+      encrypted: false, versionProtocol: current.versionProtocol, expectedHeads: current.versionHeads,
+    }, null);
+    current = await sync.read();
+  }
+  assert.equal(lastWrite.versionProtocol, 2);
+  assert.match(lastWrite.warning, /If-Match/);
+  assert.equal(dav.immutableVersions('/vault.json').length, 11, '未验证条件删除时保留所有版本');
+});
+
+test('服务器拒绝 If-Match 时不可变版本追加继续，但不会清理旧历史', async t => {
+  const { startWebDavServer } = require('./helpers/webdav-server');
+  const dav = await startWebDavServer({rejectIfMatch: true}); t.after(() => dav.close());
+  const source = {name: 'main', type: 'webdav', mainSync: true, authType: 'none', url: dav.baseUrl + '/vault.json'};
+  const sync = M.create(source, P, C, V);
+  let current = await sync.read(), lastWrite;
+  for (let index = 0; index < 11; index++) {
+    const next = V.upsert(current.vault, {
+      url: 'https://entry-' + index + '.example', username: 'user-' + index, password: 'password-' + index,
+    }).vault;
+    lastWrite = await sync.write(current.etag, V.serialize(next), {
+      encrypted: false, versionProtocol: current.versionProtocol, expectedHeads: current.versionHeads,
+    }, null);
+    current = await sync.read();
+  }
+  assert.equal(lastWrite.versionProtocol, 2);
+  assert.match(lastWrite.warning, /If-Match/);
+  assert.equal(dav.immutableVersions('/vault.json').length, 11, '无法安全执行条件删除时保留所有版本');
+});
+
+test('并发删除墓碑在分支合并和历史回收后仍保留', async t => {
+  const { startWebDavServer } = require('./helpers/webdav-server');
+  const dav = await startWebDavServer({ignoreIfNoneMatch: true, return201OnOverwrite: true});
+  t.after(() => dav.close());
+  const source = {name: 'main', type: 'webdav', mainSync: true, authType: 'none', url: dav.baseUrl + '/vault.json'};
+  const deviceA = M.create(source, P, C, V), deviceB = M.create(source, P, C, V);
+  const original = V.upsert(V.empty(), {url: 'https://deleted.example', username: 'deleted', password: 'secret'}).vault;
+  const initial = await deviceA.read();
+  await deviceA.write(initial.etag, V.serialize(original), {encrypted: false}, null);
+  const readA = await deviceA.read(), readB = await deviceB.read();
+  const deletedId = readA.vault.entries[0].id;
+  const deleteBranch = V.remove(readA.vault, deletedId);
+  const addBranch = V.upsert(readB.vault, {url: 'https://kept.example', username: 'kept', password: 'kept-secret'}).vault;
+  const writes = await Promise.allSettled([
+    deviceA.write(readA.etag, V.serialize(deleteBranch), {encrypted: false, versionProtocol: readA.versionProtocol, expectedHeads: readA.versionHeads}, null),
+    deviceB.write(readB.etag, V.serialize(addBranch), {encrypted: false, versionProtocol: readB.versionProtocol, expectedHeads: readB.versionHeads}, null),
+  ]);
+  async function retryBranch(sync, initialRead, local) {
+    let remote = initialRead;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await sync.write(remote.etag, V.serialize(V.merge(remote.vault || V.empty(), local)), {
+          encrypted: false, versionProtocol: remote.versionProtocol, expectedHeads: remote.versionHeads,
+        }, null);
+        return;
+      } catch (error) {
+        if (error.code !== 'conflict') throw error;
+        remote = await sync.read();
+      }
+    }
+    throw new Error('删除分支合并重试耗尽');
+  }
+  for (const [index, result] of writes.entries()) {
+    if (result.status === 'rejected') await retryBranch(index === 0 ? deviceA : deviceB, index === 0 ? readA : readB, index === 0 ? deleteBranch : addBranch);
+  }
+  let latest = await deviceA.read();
+  assert.equal(latest.vault.entries.some(entry => entry.id === deletedId), false, '删除墓碑压过离线分支中的旧账号');
+  assert.ok(latest.vault.tombstones[deletedId]);
+  assert.ok(latest.vault.entries.some(entry => entry.username === 'kept'));
+
+  for (let index = 0; index < 11; index++) {
+    latest = await deviceA.read();
+    const nextVault = V.upsert(latest.vault, {
+      url: 'https://keep-' + index + '.example', username: 'keep-' + index, password: 'password-' + index,
+    }).vault;
+    await deviceA.write(latest.etag, V.serialize(nextVault), {
+      encrypted: false, versionProtocol: latest.versionProtocol, expectedHeads: latest.versionHeads,
+    }, null);
+  }
+  latest = await deviceB.read();
+  const versionFiles = [...dav.files.keys()].filter(path => /-sync-v2-[0-9a-f-]+\.json$/.test(path));
+  assert.ok(versionFiles.length <= 10, '完整快照写入并验证后安全回收旧的非 head 历史');
+  assert.equal(latest.versionHeads.length, 1);
+  assert.equal(latest.vault.entries.some(entry => entry.id === deletedId), false);
+  assert.ok(latest.vault.tombstones[deletedId], '历史文件回收后当前完整版本仍携带删除墓碑');
 });
 
 test('改密后旧密钥不能回退覆盖新版本，新密码能读取并继续写入', async () => {
@@ -474,7 +722,7 @@ test('手动强制推送以本地为准并保留远端历史快照', async t => 
   assert.deepEqual(V.parse(remoteSnapshot.text).entries.map(entry => entry.username), ['remote-user']);
 });
 
-test('WebDAV 不执行条件创建时，手动本地推送只追加空槽并保留原历史', async t => {
+test('WebDAV 不执行条件创建时，手动本地推送写入唯一版本并保留旧历史', async t => {
   const { loadBackground } = require('./helpers/background-harness');
   const { startWebDavServer } = require('./helpers/webdav-server');
   const dav = await startWebDavServer({ ignoreIfNoneMatch: true, return201OnOverwrite: true }); t.after(() => dav.close());
@@ -498,17 +746,16 @@ test('WebDAV 不执行条件创建时，手动本地推送只追加空槽并保�
   const pushed = await fake.send({ type: 'vault:push' });
   assert.equal(pushed.ok, true, pushed.error);
   assert.equal(dav.files.get(oldSlotPath).content, oldSlotText, '不支持条件创建时也不能覆盖已有历史槽');
-  const paths = P.rotationUrls(source).slots.map(value => new URL(value).pathname);
-  const newPath = paths.find(path => path !== oldSlotPath && dav.files.has(path));
-  assert.ok(newPath, '新版本写入另一个空槽');
+  const newPath = [...dav.files.keys()].find(path => /-sync-v2-[0-9a-f-]+\.json$/.test(path));
+  assert.ok(newPath, '新版本写入随机唯一文件，而不是共享空槽');
   const newest = await M.create(source, P, C, V).read();
   assert.deepEqual(newest.vault.entries.map(entry => entry.username), ['local-user']);
   assert.equal([...dav.files.keys()].some(path => path.includes('-probe-')), false, '条件探测临时文件已清理');
   const newPut = dav.calls.find(call => call.method === 'PUT' && call.path === newPath);
   assert.ok(newPut);
-  assert.equal(newPut.ifNoneMatch, null, '兼容路径直接写入已检查为空的槽');
+  assert.equal(newPut.ifNoneMatch, null, '随机且写前确认不存在的唯一路径不依赖不可靠条件头');
   const status = await fake.send({ type: 'vault:list' });
-  assert.match(status.notice, /没有跨设备写入锁/);
+  assert.doesNotMatch(status.notice, /没有跨设备写入锁/);
 });
 
 test('条件创建不支持且远端密钥不匹配时，手动本地推送追加新密文并保留旧槽', async t => {
@@ -543,9 +790,8 @@ test('条件创建不支持且远端密钥不匹配时，手动本地推送追�
   const pushed = await fake.send({ type: 'vault:push' });
   assert.equal(pushed.ok, true, pushed.error);
   assert.equal(dav.files.get(oldSlotPath).content, oldSlotText, '无法用本地密钥解密的旧槽仍原样保留');
-  const paths = P.rotationUrls(source).slots.map(value => new URL(value).pathname);
-  const newPath = paths.find(path => path !== oldSlotPath && dav.files.has(path));
-  assert.ok(newPath);
+  const newPath = [...dav.files.keys()].find(path => /-sync-v2-[0-9a-f-]+\.json$/.test(path));
+  assert.ok(newPath, '以不可变协议写入新密文版本');
   const latest = await M.create(source, P, C, V).read(localKey);
   assert.deepEqual(latest.vault.entries.map(entry => entry.username), ['local-user']);
   const status = await fake.send({ type: 'vault:list' });
@@ -554,7 +800,7 @@ test('条件创建不支持且远端密钥不匹配时，手动本地推送追�
   assert.equal(status.vault.entries[0].password, 'local-secret');
 });
 
-test('WebDAV 条件创建不可用且历史槽全满时，不覆盖任何旧槽', async t => {
+test('WebDAV 忽略条件创建且旧固定槽已满时追加唯一版本，不覆盖任何旧槽', async t => {
   const { loadBackground } = require('./helpers/background-harness');
   const { startWebDavServer } = require('./helpers/webdav-server');
   const dav = await startWebDavServer({ ignoreIfNoneMatch: true, return201OnOverwrite: true }); t.after(() => dav.close());
@@ -579,9 +825,12 @@ test('WebDAV 条件创建不可用且历史槽全满时，不覆盖任何旧槽'
   fake.store.set('settings', { webdavUrl: url, authType: 'none', createDirs: true });
 
   const pushed = await fake.send({ type: 'vault:push' });
-  assert.equal(pushed.ok, false);
-  assert.match(pushed.error, /没有空同步历史槽/);
-  for (const [path, text] of before) assert.equal(dav.files.get(path).content, text, '满槽时保留每一份旧历史');
+  assert.equal(pushed.ok, true, pushed.error);
+  for (const [path, text] of before) assert.equal(dav.files.get(path).content, text, '满槽时每一份固定历史均原样保留');
+  const unique = [...dav.files.keys()].filter(path => /-sync-v2-[0-9a-f-]+\.json$/.test(path));
+  assert.equal(unique.length, 1, '满固定槽不妨碍追加唯一版本');
+  const newest = await M.create(source, P, C, V).read();
+  assert.deepEqual(newest.vault.entries.map(entry => entry.username), ['local-user']);
   assert.equal(dav.calls.some(call => call.method === 'PUT' && paths.includes(call.path)), false);
 });
 
@@ -1162,7 +1411,7 @@ test('远端已清空时验证入口提示从本地重建，不假称密码错�
   assert.deepEqual(latest.vault.entries.map(entry => entry.username), ['local-user']);
   const recoveredStatus = await fake.send({ type: 'vault:list' });
   assert.equal(recoveredStatus.remoteKeyConflict, false, '本地重建成功后清除远端冲突状态');
-  assert.match(recoveredStatus.notice, /没有跨设备写入锁/);
+  assert.doesNotMatch(recoveredStatus.notice, /没有跨设备写入锁/);
 });
 
 test('远端使用同一主密码重新派生密钥时，可在本地保持解锁下验证并恢复同步', async t => {
