@@ -28,6 +28,9 @@
   })();
 
   const Z = 2147483000;
+  const PASSWORD_CHANGE_PROMPT_TIMEOUT_MS = 30_000;
+  const UPDATE_CAPTURE_DEDUPE_MS = 5000;
+  const recentUpdateCaptures = new WeakMap();
 
   const KEY_SVG =
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
@@ -185,6 +188,8 @@
     locked: false,
     lockedHintShown: false,
     pendingUpdate: null,
+    askTimer: null,
+    askGeneration: 0,
     declinedChanges: [],
   };
 
@@ -1600,6 +1605,15 @@
     const password = String(form.newPassEl.value || '');
     if (!password || password.length > 4096) return;
     const username = form.userEl ? String(form.userEl.value || '').trim() : '';
+    // A normal submit button may produce both a trusted click and a submit
+    // event (and Enter may add another path). Keep one pending token for the
+    // same form/password so an older confirmation card cannot go stale.
+    const identity = form.formEl && typeof form.formEl === 'object' ? form.formEl : form;
+    const captureKey = String(location.hostname) + '\u0000' + username + '\u0000' + password;
+    const now = Date.now();
+    const previous = recentUpdateCaptures.get(identity);
+    if (previous && previous.key === captureKey && now - previous.at < UPDATE_CAPTURE_DEDUPE_MS) return;
+    recentUpdateCaptures.set(identity, {key: captureKey, at: now});
 
     sendMessage({
       type: 'credential:capture',
@@ -1625,6 +1639,9 @@
   /* ---------------------------- 密码更新确认 ---------------------------- */
 
   function showPasswordChangePrompt(pending) {
+    if (state.askTimer !== null) clearTimeout(state.askTimer);
+    state.askTimer = null;
+    const generation = ++state.askGeneration;
     const ui = ensureOverlay();
     state.pendingUpdate = pending;
     ui.askHost.textContent = U.prettyHost(pending.host || U.hostOf(location.href));
@@ -1632,12 +1649,24 @@
       (pending.username ? pending.username + ' · ' : '') +
       '检测到的密码与密码库中的不同，是否更新为这次输入的密码？';
     ui.askEl.hidden = false;
+
+    state.askTimer = setTimeout(() => {
+      if (generation !== state.askGeneration || state.pendingUpdate !== pending) return;
+      state.askTimer = null;
+      // Timeout is a safe decline: never update without an explicit click.
+      // This also clears the session-only pending password instead of reviving
+      // the same prompt on a later navigation.
+      declinePendingUpdate().catch(() => undefined);
+    }, PASSWORD_CHANGE_PROMPT_TIMEOUT_MS);
   }
 
   function hideAsk() {
+    if (state.askTimer !== null) clearTimeout(state.askTimer);
+    state.askTimer = null;
+    state.askGeneration += 1;
+    state.pendingUpdate = null;
     if (!overlay) return;
     overlay.askEl.hidden = true;
-    state.pendingUpdate = null;
   }
 
   async function declinePendingUpdate() {
