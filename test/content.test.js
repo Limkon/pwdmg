@@ -491,6 +491,112 @@ test('密码变化时提示更新，确认后由后台处理', { skip }, async (
   page.dom.window.close();
 });
 
+test('改密表单一次点击触发 click 和 submit 时只创建一次待确认密码', { skip }, async (t) => {
+  let tokenSequence = 0, currentToken = '';
+  const page = createPage(
+    t,
+    '<form id="change"><div>修改密码</div><input name="username"><input type="password" name="current" autocomplete="current-password"><input type="password" name="new" autocomplete="new-password"><button type="submit">保存</button></form>',
+    {
+      getState: stateResponse(),
+      captureResponse: () => {
+        currentToken = 'pending-' + (++tokenSequence);
+        return { ok: true, saved: false, reason: 'password-changed', pendingToken: currentToken,
+          entry: { id: 'e1', host: 'example.com', username: 'alice' }, host: 'example.com' };
+      },
+      resolveResponse: message => message.pendingToken === currentToken
+        ? { ok: true, accepted: true, saved: true, action: 'updated' }
+        : { ok: false, accepted: true, reason: 'pending-changed', error: '待确认的密码已变化，请重新确认' },
+    }
+  );
+  const { window, calls } = page;
+  await until(() => calls.state >= 1, '初始状态加载');
+  await wait(80); // 等扫描器把多密码框识别为改密表单
+  window.document.querySelector('input[name="username"]').value = 'alice';
+  window.document.querySelector('input[name="new"]').value = 'fresh-password';
+  const form = window.document.getElementById('change');
+  // jsdom 不会真正导航；阻止默认提交，以无噪声方式保留真实 click → submit 事件链。
+  form.addEventListener('submit', event => event.preventDefault());
+  form.querySelector('button[type="submit"]').dispatchEvent(
+    new window.MouseEvent('click', { bubbles: true, cancelable: true })
+  );
+  await wait(100); // 覆盖 click 监听器延迟的 30ms 捕获
+
+  assert.equal(calls.capture.length, 1, '同一次点击不应既由 click 又由 submit 重复捕获');
+  await until(() => askOf(window) && !askOf(window).hidden, '显示密码变更确认');
+  askOf(window).querySelector('.agree').click();
+  await until(() => calls.resolve.length === 1, '确认更新');
+  assert.equal(calls.resolve[0].pendingToken, currentToken);
+  await until(() => /已更新/.test(toastOf(window).textContent), '新密码保存成功');
+  page.dom.window.close();
+});
+
+test('密码更新确认弹窗 30 秒后自动关闭并拒绝待处理密码', { skip }, async (t) => {
+  const page = createPage(
+    t,
+    '<form id="login"><input name="username"><input type="password" name="password"><button type="submit">Sign in</button></form>',
+    {
+      getState: stateResponse(),
+      captureResponse: {
+        ok: true,
+        saved: false,
+        reason: 'password-changed',
+        pendingToken: 'expires-token',
+        entry: { id: 'e1', host: 'example.com', username: 'alice' },
+        host: 'example.com',
+      },
+      resolveResponse: message => ({ ok: true, accepted: message.accept, saved: message.accept }),
+    }
+  );
+  const { window, calls } = page;
+  await until(() => calls.state >= 1, '初始状态加载');
+
+  // 只接管 30 秒定时器，其他脚本与测试用计时器仍走真实时钟。
+  const nativeSetTimeout = window.setTimeout.bind(window);
+  const nativeClearTimeout = window.clearTimeout.bind(window);
+  const timers = [];
+  let nextFakeId = -1;
+  window.setTimeout = (callback, delay, ...args) => {
+    if (delay !== 30_000) return nativeSetTimeout(callback, delay, ...args);
+    const timer = { id: nextFakeId--, callback, args, delay, cancelled: false };
+    timers.push(timer);
+    return timer.id;
+  };
+  window.clearTimeout = id => {
+    const timer = timers.find(item => item.id === id);
+    if (timer) timer.cancelled = true;
+    else nativeClearTimeout(id);
+  };
+
+  const submit = password => {
+    window.document.querySelector('input[name="username"]').value = 'alice';
+    window.document.querySelector('input[name="password"]').value = password;
+    window.document.getElementById('login').dispatchEvent(new window.Event('submit', { bubbles: true }));
+  };
+  submit('new-password');
+  await until(() => askOf(window) && !askOf(window).hidden, '显示密码更新确认');
+  const firstTimeout = timers[0];
+  assert.ok(firstTimeout, '确认弹窗应注册 30 秒自动关闭');
+  assert.equal(firstTimeout.delay, 30_000);
+
+  // 新的 pending 会替换弹窗；旧回调即使已进入队列也不能拒绝新弹窗。
+  // 这里让两个模拟 pending 共用 token，以覆盖仅比较 token 无法识别的竞态。
+  submit('another-new-password');
+  await until(() => calls.capture.length === 2 && timers.length === 2, '替换后的确认弹窗');
+  const timeout = timers[1];
+  assert.equal(firstTimeout.cancelled, true, '替换弹窗时应清除旧计时器');
+  assert.equal(timeout.delay, 30_000);
+  firstTimeout.callback(...firstTimeout.args);
+  assert.equal(calls.resolve.length, 0, '旧计时器不得处理新的待确认密码');
+  assert.equal(askOf(window).hidden, false);
+
+  timeout.callback(...timeout.args);
+  await until(() => askOf(window).hidden, '30 秒后隐藏确认弹窗');
+  await until(() => calls.resolve.length === 1, '超时后清除待确认密码');
+  assert.equal(calls.resolve[0].accept, false, '超时应按拒绝处理，不得自动更新密码');
+  assert.equal(calls.resolve[0].pendingToken, 'expires-token');
+  page.dom.window.close();
+});
+
 test('选择“保留旧密码”后同一密码不再反复询问', { skip }, async (t) => {
   const page = createPage(
     t,
